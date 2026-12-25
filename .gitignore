@@ -1,0 +1,29 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Dữ liệu: chỉ giữ README mô tả; nội dung dữ liệu thật không commit
+data/raw/*
+!data/raw/README.md
+!data/raw/.gitkeep
+data/interim/*
+!data/interim/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+data/external/*
+!data/external/.gitkeep
+
+# Artifact huấn luyện
+models/checkpoints/*
+!models/checkpoints/.gitkeep
+reports/metrics/*
+!reports/metrics/.gitkeep
+reports/figures/*
+!reports/figures/.gitkeep
+
+# Môi trường / IDE / OS
+.env
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

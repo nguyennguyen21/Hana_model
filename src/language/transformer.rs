@@ -1,0 +1,1164 @@
+//! A small stacked decoder-only Transformer with explicit manual backpropagation.
+//!
+//! This educational causal language model supports 1-8 independent decoder
+//! blocks. It is trained from random initialization and has no pretrained weights.
+
+use anyhow::{bail, Result};
+use rand::distributions::{Distribution, WeightedIndex};
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+use serde::{Deserialize, Serialize};
+
+use crate::language::tokenizer::Tokenizer;
+use crate::utils::sample_standard_normal;
+
+const LAYER_NORM_EPSILON: f64 = 1e-5;
+const GRADIENT_CLIP_NORM: f64 = 1.0;
+const ADAM_BETA1: f64 = 0.9;
+const ADAM_BETA2: f64 = 0.999;
+const ADAM_EPSILON: f64 = 1e-8;
+const ADAM_WEIGHT_DECAY: f64 = 0.01;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransformerConfig {
+    pub d_model: usize,
+    pub n_heads: usize,
+    #[serde(default = "default_transformer_layers")]
+    pub n_layers: usize,
+    pub max_seq_len: usize,
+    pub ff_hidden_size: usize,
+    pub seed: u64,
+}
+
+fn default_transformer_layers() -> usize {
+    1
+}
+
+impl Default for TransformerConfig {
+    fn default() -> Self {
+        Self {
+            d_model: 32,
+            n_heads: 4,
+            n_layers: 1,
+            max_seq_len: 64,
+            ff_hidden_size: 128,
+            seed: 42,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    start: usize,
+    len: usize,
+}
+
+impl Span {
+    fn allocate(cursor: &mut usize, len: usize) -> Self {
+        let span = Self {
+            start: *cursor,
+            len,
+        };
+        *cursor += len;
+        span
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParameterLayout {
+    token_embeddings: Span,
+    position_embeddings: Span,
+    blocks: Vec<DecoderBlockLayout>,
+    language_head_weights: Span,
+    language_head_bias: Span,
+    parameter_count: usize,
+}
+
+#[derive(Debug, Clone)]
+struct DecoderBlockLayout {
+    query_weights: Span,
+    query_bias: Span,
+    key_weights: Span,
+    key_bias: Span,
+    value_weights: Span,
+    value_bias: Span,
+    attention_output_weights: Span,
+    attention_output_bias: Span,
+    norm1_gamma: Span,
+    norm1_beta: Span,
+    ff1_weights: Span,
+    ff1_bias: Span,
+    ff2_weights: Span,
+    ff2_bias: Span,
+    norm2_gamma: Span,
+    norm2_beta: Span,
+}
+
+impl ParameterLayout {
+    fn new(vocab: usize, config: &TransformerConfig) -> Self {
+        let d = config.d_model;
+        let f = config.ff_hidden_size;
+        let mut cursor = 0;
+        let token_embeddings = Span::allocate(&mut cursor, vocab * d);
+        let position_embeddings = Span::allocate(&mut cursor, config.max_seq_len * d);
+        let mut blocks = Vec::with_capacity(config.n_layers);
+        for _ in 0..config.n_layers {
+            blocks.push(DecoderBlockLayout {
+                query_weights: Span::allocate(&mut cursor, d * d),
+                query_bias: Span::allocate(&mut cursor, d),
+                key_weights: Span::allocate(&mut cursor, d * d),
+                key_bias: Span::allocate(&mut cursor, d),
+                value_weights: Span::allocate(&mut cursor, d * d),
+                value_bias: Span::allocate(&mut cursor, d),
+                attention_output_weights: Span::allocate(&mut cursor, d * d),
+                attention_output_bias: Span::allocate(&mut cursor, d),
+                norm1_gamma: Span::allocate(&mut cursor, d),
+                norm1_beta: Span::allocate(&mut cursor, d),
+                ff1_weights: Span::allocate(&mut cursor, d * f),
+                ff1_bias: Span::allocate(&mut cursor, f),
+                ff2_weights: Span::allocate(&mut cursor, f * d),
+                ff2_bias: Span::allocate(&mut cursor, d),
+                norm2_gamma: Span::allocate(&mut cursor, d),
+                norm2_beta: Span::allocate(&mut cursor, d),
+            });
+        }
+        let language_head_weights = Span::allocate(&mut cursor, d * vocab);
+        let language_head_bias = Span::allocate(&mut cursor, vocab);
+        Self {
+            token_embeddings,
+            position_embeddings,
+            blocks,
+            language_head_weights,
+            language_head_bias,
+            parameter_count: cursor,
+        }
+    }
+
+    fn decayed_spans(&self) -> Vec<Span> {
+        let mut spans = vec![self.token_embeddings, self.position_embeddings];
+        for block in &self.blocks {
+            spans.extend([
+                block.query_weights,
+                block.key_weights,
+                block.value_weights,
+                block.attention_output_weights,
+                block.ff1_weights,
+                block.ff2_weights,
+            ]);
+        }
+        spans.push(self.language_head_weights);
+        spans
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransformerDecoderLanguageModel {
+    pub tokenizer: Tokenizer,
+    pub config: TransformerConfig,
+    /// All trainable tensors are stored in one contiguous parameter vector.
+    pub parameters: Vec<f64>,
+    #[serde(default)]
+    first_moment: Vec<f64>,
+    #[serde(default)]
+    second_moment: Vec<f64>,
+    pub trained_steps: usize,
+    #[serde(default)]
+    optimizer_step: usize,
+}
+
+struct DecoderBlockCache {
+    input_states: Vec<Vec<f64>>,
+    queries: Vec<Vec<f64>>,
+    keys: Vec<Vec<f64>>,
+    values: Vec<Vec<f64>>,
+    attention_weights: Vec<Vec<Vec<f64>>>,
+    attention_contexts: Vec<Vec<f64>>,
+    norm1_xhat: Vec<Vec<f64>>,
+    norm1_inverse_std: Vec<f64>,
+    norm1: Vec<Vec<f64>>,
+    ff1_pre_activation: Vec<Vec<f64>>,
+    ff1_hidden: Vec<Vec<f64>>,
+    norm2_xhat: Vec<Vec<f64>>,
+    norm2_inverse_std: Vec<f64>,
+}
+
+struct ForwardCache {
+    input_ids: Vec<usize>,
+    block_caches: Vec<DecoderBlockCache>,
+    final_states: Vec<Vec<f64>>,
+    probabilities: Vec<f64>,
+}
+
+impl TransformerDecoderLanguageModel {
+    pub fn init(tokenizer: Tokenizer, config: TransformerConfig) -> Result<Self> {
+        let vocab = tokenizer.vocab_size();
+        if vocab < 4 {
+            bail!("Transformer language model needs a vocabulary >= 4");
+        }
+        if config.d_model == 0
+            || config.n_heads == 0
+            || config.n_layers == 0
+            || config.n_layers > 8
+            || config.d_model % config.n_heads != 0
+            || config.max_seq_len < 2
+            || config.ff_hidden_size == 0
+        {
+            bail!("Require d_model > 0, n_heads > 0 dividing d_model, n_layers 1..8, max_seq_len >= 2 and ff_hidden_size > 0");
+        }
+        if config.d_model > 256 || config.n_heads > 16 || config.max_seq_len > 512 {
+            bail!("Transformer limits: d_model <= 256, n_heads <= 16, max_seq_len <= 512");
+        }
+        let layout = ParameterLayout::new(vocab, &config);
+        if layout.parameter_count > 5_000_000 {
+            bail!("Transformer parameter count exceeds the 5,000,000 parameter safety limit");
+        }
+
+        let mut parameters = vec![0.0; layout.parameter_count];
+        let mut rng = StdRng::seed_from_u64(config.seed);
+        for index in layout.token_embeddings.start
+            ..layout.token_embeddings.start + layout.token_embeddings.len
+        {
+            parameters[index] = sample_standard_normal(&mut rng) * 0.02;
+        }
+        for index in layout.position_embeddings.start
+            ..layout.position_embeddings.start + layout.position_embeddings.len
+        {
+            parameters[index] = sample_standard_normal(&mut rng) * 0.02;
+        }
+        for block in &layout.blocks {
+            initialize_linear(
+                &mut parameters,
+                block.query_weights,
+                config.d_model,
+                config.d_model,
+                &mut rng,
+            );
+            initialize_linear(
+                &mut parameters,
+                block.key_weights,
+                config.d_model,
+                config.d_model,
+                &mut rng,
+            );
+            initialize_linear(
+                &mut parameters,
+                block.value_weights,
+                config.d_model,
+                config.d_model,
+                &mut rng,
+            );
+            initialize_linear(
+                &mut parameters,
+                block.attention_output_weights,
+                config.d_model,
+                config.d_model,
+                &mut rng,
+            );
+            initialize_linear(
+                &mut parameters,
+                block.ff1_weights,
+                config.d_model,
+                config.ff_hidden_size,
+                &mut rng,
+            );
+            initialize_linear(
+                &mut parameters,
+                block.ff2_weights,
+                config.ff_hidden_size,
+                config.d_model,
+                &mut rng,
+            );
+            parameters[block.norm1_gamma.start..block.norm1_gamma.start + config.d_model].fill(1.0);
+            parameters[block.norm2_gamma.start..block.norm2_gamma.start + config.d_model].fill(1.0);
+        }
+        initialize_linear(
+            &mut parameters,
+            layout.language_head_weights,
+            config.d_model,
+            vocab,
+            &mut rng,
+        );
+        Ok(Self {
+            tokenizer,
+            config,
+            first_moment: vec![0.0; layout.parameter_count],
+            second_moment: vec![0.0; layout.parameter_count],
+            parameters,
+            trained_steps: 0,
+            optimizer_step: 0,
+        })
+    }
+
+    fn layout(&self) -> ParameterLayout {
+        ParameterLayout::new(self.tokenizer.vocab_size(), &self.config)
+    }
+
+    pub fn parameter_count(&self) -> usize {
+        self.parameters.len()
+    }
+
+    pub(crate) fn validate_optimizer_state(&mut self) -> Result<()> {
+        let expected = self.parameters.len();
+        if self.first_moment.is_empty() && self.second_moment.is_empty() {
+            self.first_moment = vec![0.0; expected];
+            self.second_moment = vec![0.0; expected];
+        }
+        if self.first_moment.len() != expected || self.second_moment.len() != expected {
+            bail!("Transformer checkpoint optimizer state does not match its parameter count");
+        }
+        Ok(())
+    }
+
+    /// Validate checkpoint tensors before any inference or training operation.
+    /// A malformed parameter vector would otherwise panic when a span is indexed.
+    pub(crate) fn validate_checkpoint_state(&mut self) -> Result<()> {
+        if self.config.d_model == 0
+            || self.config.n_heads == 0
+            || self.config.n_layers == 0
+            || self.config.n_layers > 8
+            || self.config.d_model % self.config.n_heads != 0
+            || self.config.max_seq_len < 2
+            || self.config.ff_hidden_size == 0
+            || self.config.d_model > 256
+            || self.config.n_heads > 16
+            || self.config.max_seq_len > 512
+        {
+            bail!("Transformer checkpoint contains an invalid model configuration");
+        }
+        let layout = self.layout();
+        if self.parameters.len() != layout.parameter_count {
+            bail!(
+                "Transformer checkpoint parameter count mismatch: expected {}, found {}",
+                layout.parameter_count,
+                self.parameters.len()
+            );
+        }
+        if self.parameters.iter().any(|value| !value.is_finite()) {
+            bail!("Transformer checkpoint contains non-finite parameters");
+        }
+        self.validate_optimizer_state()?;
+        if self
+            .first_moment
+            .iter()
+            .chain(self.second_moment.iter())
+            .any(|value| !value.is_finite())
+        {
+            bail!("Transformer checkpoint contains non-finite optimizer state");
+        }
+        Ok(())
+    }
+
+    fn forward(&self, input_ids: &[usize]) -> Result<ForwardCache> {
+        if input_ids.is_empty() || input_ids.len() > self.config.max_seq_len {
+            bail!(
+                "Input context length must be between 1 and max_seq_len ({})",
+                self.config.max_seq_len
+            );
+        }
+        if input_ids
+            .iter()
+            .any(|&id| id >= self.tokenizer.vocab_size())
+        {
+            bail!("Input token id is outside the vocabulary");
+        }
+        let layout = self.layout();
+        let d = self.config.d_model;
+        let heads = self.config.n_heads;
+        let head_dim = d / heads;
+        let seq_len = input_ids.len();
+        let mut states = vec![vec![0.0; d]; seq_len];
+        for (position, &token_id) in input_ids.iter().enumerate() {
+            for dim in 0..d {
+                states[position][dim] = self.parameters
+                    [layout.token_embeddings.start + token_id * d + dim]
+                    + self.parameters[layout.position_embeddings.start + position * d + dim];
+            }
+        }
+
+        let mut block_caches = Vec::with_capacity(layout.blocks.len());
+        for block in &layout.blocks {
+            let input_states = states.clone();
+            let queries: Vec<Vec<f64>> = input_states
+                .iter()
+                .map(|row| {
+                    linear_forward(
+                        &self.parameters,
+                        block.query_weights,
+                        block.query_bias,
+                        row,
+                        d,
+                        d,
+                    )
+                })
+                .collect();
+            let keys: Vec<Vec<f64>> = input_states
+                .iter()
+                .map(|row| {
+                    linear_forward(
+                        &self.parameters,
+                        block.key_weights,
+                        block.key_bias,
+                        row,
+                        d,
+                        d,
+                    )
+                })
+                .collect();
+            let values: Vec<Vec<f64>> = input_states
+                .iter()
+                .map(|row| {
+                    linear_forward(
+                        &self.parameters,
+                        block.value_weights,
+                        block.value_bias,
+                        row,
+                        d,
+                        d,
+                    )
+                })
+                .collect();
+            let mut attention_weights = vec![vec![vec![0.0; seq_len]; heads]; seq_len];
+            let mut attention_contexts = vec![vec![0.0; d]; seq_len];
+            let scale = (head_dim as f64).sqrt();
+            for query_pos in 0..seq_len {
+                for head in 0..heads {
+                    let start = head * head_dim;
+                    let scores: Vec<f64> = (0..=query_pos)
+                        .map(|key_pos| {
+                            (0..head_dim)
+                                .map(|offset| {
+                                    queries[query_pos][start + offset]
+                                        * keys[key_pos][start + offset]
+                                })
+                                .sum::<f64>()
+                                / scale
+                        })
+                        .collect();
+                    let probabilities = softmax(&scores)?;
+                    attention_weights[query_pos][head][..=query_pos]
+                        .copy_from_slice(&probabilities);
+                    for offset in 0..head_dim {
+                        attention_contexts[query_pos][start + offset] = (0..=query_pos)
+                            .map(|key_pos| probabilities[key_pos] * values[key_pos][start + offset])
+                            .sum();
+                    }
+                }
+            }
+            let mut norm1 = Vec::with_capacity(seq_len);
+            let mut norm1_xhat = Vec::with_capacity(seq_len);
+            let mut norm1_inverse_std = Vec::with_capacity(seq_len);
+            let mut ff1_pre_activation = Vec::with_capacity(seq_len);
+            let mut ff1_hidden = Vec::with_capacity(seq_len);
+            let mut norm2_xhat = Vec::with_capacity(seq_len);
+            let mut norm2_inverse_std = Vec::with_capacity(seq_len);
+            states = Vec::with_capacity(seq_len);
+            for position in 0..seq_len {
+                let attention_output = linear_forward(
+                    &self.parameters,
+                    block.attention_output_weights,
+                    block.attention_output_bias,
+                    &attention_contexts[position],
+                    d,
+                    d,
+                );
+                let residual1: Vec<f64> = input_states[position]
+                    .iter()
+                    .zip(attention_output)
+                    .map(|(a, b)| a + b)
+                    .collect();
+                let (n1, xhat1, inv1) = layer_norm(
+                    &residual1,
+                    &self.parameters[block.norm1_gamma.start..block.norm1_gamma.start + d],
+                    &self.parameters[block.norm1_beta.start..block.norm1_beta.start + d],
+                );
+                let pre = linear_forward(
+                    &self.parameters,
+                    block.ff1_weights,
+                    block.ff1_bias,
+                    &n1,
+                    d,
+                    self.config.ff_hidden_size,
+                );
+                let hidden: Vec<f64> = pre.iter().map(|value| value.max(0.0)).collect();
+                let ff2 = linear_forward(
+                    &self.parameters,
+                    block.ff2_weights,
+                    block.ff2_bias,
+                    &hidden,
+                    self.config.ff_hidden_size,
+                    d,
+                );
+                let residual2: Vec<f64> = n1.iter().zip(ff2).map(|(a, b)| a + b).collect();
+                let (n2, xhat2, inv2) = layer_norm(
+                    &residual2,
+                    &self.parameters[block.norm2_gamma.start..block.norm2_gamma.start + d],
+                    &self.parameters[block.norm2_beta.start..block.norm2_beta.start + d],
+                );
+                states.push(n2.clone());
+                norm1.push(n1);
+                norm1_xhat.push(xhat1);
+                norm1_inverse_std.push(inv1);
+                ff1_pre_activation.push(pre);
+                ff1_hidden.push(hidden);
+                norm2_xhat.push(xhat2);
+                norm2_inverse_std.push(inv2);
+            }
+            block_caches.push(DecoderBlockCache {
+                input_states,
+                queries,
+                keys,
+                values,
+                attention_weights,
+                attention_contexts,
+                norm1_xhat,
+                norm1_inverse_std,
+                norm1,
+                ff1_pre_activation,
+                ff1_hidden,
+                norm2_xhat,
+                norm2_inverse_std,
+            });
+        }
+        let final_states = states;
+        let logits = linear_forward(
+            &self.parameters,
+            layout.language_head_weights,
+            layout.language_head_bias,
+            &final_states[seq_len - 1],
+            d,
+            self.tokenizer.vocab_size(),
+        );
+        let probabilities = softmax(&logits)?;
+        Ok(ForwardCache {
+            input_ids: input_ids.to_vec(),
+            block_caches,
+            final_states,
+            probabilities,
+        })
+    }
+
+    pub fn next_token_probabilities(&self, input_ids: &[usize]) -> Result<Vec<f64>> {
+        Ok(self.forward(input_ids)?.probabilities)
+    }
+
+    pub fn loss(&self, input_ids: &[usize], target_id: usize) -> Result<f64> {
+        if target_id >= self.tokenizer.vocab_size() {
+            bail!("Target token id is outside the vocabulary");
+        }
+        let cache = self.forward(input_ids)?;
+        Ok(-cache.probabilities[target_id].max(1e-12).ln())
+    }
+
+    fn loss_and_gradient(&self, input_ids: &[usize], target_id: usize) -> Result<(f64, Vec<f64>)> {
+        if target_id >= self.tokenizer.vocab_size() {
+            bail!("Target token id is outside the vocabulary");
+        }
+        let cache = self.forward(input_ids)?;
+        let layout = self.layout();
+        let d = self.config.d_model;
+        let f = self.config.ff_hidden_size;
+        let vocab = self.tokenizer.vocab_size();
+        let heads = self.config.n_heads;
+        let head_dim = d / heads;
+        let seq_len = cache.input_ids.len();
+        let mut gradients = vec![0.0; self.parameters.len()];
+        let loss = -cache.probabilities[target_id].max(1e-12).ln();
+
+        let mut grad_states = vec![vec![0.0; d]; seq_len];
+        let mut grad_logits = cache.probabilities.clone();
+        grad_logits[target_id] -= 1.0;
+        let last = seq_len - 1;
+        for input_dim in 0..d {
+            for token_id in 0..vocab {
+                let index = layout.language_head_weights.start + input_dim * vocab + token_id;
+                gradients[index] += cache.final_states[last][input_dim] * grad_logits[token_id];
+                grad_states[last][input_dim] += self.parameters[index] * grad_logits[token_id];
+            }
+        }
+        for token_id in 0..vocab {
+            gradients[layout.language_head_bias.start + token_id] += grad_logits[token_id];
+        }
+
+        for (block_index, (block, block_cache)) in layout
+            .blocks
+            .iter()
+            .zip(&cache.block_caches)
+            .enumerate()
+            .rev()
+        {
+            let _ = block_index;
+            let mut grad_input_states = vec![vec![0.0; d]; seq_len];
+            let mut grad_attention_contexts = vec![vec![0.0; d]; seq_len];
+
+            for position in 0..seq_len {
+                let grad_residual2 = layer_norm_backward(
+                    &grad_states[position],
+                    &block_cache.norm2_xhat[position],
+                    block_cache.norm2_inverse_std[position],
+                    &self.parameters[block.norm2_gamma.start..block.norm2_gamma.start + d],
+                    &mut gradients,
+                    block.norm2_gamma,
+                    block.norm2_beta,
+                );
+                let mut grad_norm1 = grad_residual2.clone();
+                for hidden in 0..f {
+                    let mut grad_hidden = 0.0;
+                    for output in 0..d {
+                        let index = block.ff2_weights.start + hidden * d + output;
+                        gradients[index] +=
+                            block_cache.ff1_hidden[position][hidden] * grad_residual2[output];
+                        grad_hidden += self.parameters[index] * grad_residual2[output];
+                    }
+                    let grad_pre = if block_cache.ff1_pre_activation[position][hidden] > 0.0 {
+                        grad_hidden
+                    } else {
+                        0.0
+                    };
+                    gradients[block.ff1_bias.start + hidden] += grad_pre;
+                    for input in 0..d {
+                        let index = block.ff1_weights.start + input * f + hidden;
+                        gradients[index] += block_cache.norm1[position][input] * grad_pre;
+                        grad_norm1[input] += self.parameters[index] * grad_pre;
+                    }
+                }
+                for output in 0..d {
+                    gradients[block.ff2_bias.start + output] += grad_residual2[output];
+                }
+                let grad_residual1 = layer_norm_backward(
+                    &grad_norm1,
+                    &block_cache.norm1_xhat[position],
+                    block_cache.norm1_inverse_std[position],
+                    &self.parameters[block.norm1_gamma.start..block.norm1_gamma.start + d],
+                    &mut gradients,
+                    block.norm1_gamma,
+                    block.norm1_beta,
+                );
+                for input in 0..d {
+                    for output in 0..d {
+                        let index = block.attention_output_weights.start + input * d + output;
+                        gradients[index] += block_cache.attention_contexts[position][input]
+                            * grad_residual1[output];
+                        grad_attention_contexts[position][input] +=
+                            self.parameters[index] * grad_residual1[output];
+                    }
+                    grad_input_states[position][input] += grad_residual1[input];
+                }
+                for output in 0..d {
+                    gradients[block.attention_output_bias.start + output] += grad_residual1[output];
+                }
+            }
+
+            let scale = (head_dim as f64).sqrt();
+            let mut grad_queries = vec![vec![0.0; d]; seq_len];
+            let mut grad_keys = vec![vec![0.0; d]; seq_len];
+            let mut grad_values = vec![vec![0.0; d]; seq_len];
+            for query_pos in 0..seq_len {
+                for head in 0..heads {
+                    let start = head * head_dim;
+                    let mut grad_attention_weights = vec![0.0; query_pos + 1];
+                    for key_pos in 0..=query_pos {
+                        for offset in 0..head_dim {
+                            grad_attention_weights[key_pos] += grad_attention_contexts[query_pos]
+                                [start + offset]
+                                * block_cache.values[key_pos][start + offset];
+                            grad_values[key_pos][start + offset] += block_cache.attention_weights
+                                [query_pos][head][key_pos]
+                                * grad_attention_contexts[query_pos][start + offset];
+                        }
+                    }
+                    let weighted_gradient: f64 = (0..=query_pos)
+                        .map(|key_pos| {
+                            block_cache.attention_weights[query_pos][head][key_pos]
+                                * grad_attention_weights[key_pos]
+                        })
+                        .sum();
+                    for key_pos in 0..=query_pos {
+                        let grad_score = block_cache.attention_weights[query_pos][head][key_pos]
+                            * (grad_attention_weights[key_pos] - weighted_gradient);
+                        for offset in 0..head_dim {
+                            grad_queries[query_pos][start + offset] +=
+                                grad_score * block_cache.keys[key_pos][start + offset] / scale;
+                            grad_keys[key_pos][start + offset] +=
+                                grad_score * block_cache.queries[query_pos][start + offset] / scale;
+                        }
+                    }
+                }
+            }
+
+            for position in 0..seq_len {
+                for input in 0..d {
+                    for output in 0..d {
+                        let q_index = block.query_weights.start + input * d + output;
+                        let k_index = block.key_weights.start + input * d + output;
+                        let v_index = block.value_weights.start + input * d + output;
+                        gradients[q_index] += block_cache.input_states[position][input]
+                            * grad_queries[position][output];
+                        gradients[k_index] +=
+                            block_cache.input_states[position][input] * grad_keys[position][output];
+                        gradients[v_index] += block_cache.input_states[position][input]
+                            * grad_values[position][output];
+                        grad_input_states[position][input] += self.parameters[q_index]
+                            * grad_queries[position][output]
+                            + self.parameters[k_index] * grad_keys[position][output]
+                            + self.parameters[v_index] * grad_values[position][output];
+                    }
+                }
+                for output in 0..d {
+                    gradients[block.query_bias.start + output] += grad_queries[position][output];
+                    gradients[block.key_bias.start + output] += grad_keys[position][output];
+                    gradients[block.value_bias.start + output] += grad_values[position][output];
+                }
+            }
+            grad_states = grad_input_states;
+        }
+
+        for (position, &token_id) in cache.input_ids.iter().enumerate() {
+            for dim in 0..d {
+                gradients[layout.token_embeddings.start + token_id * d + dim] +=
+                    grad_states[position][dim];
+                gradients[layout.position_embeddings.start + position * d + dim] +=
+                    grad_states[position][dim];
+            }
+        }
+        Ok((loss, gradients))
+    }
+
+    pub fn train_example(
+        &mut self,
+        input_ids: &[usize],
+        target_id: usize,
+        learning_rate: f64,
+    ) -> Result<f64> {
+        if !learning_rate.is_finite() || learning_rate <= 0.0 {
+            bail!("learning_rate must be finite and > 0");
+        }
+        let (loss, mut gradients) = self.loss_and_gradient(input_ids, target_id)?;
+        let norm = gradients
+            .iter()
+            .map(|value| value * value)
+            .sum::<f64>()
+            .sqrt();
+        if !norm.is_finite() {
+            bail!("Transformer gradient norm is not finite");
+        }
+        if norm > GRADIENT_CLIP_NORM {
+            let factor = GRADIENT_CLIP_NORM / norm;
+            gradients.iter_mut().for_each(|value| *value *= factor);
+        }
+        self.apply_adamw(&gradients, learning_rate);
+        self.trained_steps += 1;
+        Ok(loss)
+    }
+
+    fn apply_adamw(&mut self, gradients: &[f64], learning_rate: f64) {
+        self.optimizer_step += 1;
+        let step = self.optimizer_step as f64;
+        let bias_correction1 = 1.0 - ADAM_BETA1.powf(step);
+        let bias_correction2 = 1.0 - ADAM_BETA2.powf(step);
+        let layout = self.layout();
+        let mut decay_mask = vec![false; self.parameters.len()];
+        for span in layout.decayed_spans() {
+            decay_mask[span.start..span.start + span.len].fill(true);
+        }
+        for index in 0..self.parameters.len() {
+            let gradient = gradients[index];
+            self.first_moment[index] =
+                ADAM_BETA1 * self.first_moment[index] + (1.0 - ADAM_BETA1) * gradient;
+            self.second_moment[index] =
+                ADAM_BETA2 * self.second_moment[index] + (1.0 - ADAM_BETA2) * gradient * gradient;
+            let first = self.first_moment[index] / bias_correction1;
+            let second = self.second_moment[index] / bias_correction2;
+            if decay_mask[index] {
+                self.parameters[index] *= 1.0 - learning_rate * ADAM_WEIGHT_DECAY;
+            }
+            self.parameters[index] -= learning_rate * first / (second.sqrt() + ADAM_EPSILON);
+        }
+    }
+
+    pub fn generate(
+        &self,
+        prompt: &str,
+        max_new_tokens: usize,
+        temperature: f64,
+        seed: u64,
+    ) -> Result<String> {
+        if !temperature.is_finite() || temperature <= 0.0 {
+            bail!("temperature must be finite and > 0");
+        }
+        let mut ids = self.tokenizer.encode(prompt);
+        ids.pop();
+        let mut rng = StdRng::seed_from_u64(seed);
+        for _ in 0..max_new_tokens {
+            let start = ids.len().saturating_sub(self.config.max_seq_len);
+            let context = &ids[start..];
+            let mut probabilities = self.next_token_probabilities(context)?;
+            for probability in &mut probabilities {
+                *probability = probability.max(1e-12).ln() / temperature;
+            }
+            let maximum = probabilities
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            for probability in &mut probabilities {
+                *probability = (*probability - maximum).exp();
+            }
+            probabilities[0] = 0.0;
+            probabilities[self.tokenizer.bos_id()] = 0.0;
+            let distribution = WeightedIndex::new(&probabilities)
+                .map_err(|error| anyhow::anyhow!("cannot sample next token: {error}"))?;
+            let next_id = distribution.sample(&mut rng);
+            if next_id == self.tokenizer.eos_id() {
+                break;
+            }
+            ids.push(next_id);
+        }
+        Ok(self.tokenizer.decode(&ids))
+    }
+
+    #[cfg(test)]
+    fn parameter_layout_for_test(&self) -> ParameterLayout {
+        self.layout()
+    }
+}
+
+fn initialize_linear(
+    parameters: &mut [f64],
+    weights: Span,
+    input: usize,
+    output: usize,
+    rng: &mut StdRng,
+) {
+    let scale = (2.0 / (input + output) as f64).sqrt();
+    for value in &mut parameters[weights.start..weights.start + weights.len] {
+        *value = sample_standard_normal(rng) * scale;
+    }
+}
+
+fn linear_forward(
+    parameters: &[f64],
+    weights: Span,
+    bias: Span,
+    input: &[f64],
+    input_size: usize,
+    output_size: usize,
+) -> Vec<f64> {
+    let mut output = vec![0.0; output_size];
+    for out in 0..output_size {
+        output[out] = parameters[bias.start + out]
+            + (0..input_size)
+                .map(|inside| {
+                    input[inside] * parameters[weights.start + inside * output_size + out]
+                })
+                .sum::<f64>();
+    }
+    output
+}
+
+fn softmax(logits: &[f64]) -> Result<Vec<f64>> {
+    if logits.is_empty() || logits.iter().any(|value| !value.is_finite()) {
+        bail!("Softmax requires finite non-empty logits");
+    }
+    let maximum = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut probabilities: Vec<f64> = logits.iter().map(|value| (value - maximum).exp()).collect();
+    let sum = probabilities.iter().sum::<f64>();
+    if !sum.is_finite() || sum <= 0.0 {
+        bail!("Softmax normalization failed");
+    }
+    probabilities.iter_mut().for_each(|value| *value /= sum);
+    Ok(probabilities)
+}
+
+fn layer_norm(input: &[f64], gamma: &[f64], beta: &[f64]) -> (Vec<f64>, Vec<f64>, f64) {
+    let mean = input.iter().sum::<f64>() / input.len() as f64;
+    let variance = input
+        .iter()
+        .map(|value| (value - mean).powi(2))
+        .sum::<f64>()
+        / input.len() as f64;
+    let inverse_std = 1.0 / (variance + LAYER_NORM_EPSILON).sqrt();
+    let xhat: Vec<f64> = input
+        .iter()
+        .map(|value| (value - mean) * inverse_std)
+        .collect();
+    let output = xhat
+        .iter()
+        .zip(gamma)
+        .zip(beta)
+        .map(|((normalized, scale), shift)| normalized * scale + shift)
+        .collect();
+    (output, xhat, inverse_std)
+}
+
+fn layer_norm_backward(
+    grad_output: &[f64],
+    xhat: &[f64],
+    inverse_std: f64,
+    gamma: &[f64],
+    gradients: &mut [f64],
+    gamma_span: Span,
+    beta_span: Span,
+) -> Vec<f64> {
+    let size = grad_output.len();
+    let grad_xhat: Vec<f64> = grad_output
+        .iter()
+        .zip(gamma)
+        .map(|(gradient, scale)| gradient * scale)
+        .collect();
+    let sum_grad = grad_xhat.iter().sum::<f64>();
+    let sum_grad_xhat = grad_xhat
+        .iter()
+        .zip(xhat)
+        .map(|(gradient, normalized)| gradient * normalized)
+        .sum::<f64>();
+    for index in 0..size {
+        gradients[gamma_span.start + index] += grad_output[index] * xhat[index];
+        gradients[beta_span.start + index] += grad_output[index];
+    }
+    (0..size)
+        .map(|index| {
+            inverse_std / size as f64
+                * (size as f64 * grad_xhat[index] - sum_grad - xhat[index] * sum_grad_xhat)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_model_with_layers(n_layers: usize) -> TransformerDecoderLanguageModel {
+        let tokenizer =
+            Tokenizer::fit(["hana hoc ai", "hana hoc rust", "mo hinh ngon ngu"], 32).unwrap();
+        TransformerDecoderLanguageModel::init(
+            tokenizer,
+            TransformerConfig {
+                d_model: 8,
+                n_heads: 2,
+                n_layers,
+                max_seq_len: 8,
+                ff_hidden_size: 16,
+                seed: 13,
+            },
+        )
+        .unwrap()
+    }
+
+    fn tiny_model() -> TransformerDecoderLanguageModel {
+        tiny_model_with_layers(1)
+    }
+
+    #[test]
+    fn transformer_forward_returns_valid_probabilities_and_context_sensitive_outputs() {
+        let model = tiny_model();
+        let tokenizer = &model.tokenizer;
+        let first = tokenizer.encode("hana hoc");
+        let second = tokenizer.encode("mo hinh");
+        let first_probs = model
+            .next_token_probabilities(&first[..first.len() - 1])
+            .unwrap();
+        let second_probs = model
+            .next_token_probabilities(&second[..second.len() - 1])
+            .unwrap();
+        assert!((first_probs.iter().sum::<f64>() - 1.0).abs() < 1e-10);
+        assert!((second_probs.iter().sum::<f64>() - 1.0).abs() < 1e-10);
+        assert!(first_probs
+            .iter()
+            .all(|value| value.is_finite() && *value >= 0.0));
+        assert_ne!(first_probs, second_probs);
+    }
+
+    #[test]
+    fn causal_attention_does_not_let_future_tokens_change_earlier_hidden_states() {
+        let model = tiny_model_with_layers(2);
+        let first = model.tokenizer.encode("hana hoc");
+        let longer = model.tokenizer.encode("hana hoc ai");
+        let first_cache = model.forward(&first[..first.len() - 1]).unwrap();
+        let longer_cache = model.forward(&longer[..longer.len() - 1]).unwrap();
+        for (short_layer, long_layer) in first_cache
+            .block_caches
+            .iter()
+            .zip(&longer_cache.block_caches)
+        {
+            for dim in 0..model.config.d_model {
+                assert!((short_layer.norm1[0][dim] - long_layer.norm1[0][dim]).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn transformer_manual_gradient_matches_finite_difference_across_the_decoder() {
+        let model = tiny_model();
+        let ids = model.tokenizer.encode("hana hoc");
+        let input = &ids[..ids.len() - 1];
+        let target = ids[ids.len() - 1];
+        let (_, gradients) = model.loss_and_gradient(input, target).unwrap();
+        let layout = model.parameter_layout_for_test();
+        let block = &layout.blocks[0];
+        let indices = [
+            layout.token_embeddings.start + ids[0] * model.config.d_model,
+            layout.position_embeddings.start + model.config.d_model,
+            block.query_weights.start + 2,
+            block.key_weights.start + 4,
+            block.value_weights.start + 5,
+            block.attention_output_weights.start + 3,
+            block.norm1_gamma.start + 2,
+            block.ff1_weights.start + 2,
+            block.ff2_weights.start + 3,
+            block.norm2_gamma.start + 1,
+            layout.language_head_weights.start + target,
+            layout.language_head_bias.start + target,
+        ];
+        let epsilon = 1e-5;
+        for index in indices {
+            let mut plus = model.clone();
+            plus.parameters[index] += epsilon;
+            let mut minus = model.clone();
+            minus.parameters[index] -= epsilon;
+            let numerical = (plus.loss(input, target).unwrap()
+                - minus.loss(input, target).unwrap())
+                / (2.0 * epsilon);
+            let analytic = gradients[index];
+            assert!(
+                (numerical - analytic).abs() < 1e-5,
+                "finite difference mismatch at parameter {index}: numeric={numerical}, analytic={analytic}"
+            );
+        }
+    }
+
+    #[test]
+    fn stacked_decoder_backprop_matches_finite_difference_in_first_and_last_blocks() {
+        let model = tiny_model_with_layers(2);
+        let ids = model.tokenizer.encode("hana hoc ai");
+        let input = &ids[..ids.len() - 1];
+        let target = ids[ids.len() - 1];
+        let (_, gradients) = model.loss_and_gradient(input, target).unwrap();
+        let layout = model.parameter_layout_for_test();
+        assert_eq!(layout.blocks.len(), 2);
+        let first = &layout.blocks[0];
+        let last = &layout.blocks[1];
+        let indices = [
+            first.query_weights.start + 3,
+            first.key_weights.start + 5,
+            first.ff1_weights.start + 7,
+            first.norm2_gamma.start + 2,
+            last.query_weights.start + 4,
+            last.value_weights.start + 6,
+            last.attention_output_weights.start + 2,
+            last.ff2_weights.start + 9,
+            last.norm1_gamma.start + 1,
+            layout.token_embeddings.start + ids[0] * model.config.d_model + 1,
+        ];
+        let epsilon = 1e-5;
+        for index in indices {
+            let mut plus = model.clone();
+            plus.parameters[index] += epsilon;
+            let mut minus = model.clone();
+            minus.parameters[index] -= epsilon;
+            let numerical = (plus.loss(input, target).unwrap()
+                - minus.loss(input, target).unwrap())
+                / (2.0 * epsilon);
+            let analytic = gradients[index];
+            assert!(
+                (numerical - analytic).abs() < 2e-5,
+                "stacked finite difference mismatch at parameter {index}: numeric={numerical}, analytic={analytic}"
+            );
+        }
+    }
+
+    #[test]
+    fn stacked_decoder_trains_and_reduces_tiny_corpus_loss() {
+        let mut model = tiny_model_with_layers(2);
+        let encoded = model.tokenizer.encode("hana hoc ai");
+        let examples: Vec<(Vec<usize>, usize)> = (1..encoded.len())
+            .map(|target_index| (encoded[..target_index].to_vec(), encoded[target_index]))
+            .collect();
+        let before = examples
+            .iter()
+            .map(|(input, target)| model.loss(input, *target).unwrap())
+            .sum::<f64>()
+            / examples.len() as f64;
+        for _ in 0..100 {
+            for (input, target) in &examples {
+                model.train_example(input, *target, 0.008).unwrap();
+            }
+        }
+        let after = examples
+            .iter()
+            .map(|(input, target)| model.loss(input, *target).unwrap())
+            .sum::<f64>()
+            / examples.len() as f64;
+        assert!(
+            after < before,
+            "two-block Transformer loss did not decrease: {before} -> {after}"
+        );
+    }
+
+    #[test]
+    fn transformer_trains_with_adamw_and_reduces_tiny_corpus_loss() {
+        let mut model = tiny_model();
+        let encoded = model.tokenizer.encode("hana hoc ai");
+        let examples: Vec<(Vec<usize>, usize)> = (1..encoded.len())
+            .map(|target_index| (encoded[..target_index].to_vec(), encoded[target_index]))
+            .collect();
+        let before = examples
+            .iter()
+            .map(|(input, target)| model.loss(input, *target).unwrap())
+            .sum::<f64>()
+            / examples.len() as f64;
+        for _ in 0..120 {
+            for (input, target) in &examples {
+                model.train_example(input, *target, 0.01).unwrap();
+            }
+        }
+        let after = examples
+            .iter()
+            .map(|(input, target)| model.loss(input, *target).unwrap())
+            .sum::<f64>()
+            / examples.len() as f64;
+        assert!(
+            after < before,
+            "Transformer loss did not decrease: {before} -> {after}"
+        );
+        assert_eq!(model.trained_steps, examples.len() * 120);
+        assert!(model.first_moment.iter().any(|value| value.abs() > 0.0));
+    }
+
+    #[test]
+    fn checkpoint_validation_rejects_parameter_shape_mismatch_without_panicking() {
+        let mut model = tiny_model();
+        model.parameters.pop();
+        let error = model.validate_checkpoint_state().unwrap_err();
+        assert!(error.to_string().contains("parameter count mismatch"));
+    }
+
+    #[test]
+    fn checkpoint_validation_rejects_non_finite_parameters_and_optimizer_state() {
+        let mut bad_parameter = tiny_model();
+        bad_parameter.parameters[0] = f64::NAN;
+        assert!(bad_parameter
+            .validate_checkpoint_state()
+            .unwrap_err()
+            .to_string()
+            .contains("non-finite parameters"));
+
+        let mut bad_optimizer = tiny_model();
+        bad_optimizer.validate_optimizer_state().unwrap();
+        bad_optimizer.first_moment[0] = f64::INFINITY;
+        assert!(bad_optimizer
+            .validate_checkpoint_state()
+            .unwrap_err()
+            .to_string()
+            .contains("non-finite optimizer state"));
+    }
+
+    #[test]
+    fn checkpoint_validation_rejects_invalid_architecture_dimensions() {
+        let mut model = tiny_model();
+        model.config.n_heads = 3;
+        assert!(model
+            .validate_checkpoint_state()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid model configuration"));
+    }
+}

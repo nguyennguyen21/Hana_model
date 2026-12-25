@@ -1,0 +1,27 @@
+[package]
+name = "hana"
+version = "0.1.0"
+edition = "2021"
+description = "Khung du an xay dung mo hinh AI tu con so 0"
+readme = "README.md"
+
+[workspace]
+members = ["deployment"]
+resolver = "2"
+
+[dependencies]
+anyhow = "1"
+arrow-array = "60"
+arrow-schema = "60"
+clap = { version = "4.5", features = ["derive"] }
+csv = "1.3"
+ndarray = { version = "0.16", features = ["serde"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+unicode-normalization = "0.1.24"
+
+[dev-dependencies]
+tempfile = "3"

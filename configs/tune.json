@@ -1,0 +1,8 @@
+{
+  "param_grid": {
+    "kind": ["knn", "decision_tree", "random_forest"],
+    "k": [3, 5],
+    "max_depth": [4, 8],
+    "n_estimators": [10]
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "seed": 42,
+  "data": {
+    "n_samples": 1500,
+    "n_features": 4,
+    "n_classes": 3,
+    "val_size": 0.2,
+    "test_size": 0.2,
+    "raw_path": "data/raw/tabular/none/general/dataset.csv",
+    "processed_dir": "data/processed"
+  },
+  "model": {
+    "l2": 0.001
+  },
+  "training": {
+    "epochs": 100,
+    "learning_rate": 0.2,
+    "batch_size": 64
+  },
+  "output": {
+    "checkpoint": "models/checkpoints/best.json",
+    "train_metrics": "reports/metrics/train_metrics.json"
+  }
+}
