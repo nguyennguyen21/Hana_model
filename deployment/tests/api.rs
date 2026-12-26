@@ -74,6 +74,17 @@ async fn send(app: &Router, request: Request<Body>) -> Response {
     app.clone().oneshot(request).await.unwrap()
 }
 
+async fn send_transformer_training(app: &Router, uri: &str, body: &str) -> Response {
+    for _ in 0..250 {
+        let response = send(app, json_request("POST", uri, body)).await;
+        if response.status() != StatusCode::CONFLICT {
+            return response;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("Transformer training remained busy for too long");
+}
+
 async fn send_with_headers(
     app: &Router,
     method: &str,
@@ -759,6 +770,24 @@ async fn dashboard_api_and_static_assets_serve_workspace_data() {
     assert!(js.contains("transformer-train-form"));
     assert!(js.contains("/api/language/transformer/train"));
     assert!(js.contains("/api/language/transformer/generate"));
+    assert!(js.contains("instruction-train-form"));
+    assert!(js.contains("instruction-dataset-upload-form"));
+    assert!(js.contains("/api/language/datasets/upload"));
+    assert!(js.contains("instruction-dataset-select"));
+    assert!(js.contains("preview-instruction-dataset"));
+    assert!(js.contains("instruction-dataset-search-form"));
+    assert!(js.contains("Lịch sử huấn luyện Instruction SFT"));
+    assert!(js.contains("instruction-record-editor-form"));
+    assert!(js.contains("instruction-split-form"));
+    assert!(js.contains("Training Experiment Manager"));
+    assert!(js.contains("Hana Evaluation Center"));
+    assert!(js.contains("evaluation-rating-form"));
+    assert!(js.contains("/api/language/transformer/chat/train"));
+    assert!(js.contains("/api/language/conversations"));
+    assert!(js.contains("text/event-stream"));
+    assert!(js.contains("streamInstructionMessage"));
+    assert!(js.contains("/api/language/memories"));
+    assert!(js.contains("Assistant-only loss"));
     assert!(js.contains("causal multi-head self-attention"));
     assert!(js.contains("Hana Results Chat"));
 
@@ -881,11 +910,8 @@ async fn transformer_trains_from_random_initialization_saves_checkpoint_and_gene
         "max_vocab": 160,
         "seed": 23
     });
-    let response = send(
-        &app,
-        json_request("POST", "/api/language/transformer/train", &body.to_string()),
-    )
-    .await;
+    let response =
+        send_transformer_training(&app, "/api/language/transformer/train", &body.to_string()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let trained = json_body(response).await;
     assert_eq!(trained["trained_from_scratch"], true);
@@ -939,16 +965,562 @@ async fn transformer_trains_from_random_initialization_saves_checkpoint_and_gene
     let mut legacy_request = body.clone();
     legacy_request.as_object_mut().unwrap().remove("n_layers");
     legacy_request["epochs"] = json!(1);
-    let response = send(
+    let response = send_transformer_training(
         &app,
-        json_request(
-            "POST",
-            "/api/language/transformer/train",
-            &legacy_request.to_string(),
-        ),
+        "/api/language/transformer/train",
+        &legacy_request.to_string(),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let legacy_trained = json_body(response).await;
     assert_eq!(legacy_trained["report"]["n_layers"], 1);
+}
+
+#[tokio::test]
+async fn instruction_model_trains_assistant_only_saves_separate_checkpoint_and_answers_chat_request(
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(temp.path()));
+    let body = json!({
+        "records": [
+            {"instruction":"Chào Hana","response":"Xin chào bạn"},
+            {"instruction":"Bạn tên gì","response":"Tôi tên Hana"},
+            {"instruction":"Bạn làm gì","response":"Tôi học từ dữ liệu"},
+            {"instruction":"Giải thích AI","response":"AI là trí tuệ nhân tạo"},
+            {"instruction":"Giải thích Rust","input":"Trong lập trình","response":"Rust là ngôn ngữ lập trình"},
+            {"instruction":"Bạn giúp gì","response":"Tôi giúp giải thích kiến thức"}
+        ],
+        "epochs": 2,
+        "learning_rate": 0.003,
+        "d_model": 8,
+        "n_heads": 2,
+        "n_layers": 1,
+        "max_seq_len": 64,
+        "ff_hidden_size": 16,
+        "max_vocab": 160,
+        "seed": 91
+    });
+    let response = send_transformer_training(
+        &app,
+        "/api/language/transformer/chat/train",
+        &body.to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let trained = json_body(response).await;
+    assert_eq!(trained["trained_from_scratch"], true);
+    assert_eq!(trained["loss_scope"], "assistant_response_tokens_only");
+    assert_eq!(
+        trained["report"]["task_type"],
+        "assistant_only_instruction_finetuning"
+    );
+    assert!(trained["report"]["training_examples"].as_u64().unwrap() > 0);
+    let model_id = trained["model_id"].as_str().unwrap();
+    let checkpoint_path = temp
+        .path()
+        .join("models/language/chat")
+        .join(format!("{model_id}.json"));
+    assert!(checkpoint_path.is_file());
+    assert!(!temp.path().join("models/checkpoints/best.json").exists());
+    assert!(!temp
+        .path()
+        .join("models/language/transformer")
+        .join(format!("{model_id}.json"))
+        .exists());
+
+    let request = json!({"model_id": model_id, "message":"Chào Hana", "max_new_tokens":8, "temperature":0.7, "seed":4});
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/transformer/chat/generate",
+            &request.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let generated = json_body(response).await;
+    assert_eq!(generated["model_id"], model_id);
+    assert_eq!(
+        generated["task_type"],
+        "assistant_only_instruction_finetuning"
+    );
+    assert!(generated["assistant_response"].as_str().is_some());
+
+    let created = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/conversations",
+            r#"{"title":"Kiểm thử chat"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let conversation = json_body(created).await;
+    let conversation_id = conversation["conversation_id"].as_str().unwrap();
+    let first_turn = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/conversations/{conversation_id}/messages"),
+            &json!({"message":"Làm tiếp phần đó","model_id":model_id,"max_new_tokens":2,"temperature":0.7}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(first_turn.status(), StatusCode::OK);
+    assert_eq!(
+        first_turn.headers().get("content-type").unwrap(),
+        "text/event-stream"
+    );
+    let first_turn = String::from_utf8(
+        to_bytes(first_turn.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(first_turn.contains("event: done"));
+    assert!(first_turn.contains("\"clarification_required\":true"));
+
+    let second_turn = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/conversations/{conversation_id}/messages"),
+            &json!({"message":"Xin chào Hana","model_id":model_id,"max_new_tokens":2,"temperature":0.7,"seed":4}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(second_turn.status(), StatusCode::OK);
+    let second_turn = String::from_utf8(
+        to_bytes(second_turn.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(second_turn.contains("event: done"));
+    for index in 0..4 {
+        let turn = send(
+            &app,
+            json_request(
+                "POST",
+                &format!("/api/language/conversations/{conversation_id}/messages"),
+                &json!({"message":format!("Câu hỏi tiếp theo {index}"),"model_id":model_id,"max_new_tokens":2,"temperature":0.7,"seed":index+5}).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(turn.status(), StatusCode::OK);
+        let turn = String::from_utf8(
+            to_bytes(turn.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(turn.contains("event: done"));
+    }
+    let saved = send(
+        &app,
+        get_request(&format!("/api/language/conversations/{conversation_id}")),
+    )
+    .await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let saved = json_body(saved).await;
+    assert_eq!(saved["messages"].as_array().unwrap().len(), 12);
+    assert!(!saved["summary"].as_str().unwrap().is_empty());
+    assert!(saved["summarized_message_count"].as_u64().unwrap() > 0);
+
+    let response = send(&app, get_request("/api/language")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let status = json_body(response).await;
+    assert_eq!(status["latest_instruction"]["model_id"], model_id);
+}
+
+#[tokio::test]
+async fn instruction_dataset_upload_deduplicates_versions_and_trains_by_dataset_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(temp.path()));
+    let jsonl = concat!(
+        "{\"instruction\":\"Chào Hana\",\"response\":\"Xin chào bạn\"}\n",
+        "{\"instruction\":\"  CHA\u{0300}O   HANA \",\"response\":\"XIN CHA\u{0300}O BẠN\"}\n",
+        "{\"instruction\":\"Bạn tên gì?\",\"input\":\"\",\"response\":\"Tôi là Hana\"}\n",
+        "{\"instruction\":\"Giải thích AI\",\"response\":\"AI là trí tuệ nhân tạo\"}\n",
+        "{\"instruction\":\"Bạn tên gì?\",\"input\":\"\",\"response\":\"Tên của tôi là Hana\"}\n"
+    );
+    let upload = Request::builder()
+        .method("POST")
+        .uri("/api/language/datasets/upload?filename=hana-dialogues.jsonl")
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from(jsonl))
+        .unwrap();
+    let response = send(&app, upload).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let dataset = json_body(response).await;
+    assert_eq!(dataset["record_count"], 4);
+    assert_eq!(dataset["duplicate_count"], 1);
+    assert_eq!(dataset["status"], "validated");
+    assert_eq!(dataset["source_sha256"].as_str().unwrap().len(), 64);
+    let dataset_id = dataset["dataset_id"].as_str().unwrap();
+    assert!(temp
+        .path()
+        .join("data/language/instruction")
+        .join(dataset_id)
+        .join("source.jsonl")
+        .is_file());
+    assert!(temp
+        .path()
+        .join("data/language/instruction")
+        .join(dataset_id)
+        .join("records.jsonl")
+        .is_file());
+
+    let response = send(&app, get_request("/api/language/datasets")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let inventory = json_body(response).await;
+    assert_eq!(inventory["count"], 1);
+    assert_eq!(inventory["datasets"][0]["dataset_id"], dataset_id);
+
+    let response = send(
+        &app,
+        get_request(&format!(
+            "/api/language/datasets/{dataset_id}?offset=0&limit=2&q=Hana"
+        )),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let detail = json_body(response).await;
+    assert_eq!(detail["integrity"]["verified"], true);
+    assert_eq!(detail["pagination"]["total"], 3);
+    assert_eq!(detail["records"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["quality"]["record_count"], 4);
+
+    let train_body = json!({
+        "dataset_id": dataset_id,
+        "epochs": 1,
+        "learning_rate": 0.003,
+        "d_model": 8,
+        "n_heads": 2,
+        "n_layers": 1,
+        "max_seq_len": 48,
+        "ff_hidden_size": 16,
+        "max_vocab": 160,
+        "seed": 12
+    });
+    let response = send_transformer_training(
+        &app,
+        "/api/language/transformer/chat/train",
+        &train_body.to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let trained = json_body(response).await;
+    assert_eq!(trained["trained_from_scratch"], true);
+    assert!(trained["report"]["training_examples"].as_u64().unwrap() > 0);
+    assert!(!temp.path().join("models/checkpoints/best.json").exists());
+
+    let response = send(&app, get_request("/api/language/training-history")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let history = json_body(response).await;
+    assert_eq!(history["count"], 1);
+    assert_eq!(history["runs"][0]["dataset_id"], dataset_id);
+    assert_eq!(
+        history["runs"][0]["dataset_records_sha256"],
+        dataset["records_sha256"]
+    );
+
+    let edit_body = json!({
+        "record": {"instruction":"Bạn tên gì?","input":"","response":"Tôi là Hana, trợ lý học từ dữ liệu."},
+        "approved": true
+    });
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/datasets/{dataset_id}/records/1"),
+            &edit_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let edited = json_body(response).await;
+    let child_id = edited["dataset"]["dataset_id"].as_str().unwrap();
+    assert_eq!(edited["dataset"]["parent_dataset_id"], dataset_id);
+    assert_eq!(edited["dataset"]["version_number"], 2);
+    assert_eq!(edited["dataset"]["reviewed_indices"][0], 1);
+    assert_eq!(edited["immutable_parent"], dataset_id);
+    assert_eq!(
+        fs::read(
+            temp.path()
+                .join("data/language/instruction")
+                .join(dataset_id)
+                .join("source.jsonl")
+        )
+        .unwrap(),
+        jsonl.as_bytes()
+    );
+
+    let split_body = json!({"validation_fraction":0.2,"seed":31415});
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/datasets/{child_id}/splits"),
+            &split_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let split = json_body(response).await;
+    assert_eq!(
+        split["train_count"].as_u64().unwrap() + split["validation_count"].as_u64().unwrap(),
+        4
+    );
+    assert_eq!(split["seed"], 31415);
+    let train_indices = split["train_indices"].as_array().unwrap();
+    let validation_indices = split["validation_indices"].as_array().unwrap();
+    let same_prompt_indices = [1u64, 3u64];
+    assert!(
+        same_prompt_indices.iter().all(|index| train_indices
+            .iter()
+            .any(|value| value.as_u64() == Some(*index)))
+            || same_prompt_indices.iter().all(|index| validation_indices
+                .iter()
+                .any(|value| value.as_u64() == Some(*index)))
+    );
+    let mut train_body_with_split = train_body.clone();
+    train_body_with_split["dataset_id"] = json!(child_id);
+    train_body_with_split["split_id"] = split["split_id"].clone();
+    let response = send_transformer_training(
+        &app,
+        "/api/language/transformer/chat/train",
+        &train_body_with_split.to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let split_trained = json_body(response).await;
+    assert_eq!(
+        split_trained["report"]["validation_documents"],
+        split["validation_count"]
+    );
+
+    let eval_body = json!({"name":"Vietnamese held-out smoke evaluation","cases":[
+        {"instruction":"Chào Hana","expected_response":"Xin chào bạn"},
+        {"instruction":"Bạn tên gì?","expected_response":"Tôi là Hana"}
+    ]});
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/evaluation-sets",
+            &eval_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let evaluation_set = json_body(response).await;
+    assert_eq!(evaluation_set["training_eligible"], false);
+    let evaluation_set_id = evaluation_set["evaluation_set_id"].as_str().unwrap();
+    let run_body = json!({"model_id":split_trained["model_id"],"max_new_tokens":8,"temperature":0.7,"seed":44});
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/evaluation-sets/{evaluation_set_id}/run"),
+            &run_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let evaluation_run = json_body(response).await;
+    assert_eq!(evaluation_run["case_count"], 2);
+    let run_id = evaluation_run["run_id"].as_str().unwrap();
+    let rating_body = json!({"case_index":0,"human_rating":4,"review_note":"Phản hồi có liên quan, cần xem độ chính xác."});
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/evaluation-runs/{run_id}/ratings"),
+            &rating_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = send(&app, get_request("/api/language/experiments")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let experiments = json_body(response).await;
+    assert_eq!(experiments["count"], 2);
+    assert_eq!(experiments["experiments"][0]["split_id"], split["split_id"]);
+    assert_eq!(
+        experiments["experiments"][0]["checkpoint_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    let run_ids = experiments["experiments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["run_id"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(",");
+    let response = send(
+        &app,
+        get_request(&format!(
+            "/api/language/experiments/compare?run_ids={run_ids}"
+        )),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["count"], 2);
+    let response = send(&app, get_request("/api/language/evaluation-runs")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let eval_runs = json_body(response).await;
+    assert_eq!(eval_runs["runs"][0]["rated_cases"], 1);
+    assert_eq!(eval_runs["runs"][0]["average_human_rating"], 4.0);
+
+    let eval_as_train = json!({"dataset_id":evaluation_set_id,"epochs":1,"learning_rate":0.003,"d_model":8,"n_heads":2,"n_layers":1,"max_seq_len":48,"ff_hidden_size":16,"max_vocab":160,"seed":12});
+    let response = send_transformer_training(
+        &app,
+        "/api/language/transformer/chat/train",
+        &eval_as_train.to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let eval_cases_path = temp
+        .path()
+        .join("data/language/evaluation/sets")
+        .join(evaluation_set_id)
+        .join("cases.jsonl");
+    let original_eval_cases = fs::read(&eval_cases_path).unwrap();
+    fs::write(&eval_cases_path, "tampered\n").unwrap();
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/evaluation-sets/{evaluation_set_id}/run"),
+            &run_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    fs::write(&eval_cases_path, original_eval_cases).unwrap();
+
+    let normalized = temp
+        .path()
+        .join("data/language/instruction")
+        .join(dataset_id)
+        .join("records.jsonl");
+    let original = fs::read(&normalized).unwrap();
+    fs::write(&normalized, "tampered\n").unwrap();
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/transformer/chat/train",
+            &train_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    fs::write(&normalized, original).unwrap();
+}
+
+#[tokio::test]
+async fn instruction_dataset_rejects_invalid_jsonl_and_wrong_extension() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(temp.path()));
+    let wrong_extension = Request::builder()
+        .method("POST")
+        .uri("/api/language/datasets/upload?filename=dialogs.txt")
+        .body(Body::from("not jsonl"))
+        .unwrap();
+    assert_eq!(
+        send(&app, wrong_extension).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let invalid = Request::builder()
+        .method("POST")
+        .uri("/api/language/datasets/upload?filename=dialogs.jsonl")
+        .body(Body::from("{bad json}\n"))
+        .unwrap();
+    assert_eq!(send(&app, invalid).await.status(), StatusCode::BAD_REQUEST);
+    assert!(!temp.path().join("data/language/instruction").exists());
+}
+
+#[tokio::test]
+async fn chat_conversations_and_explicit_memories_are_persisted_independently() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(temp.path()));
+
+    let created = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/conversations",
+            r#"{"title":"Trao đổi về Rust"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let conversation = json_body(created).await;
+    let id = conversation["conversation_id"].as_str().unwrap();
+    assert!(id.starts_with("hana-chat-"));
+
+    let listed = send(&app, get_request("/api/language/conversations")).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed = json_body(listed).await;
+    assert_eq!(listed["conversations"].as_array().unwrap().len(), 1);
+    assert!(listed["conversations"][0].get("messages").is_none());
+
+    let memory = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/memories",
+            r#"{"content":"Ưu tiên ví dụ Rust bằng tiếng Việt","category":"preference"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(memory.status(), StatusCode::OK);
+    let memory = json_body(memory).await;
+    assert_eq!(memory["category"], "preference");
+
+    let memories = send(&app, get_request("/api/language/memories")).await;
+    assert_eq!(memories.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(memories).await["memories"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let detail = send(
+        &app,
+        get_request(&format!("/api/language/conversations/{id}")),
+    )
+    .await;
+    assert_eq!(detail.status(), StatusCode::OK);
+    assert_eq!(json_body(detail).await["summary"], "");
+
+    let deleted = send(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/language/conversations/{id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert!(!temp
+        .path()
+        .join("data/language/conversations")
+        .join(format!("{id}.json"))
+        .exists());
 }

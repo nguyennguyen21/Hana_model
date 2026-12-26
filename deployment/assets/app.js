@@ -43,9 +43,14 @@
     selectedExperiment: null,
     selectedExperiments: [],
     experimentDetail: null,
+    instructionDatasetDetail: null,
+    instructionSplitManifest: null,
+    experimentComparison: null,
     uploadedDataset: readSessionJson("hana.uploadedDataset"),
     trainingResult: readSessionJson("hana.trainingResult"),
     chatMessages: readSessionJson("hana.chatMessages") || [],
+    chatConversations: [],
+    activeConversationId: null,
     workflowBusy: false,
     trainingBusy: false,
     trainingPollTimer: null,
@@ -184,6 +189,33 @@
     return message;
   }
 
+  function appendInstructionChatMessage(role, content) {
+    const feed = $("#instruction-chat-log");
+    if (!feed) return;
+    feed.querySelector(".chat-empty")?.remove();
+    const message = document.createElement("article");
+    message.className = `chat-message ${role === "user" ? "is-user" : "is-assistant"}`;
+    const avatar = document.createElement("div");
+    avatar.className = "chat-avatar";
+    avatar.textContent = role === "user" ? "B" : "H";
+    const bubble = document.createElement("div");
+    bubble.className = "chat-bubble";
+    const head = document.createElement("div");
+    head.className = "chat-message-head";
+    const speaker = document.createElement("strong");
+    speaker.textContent = role === "user" ? "Bạn" : "Hana · Transformer";
+    const time = document.createElement("time");
+    time.textContent = new Date().toLocaleTimeString();
+    head.append(speaker, time);
+    const paragraph = document.createElement("p");
+    paragraph.textContent = content;
+    bubble.append(head, paragraph);
+    message.append(avatar, bubble);
+    feed.append(message);
+    feed.scrollTop = feed.scrollHeight;
+    return paragraph;
+  }
+
   function setWorkflowProgress(step, status, detail) {
     const panel = $("#workflow-live-progress");
     if (!panel) return;
@@ -293,9 +325,50 @@
     const transformerReport = latestTransformer && latestTransformer.report;
     const transformerHistory = transformerReport && Array.isArray(transformerReport.history) ? transformerReport.history : [];
     const transformerHistoryRows = transformerHistory.slice(-12).reverse().map((item) => ({ cells: [item.epoch, fmtFloat(item.train_loss, 5), fmtFloat(item.validation_loss, 5), fmtFloat(item.validation_perplexity, 3)] }));
+    const latestInstruction = data.latest_instruction || null;
+    const instructionReport = latestInstruction && latestInstruction.report;
+    const instructionHistory = instructionReport && Array.isArray(instructionReport.history) ? instructionReport.history : [];
+    const instructionDatasets = Array.isArray(data.instruction_datasets) ? data.instruction_datasets : [];
+    const availableSplits = instructionDatasets.flatMap((dataset) => (dataset.splits || []).map((split) => ({...split, source_filename:dataset.source_filename})));
+    const instructionDatasetRows = instructionDatasets.map((dataset) => ({ cells: [
+      { html: `<strong>${esc(dataset.source_filename || dataset.dataset_id)}</strong><small class="muted">v${fmtInt(dataset.version_number || 1)} · ${dataset.parent_dataset_id ? `con của ${esc(dataset.parent_dataset_id)}` : "phiên bản gốc"}</small><small class="muted mono">${esc(dataset.dataset_id)}</small>` },
+      { text: fmtInt(dataset.record_count), num: true },
+      { text: fmtInt(dataset.duplicate_count), num: true },
+      { text: fmtInt(dataset.quality && dataset.quality.short_responses_under_8_chars), num: true },
+      { html: `<span class="mono">${esc(String(dataset.source_sha256 || "").slice(0, 16))}…</span>` },
+      { text: `${fmtInt((dataset.reviewed_indices || []).length)} đã duyệt · ${fmtTimeShort(dataset.created_at)}` },
+      { html: `<button class="btn btn-small" type="button" data-action="preview-instruction-dataset" data-dataset-id="${esc(dataset.dataset_id)}">Xem dữ liệu</button>`, num: true },
+    ] }));
+    const instructionHistoryRows = instructionHistory.slice(-12).reverse().map((item) => ({ cells: [item.epoch, fmtFloat(item.train_loss, 5), fmtFloat(item.validation_loss, 5), fmtFloat(item.validation_perplexity, 3)] }));
+    const trainingRuns = Array.isArray(data.instruction_training_history) ? data.instruction_training_history : [];
+    const experiments = Array.isArray(data.language_experiments) ? data.language_experiments : [];
+    const evaluationSets = Array.isArray(data.evaluation_sets) ? data.evaluation_sets : [];
+    const evaluationRuns = Array.isArray(data.evaluation_runs) ? data.evaluation_runs : [];
+    const experimentRows = experiments.slice(0, 12).map((run) => ({cells:[
+      {html:`<label><input type="checkbox" class="language-experiment-choice" value="${esc(run.run_id)}"> ${esc(run.model_id || run.run_id)}</label>`},
+      esc(run.dataset_id || "JSONL trực tiếp"), fmtFloat(run.train_loss,5), fmtFloat(run.validation_loss,5),
+      `d${fmtInt(run.training_config && run.training_config.d_model)} · ${fmtInt(run.training_config && run.training_config.n_layers)} block · seed ${fmtInt(run.training_config && run.training_config.seed)}`,
+      esc(String(run.checkpoint_sha256 || "chưa có").slice(0,16)), fmtTimeShort(run.completed_at)
+    ]}));
+    const evaluationSetRows = evaluationSets.map((set) => ({cells:[esc(set.name),fmtInt(set.case_count),esc(set.evaluation_set_id),{html:`<button class="btn btn-small btn-primary" type="button" data-action="run-language-evaluation" data-evaluation-set-id="${esc(set.evaluation_set_id)}">Chạy đánh giá</button>`}]}));
+    const evaluationRunRows = evaluationRuns.slice(0,8).map((run) => ({cells:[esc(run.run_id),esc(run.model_id),fmtInt(run.case_count),`${fmtInt(run.exact_match_count)} (${fmtFloat((run.exact_match_rate || 0)*100,1)}%)`,`${fmtInt(run.rated_cases)} · ${run.average_human_rating == null ? "chưa chấm" : fmtFloat(run.average_human_rating,2)+"/5"}`,fmtTimeShort(run.created_at),{html:`<details><summary>Xem ${fmtInt(run.results && run.results.length)} câu</summary>${(run.results || []).slice(0,30).map((item)=>`<article class="panel" style="margin:8px 0;padding:10px"><strong>Câu ${item.case_index+1}: ${esc(item.instruction)}</strong><p><b>Đáp án chuẩn:</b> ${esc(item.expected_response)}</p><p><b>Hana:</b> ${esc(item.generated_response)}</p><p class="muted">Exact match: ${item.exact_match ? "Có" : "Không"}</p><form class="evaluation-rating-form chat-composer" data-run-id="${esc(run.run_id)}" data-case-index="${item.case_index}"><select name="human_rating" required><option value="">Chấm 1–5</option>${[1,2,3,4,5].map((n)=>`<option value="${n}" ${Number(item.human_rating)===n?"selected":""}>${n}</option>`).join("")}</select><input name="review_note" value="${esc(item.review_note || "")}" placeholder="Nhận xét ngắn"><button class="btn btn-small" type="submit">Lưu đánh giá</button></form></article>`).join("")}${(run.results || []).length>30?`<p class="muted">Chỉ hiển thị 30/ ${run.results.length} câu đầu trong dashboard.</p>`:""}</details>`}]}));
+    const trainingRunRows = trainingRuns.slice(0, 10).map((run) => ({ cells: [
+      { html: `<strong>${esc(run.model_id || run.run_id)}</strong><small class="muted">${esc(run.dataset_id || "JSONL nhập trực tiếp")}</small>` },
+      { text: run.status || "—" },
+      { text: fmtInt(run.report && run.report.training_examples), num: true },
+      { text: fmtInt(run.report && run.report.validation_examples), num: true },
+      { text: fmtTimeShort(run.completed_at) },
+    ] }));
+    const datasetDetail = state.instructionDatasetDetail;
+    const datasetPreview = datasetDetail ? `<section class="panel" style="margin-top:18px"><div class="panel-head"><h3>Xem trước: ${esc(datasetDetail.dataset && datasetDetail.dataset.source_filename)}</h3><span class="tag tag-good">SHA-256 verified</span></div>
+      <p class="muted">${fmtInt(datasetDetail.quality && datasetDetail.quality.record_count)} bản ghi · instruction trung bình ${fmtFloat(datasetDetail.quality && datasetDetail.quality.instruction_chars && datasetDetail.quality.instruction_chars.average, 1)} ký tự · response trung bình ${fmtFloat(datasetDetail.quality && datasetDetail.quality.response_chars && datasetDetail.quality.response_chars.average, 1)} ký tự · ${fmtInt(datasetDetail.quality && datasetDetail.quality.short_responses_under_8_chars)} response ngắn cần xem lại.</p>
+      <form id="instruction-dataset-search-form" class="chat-composer"><input id="instruction-dataset-search" type="search" placeholder="Tìm trong instruction, input, response…"><button class="btn btn-primary" type="submit">Tìm</button></form>
+      ${table([{label:"#",num:true},{label:"Instruction"},{label:"Input"},{label:"Response"},{label:"Smart Editor"}], (datasetDetail.records || []).map((record) => ({cells:[record.index + 1, record.instruction, record.input || "—", record.response, {html:`<details><summary class="btn btn-small">Sửa / duyệt</summary><form class="instruction-record-editor-form stack-form" data-record-index="${record.index}"><label class="field"><span>Instruction</span><textarea name="instruction" rows="2" required>${esc(record.instruction)}</textarea></label><label class="field"><span>Input</span><textarea name="input" rows="2">${esc(record.input || "")}</textarea></label><label class="field"><span>Response</span><textarea name="response" rows="3" required>${esc(record.response)}</textarea></label><label><input type="checkbox" name="approved"> Xác nhận bản ghi đã được duyệt</label><button class="btn btn-primary btn-small" type="submit">Lưu thành phiên bản mới</button></form></details>`}]})))}
+      <section class="panel" style="margin-top:14px"><div class="panel-head"><h4>Training Split Manager</h4><span class="tag tag-accent">Seeded · leakage-aware</span></div><p class="muted">Các bản ghi có cùng instruction + input đã chuẩn hóa sẽ luôn nằm cùng một tập, tránh rò rỉ câu hỏi giữa train và validation.</p><form id="instruction-split-form" class="chat-composer"><input name="seed" type="number" value="42" aria-label="Seed"><input name="validation_fraction" type="number" min="0.05" max="0.5" step="0.05" value="0.2" aria-label="Validation fraction"><button class="btn btn-primary" type="submit">Tạo split manifest</button></form>${state.instructionSplitManifest && state.instructionSplitManifest.dataset_id === datasetDetail.dataset.dataset_id ? `<p class="panel-note">Split ID: <code>${esc(state.instructionSplitManifest.split_id)}</code> · Train ${fmtInt(state.instructionSplitManifest.train_count)} · Validation ${fmtInt(state.instructionSplitManifest.validation_count)} · seed ${state.instructionSplitManifest.seed}. Manifest hash: ${esc(String(state.instructionSplitManifest.manifest_sha256 || "").slice(0,16))}…</p>` : `<p class="panel-note">Chưa tạo split manifest cho phiên bản này.</p>`}</section>
+      <p class="panel-note">Hiển thị ${fmtInt(datasetDetail.records && datasetDetail.records.length)} / ${fmtInt(datasetDetail.pagination && datasetDetail.pagination.total)} kết quả. Bản ghi bị cảnh báo không tự động bị xóa.</p></section>` : "";
     return `<section class="language-lab">
       <div class="section-intro"><span class="smart-input-kicker">HANA · TRAIN FROM RANDOM INITIALIZATION</span><h2>Mô hình ngôn ngữ tự xây dựng</h2><p>Huấn luyện trọng số mới trực tiếp bằng Rust. Không tải Qwen, GPT hay mô hình có sẵn.</p></div>
-      <div class="notice notice-warn"><strong>Phân biệt rõ hai mô hình:</strong> Bigram là baseline, chỉ nhìn token ngay trước. Transformer bên dưới là decoder một block, có causal multi-head self-attention, embedding vị trí, LayerNorm và FFN; trọng số khởi tạo ngẫu nhiên và được cập nhật bằng backprop + AdamW. Cả hai đều dùng validation theo tài liệu. Transformer hiện vẫn là mô hình thử nghiệm nhỏ, tokenizer còn tách theo khoảng trắng, chưa phải LLM quy mô lớn và chưa có năng lực suy luận tổng quát như ChatGPT.</div>
+      <div class="notice notice-warn"><strong>Trạng thái chính xác:</strong> Bigram là baseline. Transformer là decoder-only nhiều block, dùng causal multi-head self-attention, BPE tiếng Việt, LayerNorm và FFN; trọng số được khởi tạo ngẫu nhiên. Bên dưới có thêm huấn luyện instruction chỉ tính loss trên câu trả lời của Hana. Đây vẫn là mô hình nhỏ thử nghiệm, chưa phải LLM quy mô lớn và chưa được chứng minh có khả năng trả lời tiếng Việt tốt.</div>
       <div class="grid grid-2 language-grid">
         <section class="panel"><div class="panel-head"><h3>1. Dữ liệu huấn luyện</h3><span class="tag tag-neutral">UTF-8 text</span></div>
           <form id="language-train-form" class="stack-form">
@@ -339,6 +412,46 @@
       <section class="panel language-generate" style="margin-top:18px"><div class="panel-head"><h3>5. Chat thử với Transformer riêng của Hana</h3><span class="tag ${latestTransformer && latestTransformer.available ? "tag-good" : "tag-warn"}">${latestTransformer && latestTransformer.available ? "Checkpoint sẵn sàng" : "Chưa train Transformer"}</span></div>
         <form id="transformer-generate-form" class="chat-composer"><textarea id="transformer-prompt" rows="2" maxlength="4000" placeholder="Nhập prompt để Transformer tự sinh phần tiếp theo…" required></textarea><button class="btn btn-primary" type="submit" ${latestTransformer && latestTransformer.available ? "" : "disabled"}>Chat với Transformer</button></form>
         <pre id="transformer-generated" class="json-view" hidden></pre>
+      </section>
+      <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>6. Data Input · Kho dữ liệu hội thoại</h3><span class="tag tag-accent">JSONL · versioned</span></div>
+        <p class="muted">Tải tệp JSONL UTF-8 theo schema <code>instruction</code>, <code>input</code> tùy chọn, <code>response</code>. Hana kiểm tra từng dòng, loại bản ghi trùng theo nội dung chuẩn hóa, lưu tệp gốc, bản ghi chuẩn hóa và metadata SHA-256. Không tự tạo thêm dữ liệu.</p>
+        <form id="instruction-dataset-upload-form" class="input-form"><label class="field field-wide"><span>Chọn tệp dữ liệu hội thoại (.jsonl, tối đa 5 MiB)</span><input id="instruction-dataset-file" type="file" accept=".jsonl,application/jsonl,application/x-ndjson" required></label><div class="form-actions"><button class="btn btn-primary" type="submit">Kiểm tra và nhập dataset</button></div></form>
+        <div class="section-label" style="margin-top:18px">Dataset đã nhập · ${instructionDatasets.length} phiên bản</div>
+        ${instructionDatasetRows.length ? table([{label:"Dataset"},{label:"Bản ghi hợp lệ",num:true},{label:"Trùng đã bỏ",num:true},{label:"Response ngắn",num:true},{label:"SHA-256"},{label:"Ngày nhập"},{label:"",num:true}], instructionDatasetRows) : emptyState("Chưa có dataset hội thoại", "Tải lên JSONL thật của bạn để bắt đầu xây dựng kho dữ liệu huấn luyện.")}
+        ${datasetPreview}
+        <p class="panel-note">Kho riêng: <code>data/language/instruction/</code>. Dataset đã nhập không tự động bắt đầu huấn luyện.</p>
+      </section>
+      <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>Lịch sử huấn luyện Instruction SFT</h3><span class="meta">${trainingRuns.length} lần chạy</span></div>
+        <p class="muted">Mỗi lần chạy lưu model ID, dataset ID, SHA-256 của normalized dataset, cấu hình, báo cáo và checkpoint để truy vết nguồn huấn luyện.</p>
+        ${trainingRunRows.length ? table([{label:"Run / Dataset"},{label:"Trạng thái"},{label:"Train targets",num:true},{label:"Validation targets",num:true},{label:"Hoàn tất"}], trainingRunRows) : emptyState("Chưa có lịch sử huấn luyện", "Lịch sử sẽ xuất hiện sau lần Instruction SFT đầu tiên.")}
+      </section>
+      <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>Training Experiment Manager</h3><span class="tag tag-accent">Compare runs</span></div><p class="muted">Chọn tối đa 10 lần chạy để so sánh loss, dataset hash, cấu hình và checkpoint. Loss chỉ là chỉ số huấn luyện, không thay thế đánh giá chất lượng hội thoại.</p>${experimentRows.length ? table([{label:"Run"},{label:"Dataset"},{label:"Train loss",num:true},{label:"Validation loss",num:true},{label:"Cấu hình"},{label:"Checkpoint SHA-256"},{label:"Hoàn tất"}],experimentRows) : emptyState("Chưa có experiment","Huấn luyện Instruction SFT để tạo experiment đầu tiên.")}<button class="btn btn-primary" type="button" data-action="compare-language-experiments">So sánh các lần chạy đã chọn</button>${state.experimentComparison ? table([{label:"Run"},{label:"Train loss"},{label:"Validation loss"},{label:"Train targets"},{label:"Validation targets"},{label:"Config / checkpoint"}],state.experimentComparison.experiments.map((run)=>({cells:[run.run_id,fmtFloat(run.train_loss,5),fmtFloat(run.validation_loss,5),fmtInt(run.training_examples),fmtInt(run.validation_examples),`${JSON.stringify(run.training_config)} · ${String(run.checkpoint_sha256 || "").slice(0,16)}…`]}))) : ""}</section>
+      <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>Hana Evaluation Center</h3><span class="tag tag-accent">Held-out · manual review</span></div><p class="muted">Bộ đánh giá được lưu riêng tại <code>data/language/evaluation/</code>, không được dùng trong Instruction SFT. Tạo 2–500 test cases với schema instruction, input tùy chọn và expected_response. Exact match chỉ đo trùng chuỗi; điểm 1–5 và nhận xét thủ công mới là bước rà soát chất lượng ngữ nghĩa.</p><form id="language-evaluation-set-form" class="stack-form"><label class="field"><span>Tên bộ kiểm thử</span><input name="name" required maxlength="100" placeholder="Ví dụ: Kiểm thử tiếng Việt cơ bản"></label><label class="field"><span>Test cases dạng JSON (mảng)</span><textarea name="cases" rows="7" required placeholder='[{"instruction":"Giải thích AI bằng tiếng Việt","expected_response":"AI là trí tuệ nhân tạo."},{"instruction":"Bạn là ai?","expected_response":"Tôi là Hana."}]'></textarea></label><button class="btn btn-primary" type="submit">Tạo bộ kiểm thử độc lập</button></form>${evaluationSetRows.length ? table([{label:"Bộ kiểm thử"},{label:"Số câu",num:true},{label:"ID"},{label:""}],evaluationSetRows) : emptyState("Chưa có bộ kiểm thử","Tạo test set riêng sau khi đã chuẩn bị câu hỏi và đáp án chuẩn.")}${evaluationRunRows.length ? `<h4 style="margin-top:16px">Các lần đánh giá gần đây</h4>${table([{label:"Run"},{label:"Model"},{label:"Cases",num:true},{label:"Exact match"},{label:"Đã chấm"},{label:"Ngày chạy"},{label:"Duyệt thủ công"}],evaluationRunRows)}` : ""}</section>
+      <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>7. Huấn luyện hội thoại có giám sát (Instruction SFT)</h3><span class="tag tag-accent">Assistant-only loss</span></div>
+        <p class="muted">Mỗi dòng là một JSON object gồm <code>instruction</code>, <code>response</code> và <code>input</code> tùy chọn. Cần tối thiểu 2 bản ghi. Prompt chỉ làm ngữ cảnh; chỉ token trong response được dùng để tính loss và cập nhật trọng số.</p>
+        <form id="instruction-train-form" class="stack-form">
+          <label class="field"><span>Dùng dataset đã nhập (ưu tiên) hoặc dán JSONL bên dưới</span><select id="instruction-dataset-select" name="dataset_id"><option value="">-- Chọn dataset đã nhập / dùng JSONL dán --</option>${instructionDatasets.map((dataset) => `<option value="${esc(dataset.dataset_id)}">${esc(dataset.source_filename)} · ${fmtInt(dataset.record_count)} bản ghi · ${esc(dataset.dataset_id)}</option>`).join("")}</select></label>
+          <label class="field"><span>Split manifest đã lưu (tùy chọn)</span><select id="instruction-split-select" name="split_id"><option value="">-- Dùng split mặc định của SFT --</option>${availableSplits.map((split)=>`<option value="${esc(split.split_id)}" ${state.instructionSplitManifest && state.instructionSplitManifest.split_id===split.split_id?"selected":""}>${esc(split.source_filename)} · train ${fmtInt(split.train_count)} / val ${fmtInt(split.validation_count)} · seed ${split.seed} · ${esc(split.split_id)}</option>`).join("")}${state.instructionSplitManifest && !availableSplits.some((split)=>split.split_id===state.instructionSplitManifest.split_id)?`<option value="${esc(state.instructionSplitManifest.split_id)}" selected>Vừa tạo · ${esc(state.instructionSplitManifest.split_id)}</option>`:""}</select><small>Chỉ dùng split thuộc đúng dataset đã chọn; API sẽ kiểm tra dataset hash trước khi train.</small></label>
+          <label class="field"><span>JSONL thủ công (tùy chọn nếu đã chọn dataset)</span><textarea id="instruction-jsonl" rows="7" maxlength="4500000" placeholder='{"instruction":"Bạn là ai?","response":"Tôi là Hana."}\n{"instruction":"AI là gì?","response":"AI là trí tuệ nhân tạo."}'></textarea><small>Chỉ dữ liệu người dùng cung cấp mới được dùng để huấn luyện; ví dụ chỉ minh họa schema.</small></label>
+          <div class="form-grid form-grid-2">
+            <label class="field"><span>Epochs</span><input name="epochs" type="number" min="1" max="100" value="10"></label>
+            <label class="field"><span>Learning rate</span><input name="learning_rate" type="number" min="0.00001" max="0.1" step="0.0001" value="0.001"></label>
+            <label class="field"><span>d_model</span><input name="d_model" type="number" min="4" max="128" step="4" value="32"></label>
+            <label class="field"><span>Attention heads</span><input name="n_heads" type="number" min="1" max="16" value="4"></label>
+            <label class="field"><span>Decoder blocks</span><input name="n_layers" type="number" min="1" max="8" value="2"></label>
+            <label class="field"><span>Context length</span><input name="max_seq_len" type="number" min="2" max="256" value="128"></label>
+            <label class="field"><span>FFN hidden size</span><input name="ff_hidden_size" type="number" min="1" max="512" value="128"></label>
+            <label class="field"><span>Vocabulary cap (min 137)</span><input name="max_vocab" type="number" min="137" max="50000" value="4000"></label>
+            <label class="field"><span>Seed</span><input name="seed" type="number" value="42"></label>
+          </div>
+          <button class="btn btn-primary" type="submit" ${data.instruction_training ? "disabled" : ""}><span>${data.instruction_training ? "Đang huấn luyện instruction…" : "Huấn luyện mô hình hội thoại từ đầu"}</span></button>
+        </form>
+        ${latestInstruction && latestInstruction.available ? `<div class="section-label" style="margin-top:18px">Instruction checkpoint mới nhất</div><dl class="def-grid"><div><dt>Model ID</dt><dd>${esc(latestInstruction.model_id)}</dd></div><div><dt>Task</dt><dd>${esc(instructionReport && instructionReport.task_type)}</dd></div><div><dt>Parameters</dt><dd>${fmtInt(instructionReport && instructionReport.parameter_count)}</dd></div><div><dt>Blocks</dt><dd>${fmtInt(instructionReport && instructionReport.n_layers)}</dd></div><div><dt>Assistant train targets</dt><dd>${fmtInt(instructionReport && instructionReport.training_examples)}</dd></div><div><dt>Assistant validation targets</dt><dd>${fmtInt(instructionReport && instructionReport.validation_examples)}</dd></div><div><dt>Final train loss</dt><dd>${fmtFloat(instructionHistory.length ? instructionHistory[instructionHistory.length - 1].train_loss : null, 5)}</dd></div><div><dt>Final validation loss</dt><dd>${fmtFloat(instructionHistory.length ? instructionHistory[instructionHistory.length - 1].validation_loss : null, 5)}</dd></div></dl><p class="chat-detail">Checkpoint: <code>${esc(latestInstruction.checkpoint)}</code></p>${table([{label:"Epoch"},{label:"Train loss",num:true},{label:"Validation loss",num:true},{label:"Validation ppl",num:true}], instructionHistoryRows)}` : emptyState("Chưa có instruction checkpoint", "Huấn luyện thành công sẽ tạo checkpoint riêng trong models/language/chat/; không ghi đè mô hình phân loại hoặc Transformer text.")}
+      </section>
+      <section class="panel language-generate" style="margin-top:18px"><div class="panel-head"><h3>8. Hana Chatbox · mô hình đã instruction-tune</h3><span class="tag ${latestInstruction && latestInstruction.available ? "tag-good" : "tag-warn"}">${latestInstruction && latestInstruction.available ? "Có checkpoint hội thoại" : "Cần huấn luyện instruction"}</span></div>
+        <p class="muted">Chatbox này gọi trực tiếp checkpoint instruction của Hana. Nếu mô hình còn nhỏ hoặc dữ liệu ít, câu trả lời có thể chưa rõ nghĩa.</p>
+        <div class="hana-chat-layout"><aside class="hana-chat-sidebar"><button class="btn btn-primary" id="instruction-chat-new" data-action="new-instruction-conversation" type="button" ${latestInstruction && latestInstruction.available ? "" : "disabled"}>＋ Cuộc trò chuyện mới</button><div id="instruction-chat-conversations"><p class="muted">Đang tải lịch sử…</p></div><details class="hana-memory-box"><summary>Bộ nhớ dài hạn</summary><form id="hana-memory-form"><textarea name="content" rows="3" maxlength="2000" placeholder="Thông tin muốn Hana ghi nhớ…" required></textarea><input name="category" maxlength="40" placeholder="Phân loại (tuỳ chọn)"><button class="btn btn-small" type="submit">Lưu bộ nhớ</button></form><p class="muted">Chỉ lưu thông tin khi bạn chủ động nhập và xác nhận.</p></details></aside><div class="hana-chat-main"><div id="instruction-chat-log" class="chat-feed" aria-live="polite"><div class="chat-empty">${latestInstruction && latestInstruction.available ? "Tạo cuộc trò chuyện mới hoặc chọn một cuộc trò chuyện đã lưu." : "Chưa có checkpoint instruction để trả lời. Hãy huấn luyện ở mục 6 trước."}</div></div>
+        <form id="instruction-chat-form" class="chat-composer"><textarea id="instruction-chat-message" rows="2" maxlength="4000" placeholder="Nhắn tin cho Hana…" required></textarea><button class="btn btn-primary" type="submit" ${latestInstruction && latestInstruction.available ? "" : "disabled"}>Gửi</button></form></div></div>
       </section>
     </section>`;
   }
@@ -1290,6 +1403,7 @@
         }
       }
       mainEl.innerHTML = renderCurrent(data);
+      if (view === "language") refreshInstructionConversations();
       showBanner("");
       const now = new Date();
       updatedEl.textContent = `Updated ${now.toLocaleTimeString()}`;
@@ -1335,6 +1449,88 @@
     state.toastTimer = setTimeout(() => toastEl.classList.remove("is-visible"), 3600);
   }
 
+  async function refreshInstructionConversations() {
+    const host = $("#instruction-chat-conversations");
+    if (!host) return;
+    try {
+      const result = await api("/api/language/conversations");
+      state.chatConversations = result.conversations || [];
+      host.innerHTML = state.chatConversations.length ? state.chatConversations.map((item) =>
+        `<button type="button" class="hana-conversation-item ${item.conversation_id === state.activeConversationId ? "is-active" : ""}" data-action="open-instruction-conversation" data-conversation-id="${esc(item.conversation_id)}"><strong>${esc(item.title || "Cuộc trò chuyện")}</strong><small>${fmtTimeShort(item.updated_at)}</small></button>`
+      ).join("") : `<p class="muted">Chưa có cuộc trò chuyện nào.</p>`;
+      if (state.activeConversationId) {
+        const active = state.chatConversations.some((item) => item.conversation_id === state.activeConversationId);
+        if (active && $("#instruction-chat-log")) {
+          const conversation = await api(`/api/language/conversations/${encodeURIComponent(state.activeConversationId)}`);
+          const feed = $("#instruction-chat-log");
+          feed.innerHTML = "";
+          for (const item of conversation.messages || []) appendInstructionChatMessage(item.role, item.content || "");
+          if (!(conversation.messages || []).length) feed.innerHTML = `<div class="chat-empty">Hãy bắt đầu cuộc trò chuyện.</div>`;
+        } else if (!active) {
+          state.activeConversationId = null;
+        }
+      }
+    } catch (err) {
+      host.innerHTML = `<p class="muted">Không tải được lịch sử: ${esc(err.message)}</p>`;
+    }
+  }
+
+  async function openInstructionConversation(conversationId) {
+    state.activeConversationId = conversationId;
+    await refreshInstructionConversations();
+  }
+
+  async function createInstructionConversation() {
+    const result = await api("/api/language/conversations", { method: "POST", body: { title: "Cuộc trò chuyện mới" } });
+    await openInstructionConversation(result.conversation_id);
+    $("#instruction-chat-message")?.focus();
+  }
+
+  async function streamInstructionMessage(conversationId, message) {
+    const headers = { "content-type": "application/json", "accept": "text/event-stream" };
+    if (state.apiKey) headers["x-api-key"] = state.apiKey;
+    const response = await fetch(`/api/language/conversations/${encodeURIComponent(conversationId)}/messages`, {
+      method: "POST", headers, cache: "no-store",
+      body: JSON.stringify({ message, max_new_tokens: 128, temperature: 0.7 }),
+    });
+    if (!response.ok) {
+      let detail = `Lỗi API (${response.status})`;
+      try { const data = await response.json(); detail = data.detail || detail; } catch (_) {}
+      throw new Error(detail);
+    }
+    const feed = $("#instruction-chat-log");
+    feed?.querySelector(".chat-empty")?.remove();
+    const paragraph = appendInstructionChatMessage("assistant", "");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let final = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary;
+      while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+        const block = buffer.slice(0, boundary); buffer = buffer.slice(boundary + 2);
+        const eventName = (block.match(/^event:\s*(.+)$/m) || [])[1] || "message";
+        const dataLine = (block.match(/^data:\s*(.+)$/m) || [])[1];
+        if (!dataLine) continue;
+        let data; try { data = JSON.parse(dataLine); } catch (_) { continue; }
+        if (eventName === "token" && paragraph) {
+          paragraph.textContent += data.delta || "";
+          if (feed) feed.scrollTop = feed.scrollHeight;
+        } else if (eventName === "done") {
+          final = data;
+          if (paragraph && !paragraph.textContent) paragraph.textContent = data.assistant_response || "Hana chưa tạo được câu trả lời.";
+        } else if (eventName === "error") {
+          throw new Error(data.message || "Không thể sinh câu trả lời.");
+        }
+      }
+    }
+    await refreshInstructionConversations();
+    return final;
+  }
+
   // ------------------------------------------------------------------
   // Interactions
   // ------------------------------------------------------------------
@@ -1374,7 +1570,11 @@
     if (!actionEl) return;
     const action = actionEl.dataset.action;
 
-    if (action === "retry") {
+    if (action === "new-instruction-conversation") {
+      try { await createInstructionConversation(); } catch (err) { toast(err.message, true); }
+    } else if (action === "open-instruction-conversation") {
+      try { await openInstructionConversation(actionEl.dataset.conversationId); } catch (err) { toast(err.message, true); }
+    } else if (action === "retry") {
       loadView(state.view);
     } else if (action === "refresh") {
       loadView(state.view);
@@ -1410,6 +1610,32 @@
           toast(err.message, true);
         }
       }
+    } else if (action === "preview-instruction-dataset") {
+      const datasetId = actionEl.dataset.datasetId;
+      if (!datasetId) return;
+      try {
+        state.instructionDatasetDetail = await api(`/api/language/datasets/${encodeURIComponent(datasetId)}?limit=50`);
+        mainEl.innerHTML = renderLanguageLab(state.lastData || {});
+      } catch (err) {
+        toast(err.message || "Không thể đọc dataset.", true);
+      }
+    } else if (action === "compare-language-experiments") {
+      const runIds = Array.from(document.querySelectorAll(".language-experiment-choice:checked")).map((node) => node.value);
+      if (!runIds.length || runIds.length > 10) { toast("Chọn từ 1 đến 10 experiment để so sánh.", true); return; }
+      try {
+        state.experimentComparison = await api(`/api/language/experiments/compare?run_ids=${encodeURIComponent(runIds.join(","))}`);
+        mainEl.innerHTML = renderLanguageLab(state.lastData || {});
+      } catch (err) { toast(err.message || "Không thể so sánh experiment.", true); }
+    } else if (action === "run-language-evaluation") {
+      const evaluationSetId = actionEl.dataset.evaluationSetId;
+      if (!evaluationSetId) return;
+      actionEl.disabled = true;
+      try {
+        const result = await api(`/api/language/evaluation-sets/${encodeURIComponent(evaluationSetId)}/run`, {method:"POST",body:{}});
+        toast(`Đã đánh giá ${fmtInt(result.case_count)} câu bằng ${result.model_id}. Exact match chỉ là chỉ số đối chiếu chuỗi; cần duyệt phản hồi thực tế.`);
+        await loadView("language");
+      } catch (err) { toast(err.message || "Không thể chạy đánh giá.", true); }
+      finally { actionEl.disabled = false; }
     } else if (action === "train-dataset") {
       const datasetId = actionEl.dataset.datasetId;
       const selected = (state.lastData && state.lastData.uploaded_datasets || [])
@@ -1622,6 +1848,82 @@
   }));
 
   document.addEventListener("submit", async (event) => {
+    const evaluationRatingForm = event.target.closest(".evaluation-rating-form");
+    if (evaluationRatingForm) {
+      event.preventDefault();
+      const values = new FormData(evaluationRatingForm);
+      const runId = evaluationRatingForm.dataset.runId;
+      const caseIndex = Number(evaluationRatingForm.dataset.caseIndex);
+      try {
+        await api(`/api/language/evaluation-runs/${encodeURIComponent(runId)}/ratings`, {method:"POST",body:{case_index:caseIndex,human_rating:Number(values.get("human_rating")),review_note:String(values.get("review_note") || "")}});
+        toast("Đã lưu đánh giá thủ công.");
+        await loadView("language");
+      } catch (err) { toast(err.message || "Không thể lưu đánh giá.", true); }
+      return;
+    }
+
+    const recordEditorForm = event.target.closest(".instruction-record-editor-form");
+    if (recordEditorForm) {
+      event.preventDefault();
+      const datasetId = state.instructionDatasetDetail && state.instructionDatasetDetail.dataset && state.instructionDatasetDetail.dataset.dataset_id;
+      if (!datasetId) { toast("Không xác định được dataset đang sửa.", true); return; }
+      const values = new FormData(recordEditorForm);
+      const index = Number(recordEditorForm.dataset.recordIndex);
+      const record = {instruction:String(values.get("instruction") || ""),input:String(values.get("input") || ""),response:String(values.get("response") || "")};
+      try {
+        const result = await api(`/api/language/datasets/${encodeURIComponent(datasetId)}/records/${index}`, {method:"POST",body:{record,approved:values.has("approved")}});
+        state.instructionDatasetDetail = null; state.instructionSplitManifest = null;
+        toast(`Đã tạo phiên bản ${result.dataset.dataset_id}; bản gốc ${datasetId} được giữ nguyên.`);
+        await loadView("language");
+      } catch (err) { toast(err.message || "Không thể lưu phiên bản mới.", true); }
+      return;
+    }
+
+    const instructionSplitForm = event.target.closest("#instruction-split-form");
+    if (instructionSplitForm) {
+      event.preventDefault();
+      const datasetId = state.instructionDatasetDetail && state.instructionDatasetDetail.dataset && state.instructionDatasetDetail.dataset.dataset_id;
+      if (!datasetId) { toast("Hãy mở một dataset trước khi tạo split.", true); return; }
+      const values = new FormData(instructionSplitForm);
+      try {
+        state.instructionSplitManifest = await api(`/api/language/datasets/${encodeURIComponent(datasetId)}/splits`, {method:"POST",body:{seed:Number(values.get("seed")),validation_fraction:Number(values.get("validation_fraction"))}});
+        mainEl.innerHTML = renderLanguageLab(state.lastData || {});
+        toast(`Đã lưu split ${state.instructionSplitManifest.split_id}.`);
+      } catch (err) { toast(err.message || "Không thể tạo split.", true); }
+      return;
+    }
+
+    const evaluationSetForm = event.target.closest("#language-evaluation-set-form");
+    if (evaluationSetForm) {
+      event.preventDefault();
+      const values = new FormData(evaluationSetForm);
+      let cases;
+      try { cases = JSON.parse(String(values.get("cases") || "")); }
+      catch (_) { toast("Test cases phải là một mảng JSON hợp lệ.", true); return; }
+      if (!Array.isArray(cases)) { toast("Test cases phải là một mảng JSON.", true); return; }
+      try {
+        const created = await api("/api/language/evaluation-sets", {method:"POST",body:{name:String(values.get("name") || ""),cases}});
+        toast(`Đã tạo bộ kiểm thử ${created.evaluation_set_id} với ${fmtInt(created.case_count)} câu. Bộ này được cách ly khỏi training.`);
+        await loadView("language");
+      } catch (err) { toast(err.message || "Không thể tạo evaluation set.", true); }
+      return;
+    }
+
+    const instructionDatasetSearchForm = event.target.closest("#instruction-dataset-search-form");
+    if (instructionDatasetSearchForm) {
+      event.preventDefault();
+      if (!state.instructionDatasetDetail || !state.instructionDatasetDetail.dataset) return;
+      const datasetId = state.instructionDatasetDetail.dataset.dataset_id;
+      const query = new URLSearchParams({ q: $("#instruction-dataset-search").value.trim(), limit: "50" });
+      try {
+        state.instructionDatasetDetail = await api(`/api/language/datasets/${encodeURIComponent(datasetId)}?${query}`);
+        mainEl.innerHTML = renderLanguageLab(state.lastData || {});
+      } catch (err) {
+        toast(err.message || "Không thể tìm trong dataset.", true);
+      }
+      return;
+    }
+
     const languageTrainForm = event.target.closest("#language-train-form");
     if (languageTrainForm) {
       event.preventDefault();
@@ -1680,6 +1982,110 @@
         button.disabled = false;
         button.querySelector("span").textContent = "Khởi tạo Transformer và huấn luyện";
       }
+      return;
+    }
+
+    const instructionDatasetUploadForm = event.target.closest("#instruction-dataset-upload-form");
+    if (instructionDatasetUploadForm) {
+      event.preventDefault();
+      const file = $("#instruction-dataset-file").files[0];
+      if (!file) { toast("Hãy chọn tệp JSONL.", true); return; }
+      if (file.size > 5 * 1024 * 1024) { toast("Tệp JSONL vượt giới hạn 5 MiB.", true); return; }
+      const button = instructionDatasetUploadForm.querySelector("button[type=submit]");
+      button.disabled = true; button.textContent = "Đang kiểm tra JSONL…";
+      try {
+        const params = new URLSearchParams({ filename: file.name });
+        const headers = { "content-type": "application/x-ndjson" };
+        if (state.apiKey) headers["x-api-key"] = state.apiKey;
+        const response = await fetch(`/api/language/datasets/upload?${params}`, { method: "POST", headers, body: file, cache: "no-store" });
+        const raw = await response.text(); let result = null;
+        try { result = raw ? JSON.parse(raw) : null; } catch (_) {}
+        if (!response.ok) throw new Error(result && result.detail || `JSONL upload failed (${response.status})`);
+        toast(`Đã nhập ${result.dataset_id}: ${fmtInt(result.record_count)} bản ghi hợp lệ, bỏ ${fmtInt(result.duplicate_count)} bản ghi trùng.`);
+        await loadView("language");
+      } catch (err) { toast(err.message || "Không thể nhập dataset.", true); }
+      finally { button.disabled = false; button.textContent = "Kiểm tra và nhập dataset"; }
+      return;
+    }
+
+    const instructionTrainForm = event.target.closest("#instruction-train-form");
+    if (instructionTrainForm) {
+      event.preventDefault();
+      const datasetId = $("#instruction-dataset-select").value;
+      const raw = $("#instruction-jsonl").value.trim();
+      let records = null;
+      if (!datasetId) {
+        if (!raw) { toast("Chọn dataset đã nhập hoặc dán JSONL trước khi huấn luyện.", true); return; }
+        records = [];
+        for (const [index, line] of raw.split(/\r?\n/).entries()) {
+          if (!line.trim()) continue;
+          try { records.push(JSON.parse(line)); }
+          catch (_) { toast(`JSONL dòng ${index + 1} không hợp lệ. Mỗi dòng phải là một JSON object.`, true); return; }
+        }
+        if (records.length < 2) { toast("Cần ít nhất 2 bản ghi instruction/response để tách validation.", true); return; }
+        const invalid = records.findIndex((record) => !record || typeof record !== "object" || Array.isArray(record) || typeof record.instruction !== "string" || !record.instruction.trim() || typeof record.response !== "string" || !record.response.trim() || (record.input !== undefined && typeof record.input !== "string"));
+        if (invalid >= 0) { toast(`Bản ghi ${invalid + 1} cần instruction và response dạng chuỗi; input là tùy chọn.`, true); return; }
+      }
+      const values = new FormData(instructionTrainForm);
+      const body = Object.fromEntries(["epochs", "learning_rate", "d_model", "n_heads", "n_layers", "max_seq_len", "ff_hidden_size", "max_vocab", "seed"].map((key) => [key, Number(values.get(key))]));
+      if (body.d_model % body.n_heads !== 0) { toast("d_model phải chia hết cho số attention heads.", true); return; }
+      const splitId = $("#instruction-split-select").value || null;
+      if (splitId) {
+        const selectedSplit = availableSplits.find((split) => split.split_id === splitId) || state.instructionSplitManifest;
+        if (!datasetId || !selectedSplit || selectedSplit.dataset_id !== datasetId) { toast("Split manifest phải thuộc đúng dataset đang chọn.", true); return; }
+      }
+      const button = instructionTrainForm.querySelector("button[type=submit]");
+      button.disabled = true;
+      button.querySelector("span").textContent = "Đang học câu trả lời của Hana…";
+      try {
+        const result = await api("/api/language/transformer/chat/train", { method: "POST", body: { ...body, ...(datasetId ? { dataset_id: datasetId, ...(splitId ? {split_id:splitId} : {}) } : { records }) } });
+        const last = result.report.history[result.report.history.length - 1];
+        toast(`Đã tạo instruction model ${result.model_id}. Assistant targets: ${fmtInt(result.report.training_examples)} · validation loss: ${fmtFloat(last?.validation_loss, 4)}.`);
+        await loadView("language");
+      } catch (err) {
+        toast(err.message || "Instruction training failed", true);
+      } finally {
+        button.disabled = false;
+        button.querySelector("span").textContent = "Huấn luyện mô hình hội thoại từ đầu";
+      }
+      return;
+    }
+
+    const instructionChatForm = event.target.closest("#instruction-chat-form");
+    if (instructionChatForm) {
+      event.preventDefault();
+      const message = $("#instruction-chat-message").value.trim();
+      if (!message) return;
+      const button = instructionChatForm.querySelector("button[type=submit]");
+      const input = $("#instruction-chat-message");
+      if (!state.activeConversationId) {
+        try { await createInstructionConversation(); } catch (err) { toast(err.message, true); return; }
+      }
+      button.disabled = true;
+      input.disabled = true;
+      appendInstructionChatMessage("user", message);
+      input.value = "";
+      try {
+        await streamInstructionMessage(state.activeConversationId, message);
+      } catch (err) {
+        appendInstructionChatMessage("assistant", `Không thể tạo câu trả lời: ${err.message || "Lỗi API"}`);
+      } finally {
+        button.disabled = false;
+        input.disabled = false;
+        input.focus();
+      }
+      return;
+    }
+
+    const memoryForm = event.target.closest("#hana-memory-form");
+    if (memoryForm) {
+      event.preventDefault();
+      const values = new FormData(memoryForm);
+      try {
+        await api("/api/language/memories", { method: "POST", body: { content: String(values.get("content") || ""), category: String(values.get("category") || "general") } });
+        memoryForm.reset();
+        toast("Đã lưu bộ nhớ dài hạn. Hana sẽ truy xuất khi nội dung liên quan.");
+      } catch (err) { toast(err.message || "Không thể lưu bộ nhớ.", true); }
       return;
     }
 

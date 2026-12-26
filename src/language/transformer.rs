@@ -815,6 +815,71 @@ impl TransformerDecoderLanguageModel {
         Ok(self.tokenizer.decode(&ids))
     }
 
+    /// Generate incrementally and report newly decoded text after each sampled token.
+    /// This keeps the model and sampling state alive for the whole response.
+    pub fn generate_streaming<F>(
+        &self,
+        prompt: &str,
+        max_new_tokens: usize,
+        temperature: f64,
+        seed: u64,
+        mut on_delta: F,
+    ) -> Result<String>
+    where
+        F: FnMut(&str),
+    {
+        if !temperature.is_finite() || temperature <= 0.0 {
+            bail!("temperature must be finite and > 0");
+        }
+        let mut ids = self.tokenizer.encode(prompt);
+        ids.pop();
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut decoded = self.tokenizer.decode(&ids);
+        let mut generated = String::new();
+        for _ in 0..max_new_tokens {
+            let start = ids.len().saturating_sub(self.config.max_seq_len);
+            let mut probabilities = self.next_token_probabilities(&ids[start..])?;
+            for (token_id, probability) in probabilities.iter_mut().enumerate() {
+                *probability = probability.max(1e-12).ln() / temperature;
+                if ids
+                    .iter()
+                    .rev()
+                    .take(128)
+                    .filter(|&&seen| seen == token_id)
+                    .count()
+                    > 1
+                {
+                    *probability -= 0.8;
+                }
+            }
+            let maximum = probabilities
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            for probability in &mut probabilities {
+                *probability = (*probability - maximum).exp();
+            }
+            probabilities[0] = 0.0;
+            probabilities[self.tokenizer.bos_id()] = 0.0;
+            let distribution = WeightedIndex::new(&probabilities)
+                .map_err(|error| anyhow::anyhow!("cannot sample next token: {error}"))?;
+            let next_id = distribution.sample(&mut rng);
+            if next_id == self.tokenizer.eos_id() {
+                break;
+            }
+            ids.push(next_id);
+            let current = self.tokenizer.decode(&ids);
+            if let Some(delta) = current.strip_prefix(&decoded) {
+                if !delta.is_empty() {
+                    generated.push_str(delta);
+                    on_delta(delta);
+                }
+            }
+            decoded = current;
+        }
+        Ok(generated)
+    }
+
     #[cfg(test)]
     fn parameter_layout_for_test(&self) -> ParameterLayout {
         self.layout()
@@ -945,6 +1010,16 @@ mod tests {
 
     fn tiny_model() -> TransformerDecoderLanguageModel {
         tiny_model_with_layers(1)
+    }
+
+    #[test]
+    fn streaming_generation_emits_the_same_text_it_returns_without_prompt_prefix() {
+        let model = tiny_model();
+        let mut chunks = Vec::new();
+        let generated = model
+            .generate_streaming("hana", 6, 0.8, 19, |delta| chunks.push(delta.to_string()))
+            .unwrap();
+        assert_eq!(chunks.concat(), generated);
     }
 
     #[test]

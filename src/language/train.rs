@@ -410,7 +410,14 @@ pub struct InstructionRecord {
 pub fn read_instruction_jsonl(path: &Path) -> Result<Vec<InstructionRecord>> {
     let contents = std::fs::read_to_string(path)?;
     let mut records = Vec::new();
-    for (line_index, line) in contents.lines().enumerate() {
+    for (line_index, raw_line) in contents.lines().enumerate() {
+        // PowerShell 5.1's `Set-Content -Encoding utf8` writes a UTF-8 BOM.
+        // Accept it on the first JSONL record while keeping the file UTF-8.
+        let line = if line_index == 0 {
+            raw_line.trim_start_matches('\u{feff}')
+        } else {
+            raw_line
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -469,15 +476,48 @@ pub fn train_transformer_instruction_model(
     records: &[InstructionRecord],
     config: &TransformerTrainConfig,
 ) -> Result<(TransformerDecoderLanguageModel, TransformerTrainReport)> {
-    let records: Vec<&InstructionRecord> = records
+    let valid_records: Vec<InstructionRecord> = records
         .iter()
         .filter(|record| {
             !record.instruction.trim().is_empty() && !record.response.trim().is_empty()
         })
+        .cloned()
         .collect();
-    if records.len() < 2 {
+    if valid_records.len() < 2 {
         bail!("Provide at least two non-empty instruction/response records");
     }
+    let mut indices: Vec<usize> = (0..valid_records.len()).collect();
+    let mut split_rng = StdRng::seed_from_u64(config.seed);
+    indices.shuffle(&mut split_rng);
+    let validation_count = ((valid_records.len() as f64 * DEFAULT_VALIDATION_FRACTION).ceil()
+        as usize)
+        .clamp(1, valid_records.len() - 1);
+    let (validation_indices, training_indices) = indices.split_at(validation_count);
+    train_transformer_instruction_model_with_split(
+        &valid_records,
+        training_indices,
+        validation_indices,
+        config,
+    )
+}
+
+/// Train using a persisted, caller-provided record split. Indices refer to the
+/// original `records` slice; the two partitions must be disjoint and exhaustive
+/// over the selected records. Tokenizer fitting remains train-only.
+pub fn train_transformer_instruction_model_with_split(
+    records: &[InstructionRecord],
+    training_indices: &[usize],
+    validation_indices: &[usize],
+    config: &TransformerTrainConfig,
+) -> Result<(TransformerDecoderLanguageModel, TransformerTrainReport)> {
+    if records.len() < 2
+        || records
+            .iter()
+            .any(|record| record.instruction.trim().is_empty() || record.response.trim().is_empty())
+    {
+        bail!("Provide at least two non-empty instruction/response records");
+    }
+    let records: Vec<&InstructionRecord> = records.iter().collect();
     if config.epochs == 0
         || config.epochs > 500
         || config.max_vocab < 137
@@ -489,13 +529,18 @@ pub fn train_transformer_instruction_model(
         bail!("learning_rate must be finite and > 0");
     }
 
-    let mut indices: Vec<usize> = (0..records.len()).collect();
-    let mut split_rng = StdRng::seed_from_u64(config.seed);
-    indices.shuffle(&mut split_rng);
-    let validation_documents = ((records.len() as f64 * DEFAULT_VALIDATION_FRACTION).ceil()
-        as usize)
-        .clamp(1, records.len() - 1);
-    let (validation_indices, training_indices) = indices.split_at(validation_documents);
+    if training_indices.is_empty() || validation_indices.is_empty() {
+        bail!("Explicit instruction split requires non-empty train and validation partitions");
+    }
+    let mut selected = std::collections::HashSet::new();
+    for &index in training_indices.iter().chain(validation_indices.iter()) {
+        if index >= records.len() || !selected.insert(index) {
+            bail!("Explicit instruction split contains an invalid or repeated record index");
+        }
+    }
+    if selected.len() != records.len() {
+        bail!("Explicit instruction split must cover every record exactly once");
+    }
     let training_records: Vec<&InstructionRecord> =
         training_indices.iter().map(|&i| records[i]).collect();
     let validation_records: Vec<&InstructionRecord> =
@@ -786,6 +831,134 @@ mod tests {
             checkpoint.model.parameter_count()
         );
         assert!(loaded.model.generate("hana", 3, 0.8, 1).is_ok());
+    }
+
+    #[test]
+    fn instruction_examples_supervise_only_assistant_response_tokens() {
+        let records = vec![
+            InstructionRecord {
+                instruction: "Bạn là ai?".to_string(),
+                input: String::new(),
+                response: "Tôi là Hana.".to_string(),
+            },
+            InstructionRecord {
+                instruction: "Bạn làm gì?".to_string(),
+                input: "Trong dự án AI".to_string(),
+                response: "Tôi xử lý dữ liệu.".to_string(),
+            },
+        ];
+        let corpus: Vec<String> = records
+            .iter()
+            .map(|record| format!("{} {}", instruction_prompt(record), record.response))
+            .collect();
+        let tokenizer = Tokenizer::fit_bpe(corpus.iter().map(String::as_str), 256).unwrap();
+        let examples = make_instruction_examples(&tokenizer, &[&records[0]], 256);
+        let response_ids = tokenizer.encode(&records[0].response);
+        let targets: Vec<usize> = examples.iter().map(|example| example.target).collect();
+        assert_eq!(targets, response_ids[1..]);
+        assert!(examples.iter().all(|example| !example.context.is_empty()));
+        assert!(examples
+            .iter()
+            .any(|example| { tokenizer.decode(&example.context).contains("người dùng") }));
+    }
+
+    #[test]
+    fn instruction_training_creates_a_separate_assistant_only_checkpoint_report() {
+        let records = vec![
+            InstructionRecord {
+                instruction: "Chào Hana".into(),
+                input: String::new(),
+                response: "Xin chào bạn".into(),
+            },
+            InstructionRecord {
+                instruction: "Bạn tên gì".into(),
+                input: String::new(),
+                response: "Tôi tên Hana".into(),
+            },
+            InstructionRecord {
+                instruction: "Bạn làm gì".into(),
+                input: String::new(),
+                response: "Tôi học từ dữ liệu".into(),
+            },
+            InstructionRecord {
+                instruction: "Giải thích AI".into(),
+                input: String::new(),
+                response: "AI là trí tuệ nhân tạo".into(),
+            },
+            InstructionRecord {
+                instruction: "Giải thích Rust".into(),
+                input: String::new(),
+                response: "Rust là ngôn ngữ lập trình".into(),
+            },
+        ];
+        let config = TransformerTrainConfig {
+            epochs: 2,
+            learning_rate: 0.003,
+            d_model: 8,
+            n_heads: 2,
+            n_layers: 1,
+            max_seq_len: 64,
+            ff_hidden_size: 16,
+            max_vocab: 160,
+            seed: 91,
+        };
+        let (model, report) = train_transformer_instruction_model(&records, &config).unwrap();
+        assert_eq!(report.task_type, "assistant_only_instruction_finetuning");
+        assert_eq!(report.validation_documents, 1);
+        assert!(report.training_examples > 0 && report.validation_examples > 0);
+        assert_eq!(
+            report.trained_steps,
+            report.training_examples * config.epochs
+        );
+        assert_eq!(model.trained_steps, report.trained_steps);
+        assert!(report
+            .history
+            .iter()
+            .all(|item| item.train_loss.is_finite() && item.validation_loss.is_finite()));
+        let bundle = TransformerCheckpoint {
+            model,
+            config,
+            report,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("assistant_only.json");
+        bundle.save(&path).unwrap();
+        let loaded = TransformerCheckpoint::load(&path).unwrap();
+        assert_eq!(
+            loaded.report.task_type,
+            "assistant_only_instruction_finetuning"
+        );
+    }
+
+    #[test]
+    fn instruction_jsonl_parser_rejects_missing_response_and_bad_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bad.jsonl");
+        std::fs::write(&path, "{\"instruction\":\"hello\",\"response\":\"\"}\n").unwrap();
+        assert!(read_instruction_jsonl(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("empty response"));
+        std::fs::write(&path, "{not-json}\n").unwrap();
+        assert!(read_instruction_jsonl(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("line 1"));
+    }
+
+    #[test]
+    fn instruction_jsonl_parser_accepts_utf8_bom_and_optional_input() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("valid.jsonl");
+        std::fs::write(
+            &path,
+            "\u{feff}{\"instruction\":\"Chào\",\"response\":\"Xin chào\"}\n{\"instruction\":\"Bạn tên gì?\",\"input\":\"\",\"response\":\"Hana\"}\n",
+        )
+        .unwrap();
+        let records = read_instruction_jsonl(&path).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].instruction, "Chào");
+        assert_eq!(records[0].input, "");
     }
 
     #[test]

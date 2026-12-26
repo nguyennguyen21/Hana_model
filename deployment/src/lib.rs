@@ -6,14 +6,17 @@
 //! - Every request is logged and counted; `GET /metrics` exposes JSON counters.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, UNIX_EPOCH};
 
+use axum::body::Body;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -21,14 +24,17 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::stream;
 use hana::config::resolve_config;
 use hana::data::dataset::load_split;
 use hana::data::preprocess::prepare_data;
 use hana::data::versioning::{list_versions, unix_timestamp};
 use hana::evaluation::evaluate::{evaluate_model, macro_f1};
 use hana::language::{
-    train_language_model, train_transformer_language_model, LanguageCheckpoint,
-    LanguageTrainConfig, TransformerCheckpoint, TransformerTrainConfig,
+    train_language_model, train_transformer_instruction_model,
+    train_transformer_instruction_model_with_split, train_transformer_language_model,
+    InstructionRecord, LanguageCheckpoint, LanguageTrainConfig, TransformerCheckpoint,
+    TransformerTrainConfig,
 };
 use hana::models::checkpoint::Checkpoint;
 use hana::models::model::ModelKind;
@@ -36,8 +42,14 @@ use hana::models::registry::ModelRegistry;
 use hana::models::softmax_regression::argmax;
 use hana::training::train::train_model;
 use ndarray::Array2;
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+use unicode_normalization::UnicodeNormalization;
 
 const MAX_ROWS: usize = 256;
 const MAX_BATCH_ROWS: usize = 4096;
@@ -47,6 +59,8 @@ static NEXT_DATASET_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_ASSET_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_EXPERIMENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_LANGUAGE_MODEL_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CONVERSATION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CHAT_STORAGE_WRITE: AtomicU64 = AtomicU64::new(1);
 static TRAINING_IN_PROGRESS: AtomicU64 = AtomicU64::new(0);
 static LANGUAGE_TRAINING_IN_PROGRESS: AtomicU64 = AtomicU64::new(0);
 static TRANSFORMER_TRAINING_IN_PROGRESS: AtomicU64 = AtomicU64::new(0);
@@ -538,6 +552,49 @@ pub fn build_router(state: AppState) -> Router {
         .route("/models/{name}/rollback", post(rollback_model))
         .route("/api/overview", get(api_overview))
         .route("/api/datasets", get(api_datasets))
+        .route("/api/language/datasets", get(list_instruction_datasets))
+        .route(
+            "/api/language/datasets/{dataset_id}",
+            get(get_instruction_dataset),
+        )
+        .route(
+            "/api/language/datasets/{dataset_id}/records/{index}",
+            post(edit_instruction_dataset_record),
+        )
+        .route(
+            "/api/language/datasets/{dataset_id}/splits",
+            get(list_instruction_dataset_splits).post(create_instruction_dataset_split),
+        )
+        .route(
+            "/api/language/training-history",
+            get(list_instruction_training_history),
+        )
+        .route("/api/language/experiments", get(list_language_experiments))
+        .route(
+            "/api/language/experiments/compare",
+            get(compare_language_experiments),
+        )
+        .route(
+            "/api/language/evaluation-sets",
+            get(list_language_evaluation_sets).post(create_language_evaluation_set),
+        )
+        .route(
+            "/api/language/evaluation-sets/{evaluation_set_id}/run",
+            post(run_language_evaluation),
+        )
+        .route(
+            "/api/language/evaluation-runs",
+            get(list_language_evaluation_runs),
+        )
+        .route(
+            "/api/language/evaluation-runs/{run_id}/ratings",
+            post(rate_language_evaluation),
+        )
+        .route(
+            "/api/language/datasets/upload",
+            post(upload_instruction_dataset)
+                .layer(DefaultBodyLimit::max(MAX_LANGUAGE_CORPUS_BYTES)),
+        )
         .route(
             "/api/data/assets",
             get(list_data_assets)
@@ -571,6 +628,31 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/language/transformer/generate",
             post(api_language_transformer_generate),
+        )
+        .route(
+            "/api/language/transformer/chat/train",
+            post(api_language_instruction_train)
+                .layer(DefaultBodyLimit::max(MAX_LANGUAGE_CORPUS_BYTES)),
+        )
+        .route(
+            "/api/language/transformer/chat/generate",
+            post(api_language_instruction_generate),
+        )
+        .route(
+            "/api/language/conversations",
+            get(list_chat_conversations).post(create_chat_conversation),
+        )
+        .route(
+            "/api/language/conversations/{conversation_id}",
+            get(get_chat_conversation).delete(delete_chat_conversation),
+        )
+        .route(
+            "/api/language/conversations/{conversation_id}/messages",
+            post(send_chat_message),
+        )
+        .route(
+            "/api/language/memories",
+            get(list_chat_memories).post(save_chat_memory),
         )
         .route("/api/evaluation", get(api_evaluation))
         .route("/api/evaluation/run", post(run_dataset_evaluation))
@@ -1671,6 +1753,982 @@ struct TransformerTrainRequest {
     seed: u64,
 }
 
+#[derive(Debug, Deserialize)]
+struct InstructionTrainRequest {
+    #[serde(default)]
+    records: Option<Vec<InstructionRecord>>,
+    #[serde(default)]
+    dataset_id: Option<String>,
+    #[serde(default)]
+    split_id: Option<String>,
+    #[serde(default = "default_transformer_epochs")]
+    epochs: usize,
+    #[serde(default = "default_transformer_learning_rate")]
+    learning_rate: f64,
+    #[serde(default = "default_transformer_d_model")]
+    d_model: usize,
+    #[serde(default = "default_transformer_heads")]
+    n_heads: usize,
+    #[serde(default = "default_transformer_layers")]
+    n_layers: usize,
+    #[serde(default = "default_instruction_context")]
+    max_seq_len: usize,
+    #[serde(default = "default_transformer_ff_size")]
+    ff_hidden_size: usize,
+    #[serde(default = "default_language_max_vocab")]
+    max_vocab: usize,
+    #[serde(default = "default_language_seed")]
+    seed: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct InstructionDatasetUploadQuery {
+    filename: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InstructionDatasetPreviewQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "default_instruction_preview_limit")]
+    limit: usize,
+}
+
+fn default_instruction_preview_limit() -> usize {
+    25
+}
+
+fn instruction_training_history_path(state: &AppState) -> PathBuf {
+    instruction_dataset_dir(state).join("training_history.jsonl")
+}
+
+fn instruction_quality_summary(records: &[InstructionRecord]) -> Value {
+    let mut instruction_lengths = Vec::with_capacity(records.len());
+    let mut response_lengths = Vec::with_capacity(records.len());
+    let mut short_responses = 0usize;
+    let mut control_characters = 0usize;
+    for record in records {
+        let instruction_len = record.instruction.chars().count();
+        let response_len = record.response.chars().count();
+        instruction_lengths.push(instruction_len);
+        response_lengths.push(response_len);
+        if response_len < 8 {
+            short_responses += 1;
+        }
+        if [
+            record.instruction.as_str(),
+            record.input.as_str(),
+            record.response.as_str(),
+        ]
+        .iter()
+        .any(|value| {
+            value
+                .chars()
+                .any(|ch| ch.is_control() && ch != '\n' && ch != '\r' && ch != '\t')
+        }) {
+            control_characters += 1;
+        }
+    }
+    let average = |values: &[usize]| -> f64 {
+        if values.is_empty() {
+            0.0
+        } else {
+            values.iter().sum::<usize>() as f64 / values.len() as f64
+        }
+    };
+    json!({
+        "record_count": records.len(),
+        "instruction_chars": {
+            "average": average(&instruction_lengths),
+            "min": instruction_lengths.iter().min().copied().unwrap_or(0),
+            "max": instruction_lengths.iter().max().copied().unwrap_or(0)
+        },
+        "response_chars": {
+            "average": average(&response_lengths),
+            "min": response_lengths.iter().min().copied().unwrap_or(0),
+            "max": response_lengths.iter().max().copied().unwrap_or(0)
+        },
+        "short_responses_under_8_chars": short_responses,
+        "records_with_control_characters": control_characters,
+        "review_policy": "Warnings are advisory; no records are automatically removed"
+    })
+}
+
+fn instruction_dataset_dir(state: &AppState) -> PathBuf {
+    state.root.join("data").join("language").join("instruction")
+}
+
+fn valid_instruction_dataset_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 80 && id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+}
+
+fn instruction_record_key(record: &InstructionRecord) -> String {
+    [
+        record.instruction.as_str(),
+        record.input.as_str(),
+        record.response.as_str(),
+    ]
+    .iter()
+    .map(|value| {
+        value
+            .to_lowercase()
+            .nfc()
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+    .collect::<Vec<_>>()
+    .join("\u{1f}")
+}
+
+fn parse_instruction_dataset(bytes: &[u8]) -> Result<(Vec<InstructionRecord>, usize), String> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| "Tệp phải được mã hóa UTF-8 hợp lệ".to_string())?;
+    let mut records = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut duplicates = 0usize;
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = if index == 0 {
+            raw_line.trim_start_matches('\u{feff}')
+        } else {
+            raw_line
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: InstructionRecord = serde_json::from_str(line)
+            .map_err(|error| format!("JSONL dòng {} không hợp lệ: {error}", index + 1))?;
+        if record.instruction.trim().is_empty() || record.response.trim().is_empty() {
+            return Err(format!(
+                "JSONL dòng {} thiếu instruction hoặc response",
+                index + 1
+            ));
+        }
+        if record.instruction.len() > 64 * 1024
+            || record.input.len() > 64 * 1024
+            || record.response.len() > 64 * 1024
+        {
+            return Err(format!(
+                "JSONL dòng {} có trường vượt quá 64 KiB",
+                index + 1
+            ));
+        }
+        if !seen.insert(instruction_record_key(&record)) {
+            duplicates += 1;
+            continue;
+        }
+        records.push(record);
+        if records.len() > 10_000 {
+            return Err("Dataset chỉ được có tối đa 10000 bản ghi duy nhất".to_string());
+        }
+    }
+    if records.len() < 2 {
+        return Err(
+            "Cần ít nhất 2 bản ghi instruction/response duy nhất sau khi loại trùng".to_string(),
+        );
+    }
+    Ok((records, duplicates))
+}
+
+async fn upload_instruction_dataset(
+    State(state): State<AppState>,
+    Query(query): Query<InstructionDatasetUploadQuery>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let extension = Path::new(&query.filename)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
+    if !extension.eq_ignore_ascii_case("jsonl") {
+        return Err(ApiError::bad_request(
+            "Chỉ nhận tệp .jsonl theo schema instruction/response",
+        ));
+    }
+    if body.is_empty() || body.len() > MAX_LANGUAGE_CORPUS_BYTES {
+        return Err(ApiError::bad_request(
+            "Tệp JSONL phải có dung lượng từ 1 byte đến 5 MiB",
+        ));
+    }
+    let (records, duplicate_count) =
+        parse_instruction_dataset(&body).map_err(ApiError::bad_request)?;
+    let canonical = records
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ApiError::internal)?
+        .join("\n")
+        + "\n";
+    if canonical.len() > MAX_LANGUAGE_CORPUS_BYTES {
+        return Err(ApiError::bad_request(
+            "Normalized instruction dataset exceeds the 5 MiB training limit",
+        ));
+    }
+    let hash = format!("{:x}", Sha256::digest(&body));
+    let records_hash = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+    let quality = instruction_quality_summary(&records);
+    let dataset_id = format!(
+        "hana-instruct-{}-{}",
+        unix_timestamp(),
+        NEXT_DATASET_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let dataset_dir = instruction_dataset_dir(&state).join(&dataset_id);
+    fs::create_dir_all(&dataset_dir).map_err(ApiError::internal)?;
+    fs::write(dataset_dir.join("source.jsonl"), &body).map_err(ApiError::internal)?;
+    fs::write(dataset_dir.join("records.jsonl"), canonical.as_bytes())
+        .map_err(ApiError::internal)?;
+    let preview: Vec<Value> = records.iter().take(3).map(|record| json!({"instruction": record.instruction, "input": record.input, "response": record.response})).collect();
+    let metadata = json!({
+        "dataset_id": dataset_id,
+        "source_filename": Path::new(&query.filename).file_name().and_then(|value| value.to_str()).unwrap_or("instruction.jsonl"),
+        "format": "jsonl",
+        "schema": ["instruction", "input?", "response"],
+        "record_count": records.len(),
+        "version_number": 1,
+        "parent_dataset_id": null,
+        "reviewed_indices": [],
+        "duplicate_count": duplicate_count,
+        "quality": quality,
+        "source_bytes": body.len(),
+        "source_sha256": hash,
+        "records_sha256": records_hash,
+        "created_at": unix_timestamp(),
+        "status": "validated",
+        "preview": preview,
+    });
+    fs::write(
+        dataset_dir.join("metadata.json"),
+        serde_json::to_vec_pretty(&metadata).map_err(ApiError::internal)?,
+    )
+    .map_err(ApiError::internal)?;
+    Ok(Json(metadata))
+}
+
+async fn list_instruction_datasets(State(state): State<AppState>) -> Json<Value> {
+    let root = instruction_dataset_dir(&state);
+    let datasets = instruction_dataset_summaries(&state);
+    Json(
+        json!({"datasets": datasets, "count": datasets.len(), "storage": root.display().to_string()}),
+    )
+}
+
+async fn get_instruction_dataset(
+    State(state): State<AppState>,
+    AxumPath(dataset_id): AxumPath<String>,
+    Query(query): Query<InstructionDatasetPreviewQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_instruction_dataset_id(&dataset_id) {
+        return Err(ApiError::bad_request("Invalid instruction dataset_id"));
+    }
+    let dir = instruction_dataset_dir(&state).join(&dataset_id);
+    let metadata = read_json_opt(&dir.join("metadata.json"))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Instruction dataset not found"))?;
+    let source = fs::read(dir.join("source.jsonl")).map_err(ApiError::internal)?;
+    let source_hash = format!("{:x}", Sha256::digest(&source));
+    if metadata["source_sha256"].as_str() != Some(source_hash.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Dataset source SHA-256 mismatch",
+        ));
+    }
+    let normalized = fs::read(dir.join("records.jsonl")).map_err(ApiError::internal)?;
+    let normalized_hash = format!("{:x}", Sha256::digest(&normalized));
+    if metadata["records_sha256"].as_str() != Some(normalized_hash.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Dataset normalized SHA-256 mismatch",
+        ));
+    }
+    let records = parse_instruction_dataset(&normalized)
+        .map_err(ApiError::bad_request)?
+        .0;
+    let quality = instruction_quality_summary(&records);
+    let needle = query.q.unwrap_or_default().trim().to_lowercase();
+    let filtered: Vec<Value> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| {
+            needle.is_empty()
+                || [
+                    record.instruction.as_str(),
+                    record.input.as_str(),
+                    record.response.as_str(),
+                ]
+                .iter()
+                .any(|field| field.to_lowercase().contains(&needle))
+        })
+        .map(|(index, record)| {
+            json!({
+                "index": index,
+                "instruction": record.instruction,
+                "input": record.input,
+                "response": record.response
+            })
+        })
+        .collect();
+    let total = filtered.len();
+    let limit = query.limit.clamp(1, 100);
+    let items: Vec<Value> = filtered
+        .into_iter()
+        .skip(query.offset)
+        .take(limit)
+        .collect();
+    Ok(Json(json!({
+        "dataset": metadata,
+        "quality": quality,
+        "records": items,
+        "pagination": {"offset": query.offset, "limit": limit, "total": total, "has_more": query.offset.saturating_add(limit) < total},
+        "integrity": {"verified": true, "source_sha256": source_hash, "records_sha256": normalized_hash}
+    })))
+}
+
+async fn list_instruction_training_history(State(state): State<AppState>) -> Json<Value> {
+    let path = instruction_training_history_path(&state);
+    let mut runs = Vec::new();
+    if let Ok(content) = fs::read_to_string(path) {
+        for line in content.lines().filter(|line| !line.trim().is_empty()) {
+            if let Ok(value) = serde_json::from_str::<Value>(line) {
+                runs.push(value);
+            }
+        }
+    }
+    runs.reverse();
+    Json(json!({"runs": runs, "count": runs.len()}))
+}
+
+fn instruction_dataset_summaries(state: &AppState) -> Vec<Value> {
+    let root = instruction_dataset_dir(state);
+    let mut datasets = Vec::new();
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            if let Some(mut metadata) = read_json_opt(&entry.path().join("metadata.json")) {
+                let mut splits = Vec::new();
+                if let Ok(split_entries) = fs::read_dir(entry.path().join("splits")) {
+                    for split_entry in split_entries.flatten() {
+                        if split_entry
+                            .path()
+                            .extension()
+                            .and_then(|value| value.to_str())
+                            == Some("json")
+                        {
+                            if let Some(split) = read_json_opt(&split_entry.path()) {
+                                splits.push(split);
+                            }
+                        }
+                    }
+                }
+                splits.sort_by_key(|value| {
+                    std::cmp::Reverse(value["created_at"].as_u64().unwrap_or(0))
+                });
+                metadata["splits"] = json!(splits);
+                datasets.push(metadata);
+            }
+        }
+    }
+    datasets.sort_by(|a, b| {
+        b["created_at"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["created_at"].as_u64().unwrap_or(0))
+    });
+    datasets
+}
+
+#[derive(Debug, Deserialize)]
+struct EditInstructionRecordRequest {
+    record: InstructionRecord,
+    #[serde(default)]
+    approved: bool,
+}
+
+fn read_verified_instruction_records(
+    state: &AppState,
+    dataset_id: &str,
+) -> Result<(Value, Vec<InstructionRecord>, Vec<u8>), ApiError> {
+    if !valid_instruction_dataset_id(dataset_id) {
+        return Err(ApiError::bad_request("Invalid instruction dataset_id"));
+    }
+    let dir = instruction_dataset_dir(state).join(dataset_id);
+    let metadata = read_json_opt(&dir.join("metadata.json"))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Instruction dataset not found"))?;
+    let source = fs::read(dir.join("source.jsonl")).map_err(ApiError::internal)?;
+    let source_hash = format!("{:x}", Sha256::digest(&source));
+    if metadata["source_sha256"].as_str() != Some(source_hash.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Dataset source SHA-256 mismatch",
+        ));
+    }
+    let normalized = fs::read(dir.join("records.jsonl")).map_err(ApiError::internal)?;
+    let records_hash = format!("{:x}", Sha256::digest(&normalized));
+    if metadata["records_sha256"].as_str() != Some(records_hash.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Dataset normalized SHA-256 mismatch",
+        ));
+    }
+    let records = parse_instruction_dataset(&normalized)
+        .map_err(ApiError::bad_request)?
+        .0;
+    Ok((metadata, records, source))
+}
+
+async fn edit_instruction_dataset_record(
+    State(state): State<AppState>,
+    AxumPath((dataset_id, index)): AxumPath<(String, usize)>,
+    Json(payload): Json<EditInstructionRecordRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if payload.record.instruction.trim().is_empty()
+        || payload.record.response.trim().is_empty()
+        || payload.record.instruction.len() > 64 * 1024
+        || payload.record.input.len() > 64 * 1024
+        || payload.record.response.len() > 64 * 1024
+    {
+        return Err(ApiError::bad_request(
+            "Instruction/response must be non-empty and each field must be at most 64 KiB",
+        ));
+    }
+    let (parent, mut records, source) = read_verified_instruction_records(&state, &dataset_id)?;
+    if index >= records.len() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Record index not found",
+        ));
+    }
+    records[index] = payload.record;
+    let mut seen = std::collections::HashSet::new();
+    if records
+        .iter()
+        .any(|record| !seen.insert(instruction_record_key(record)))
+    {
+        return Err(ApiError::bad_request(
+            "This edit would create a duplicate instruction/input/response record",
+        ));
+    }
+    let canonical = records
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ApiError::internal)?
+        .join("\n")
+        + "\n";
+    if canonical.len() > MAX_LANGUAGE_CORPUS_BYTES {
+        return Err(ApiError::bad_request(
+            "Edited dataset exceeds the 5 MiB limit",
+        ));
+    }
+    let child_id = format!(
+        "hana-instruct-{}-{}",
+        unix_timestamp(),
+        NEXT_DATASET_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let child_dir = instruction_dataset_dir(&state).join(&child_id);
+    fs::create_dir_all(&child_dir).map_err(ApiError::internal)?;
+    fs::write(child_dir.join("source.jsonl"), &source).map_err(ApiError::internal)?;
+    fs::write(child_dir.join("records.jsonl"), canonical.as_bytes()).map_err(ApiError::internal)?;
+    let mut metadata = parent.clone();
+    metadata["dataset_id"] = json!(child_id);
+    metadata["parent_dataset_id"] = json!(dataset_id);
+    metadata["parent_records_sha256"] = parent["records_sha256"].clone();
+    metadata["version_number"] = json!(parent["version_number"].as_u64().unwrap_or(1) + 1);
+    metadata["created_at"] = json!(unix_timestamp());
+    metadata["records_sha256"] = json!(format!("{:x}", Sha256::digest(canonical.as_bytes())));
+    metadata["record_count"] = json!(records.len());
+    metadata["duplicate_count"] = json!(0);
+    metadata["quality"] = instruction_quality_summary(&records);
+    metadata["preview"] =
+        json!(records.iter().take(3).map(|record| json!({
+        "instruction": record.instruction, "input": record.input, "response": record.response
+    })).collect::<Vec<_>>());
+    let mut reviewed = parent["reviewed_indices"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    reviewed.retain(|value| value.as_u64() != Some(index as u64));
+    if payload.approved
+        && !reviewed
+            .iter()
+            .any(|value| value.as_u64() == Some(index as u64))
+    {
+        reviewed.push(json!(index));
+    }
+    metadata["reviewed_indices"] = json!(reviewed);
+    fs::write(
+        child_dir.join("metadata.json"),
+        serde_json::to_vec_pretty(&metadata).map_err(ApiError::internal)?,
+    )
+    .map_err(ApiError::internal)?;
+    Ok(Json(
+        json!({"dataset": metadata, "edited_index": index, "approved": payload.approved, "immutable_parent": dataset_id}),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateInstructionSplitRequest {
+    #[serde(default = "default_validation_fraction")]
+    validation_fraction: f64,
+    #[serde(default = "default_language_seed")]
+    seed: u64,
+}
+
+fn default_validation_fraction() -> f64 {
+    0.2
+}
+
+async fn create_instruction_dataset_split(
+    State(state): State<AppState>,
+    AxumPath(dataset_id): AxumPath<String>,
+    Json(payload): Json<CreateInstructionSplitRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if !payload.validation_fraction.is_finite()
+        || !(0.05..=0.5).contains(&payload.validation_fraction)
+    {
+        return Err(ApiError::bad_request(
+            "validation_fraction must be between 0.05 and 0.5",
+        ));
+    }
+    let (metadata, records, _) = read_verified_instruction_records(&state, &dataset_id)?;
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, record) in records.iter().enumerate() {
+        let key = [record.instruction.as_str(), record.input.as_str()]
+            .iter()
+            .map(|value| {
+                value
+                    .to_lowercase()
+                    .nfc()
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join("\u{1f}");
+        groups.entry(key).or_default().push(index);
+    }
+    if groups.len() < 2 {
+        return Err(ApiError::bad_request(
+            "At least two distinct instruction/input groups are required to prevent split leakage",
+        ));
+    }
+    let mut keys: Vec<String> = groups.keys().cloned().collect();
+    keys.shuffle(&mut StdRng::seed_from_u64(payload.seed));
+    let validation_groups = ((keys.len() as f64 * payload.validation_fraction).ceil() as usize)
+        .clamp(1, keys.len() - 1);
+    let validation_keys: std::collections::HashSet<String> =
+        keys[..validation_groups].iter().cloned().collect();
+    let mut train_indices = Vec::new();
+    let mut validation_indices = Vec::new();
+    for (key, indices) in groups {
+        if validation_keys.contains(&key) {
+            validation_indices.extend(indices);
+        } else {
+            train_indices.extend(indices);
+        }
+    }
+    train_indices.sort_unstable();
+    validation_indices.sort_unstable();
+    let split_id = format!(
+        "split-{}-{}",
+        unix_timestamp(),
+        NEXT_DATASET_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut manifest = json!({
+        "split_id": split_id, "dataset_id": dataset_id,
+        "dataset_records_sha256": metadata["records_sha256"],
+        "seed": payload.seed, "validation_fraction_requested": payload.validation_fraction,
+        "train_indices": train_indices, "validation_indices": validation_indices,
+        "train_count": train_indices.len(), "validation_count": validation_indices.len(),
+        "grouping": "normalized_instruction_and_input", "created_at": unix_timestamp(),
+        "leakage_policy": "identical normalized instruction/input groups stay in one partition"
+    });
+    let manifest_bytes = serde_json::to_vec(&manifest).map_err(ApiError::internal)?;
+    manifest["manifest_sha256"] = json!(format!("{:x}", Sha256::digest(&manifest_bytes)));
+    let split_dir = instruction_dataset_dir(&state)
+        .join(&dataset_id)
+        .join("splits");
+    fs::create_dir_all(&split_dir).map_err(ApiError::internal)?;
+    fs::write(
+        split_dir.join(format!("{split_id}.json")),
+        serde_json::to_vec_pretty(&manifest).map_err(ApiError::internal)?,
+    )
+    .map_err(ApiError::internal)?;
+    Ok(Json(manifest))
+}
+
+async fn list_instruction_dataset_splits(
+    State(state): State<AppState>,
+    AxumPath(dataset_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_instruction_dataset_id(&dataset_id) {
+        return Err(ApiError::bad_request("Invalid instruction dataset_id"));
+    }
+    let dir = instruction_dataset_dir(&state)
+        .join(&dataset_id)
+        .join("splits");
+    let mut splits = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.path().extension().and_then(|v| v.to_str()) == Some("json") {
+                if let Some(value) = read_json_opt(&entry.path()) {
+                    splits.push(value);
+                }
+            }
+        }
+    }
+    splits.sort_by_key(|value| value["created_at"].as_u64().unwrap_or(0));
+    Ok(Json(
+        json!({"dataset_id": dataset_id, "splits": splits, "count": splits.len()}),
+    ))
+}
+
+async fn list_language_experiments(State(state): State<AppState>) -> Json<Value> {
+    let history = list_instruction_training_history(State(state.clone()))
+        .await
+        .0;
+    let runs = history["runs"].as_array().cloned().unwrap_or_default();
+    let experiments: Vec<Value> = runs.iter().map(|run| {
+        let last = run["report"]["history"].as_array().and_then(|items| items.last());
+        let checkpoint = run["checkpoint"].as_str().unwrap_or_default();
+        let checkpoint_path = state.resolve_root_path(Path::new(checkpoint));
+        let checkpoint_sha256_current = fs::read(&checkpoint_path).ok().map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+        let checkpoint_sha256_saved = run["checkpoint_sha256"].as_str().map(str::to_string);
+        let checkpoint_integrity = checkpoint_sha256_saved.as_ref().map(|saved| Some(saved.as_str()) == checkpoint_sha256_current.as_deref());
+        json!({"run_id": run["run_id"], "model_id": run["model_id"], "dataset_id": run["dataset_id"],
+            "dataset_records_sha256": run["dataset_records_sha256"], "status": run["status"],
+            "split_id": run["split_id"], "split_manifest_sha256": run["split_manifest_sha256"],
+            "checkpoint": run["checkpoint"], "checkpoint_sha256": checkpoint_sha256_saved.clone().or(checkpoint_sha256_current.clone()),
+            "checkpoint_sha256_current": checkpoint_sha256_current, "checkpoint_integrity": checkpoint_integrity,
+            "training_config": run["training_config"],
+            "architecture": run["report"]["architecture"], "task_type": run["report"]["task_type"],
+            "train_loss": last.and_then(|v| v["train_loss"].as_f64()),
+            "validation_loss": last.and_then(|v| v["validation_loss"].as_f64()),
+            "training_examples": run["report"]["training_examples"],
+            "validation_examples": run["report"]["validation_examples"], "completed_at": run["completed_at"]})
+    }).collect();
+    Json(json!({"experiments": experiments, "count": experiments.len()}))
+}
+
+#[derive(Debug, Deserialize)]
+struct CompareExperimentsQuery {
+    run_ids: String,
+}
+
+async fn compare_language_experiments(
+    State(state): State<AppState>,
+    Query(query): Query<CompareExperimentsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let wanted: std::collections::HashSet<&str> = query
+        .run_ids
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect();
+    if wanted.is_empty() || wanted.len() > 10 {
+        return Err(ApiError::bad_request("Select between 1 and 10 run_ids"));
+    }
+    let all = list_language_experiments(State(state.clone())).await.0;
+    let selected: Vec<Value> = all["experiments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|run| run["run_id"].as_str().is_some_and(|id| wanted.contains(id)))
+        .cloned()
+        .collect();
+    if selected.len() != wanted.len() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "One or more experiment run IDs were not found",
+        ));
+    }
+    Ok(Json(
+        json!({"experiments": selected, "count": selected.len(), "comparison_note": "Loss is a training diagnostic, not a direct measure of conversational quality."}),
+    ))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LanguageEvaluationCase {
+    instruction: String,
+    #[serde(default)]
+    input: String,
+    expected_response: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateLanguageEvaluationSetRequest {
+    name: String,
+    cases: Vec<LanguageEvaluationCase>,
+}
+
+fn language_evaluation_dir(state: &AppState) -> PathBuf {
+    state.root.join("data/language/evaluation")
+}
+
+async fn create_language_evaluation_set(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateLanguageEvaluationSetRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let name = payload.name.trim();
+    if name.is_empty() || name.chars().count() > 100 || !(2..=500).contains(&payload.cases.len()) {
+        return Err(ApiError::bad_request(
+            "Evaluation set requires a name and 2..500 test cases",
+        ));
+    }
+    if payload.cases.iter().any(|case| {
+        case.instruction.trim().is_empty()
+            || case.expected_response.trim().is_empty()
+            || case.instruction.len() > 64 * 1024
+            || case.input.len() > 64 * 1024
+            || case.expected_response.len() > 64 * 1024
+    }) {
+        return Err(ApiError::bad_request(
+            "Each evaluation case needs instruction and expected_response; fields max 64 KiB",
+        ));
+    }
+    let id = format!(
+        "hana-evalset-{}-{}",
+        unix_timestamp(),
+        NEXT_DATASET_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let dir = language_evaluation_dir(&state).join("sets").join(&id);
+    fs::create_dir_all(&dir).map_err(ApiError::internal)?;
+    let bytes = payload
+        .cases
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ApiError::internal)?
+        .join("\n")
+        + "\n";
+    let hash = format!("{:x}", Sha256::digest(bytes.as_bytes()));
+    fs::write(dir.join("cases.jsonl"), bytes).map_err(ApiError::internal)?;
+    let metadata = json!({"evaluation_set_id":id,"name":name,"case_count":payload.cases.len(),"cases_sha256":hash,"created_at":unix_timestamp(),"purpose":"held_out_evaluation_only","training_eligible":false});
+    fs::write(
+        dir.join("metadata.json"),
+        serde_json::to_vec_pretty(&metadata).map_err(ApiError::internal)?,
+    )
+    .map_err(ApiError::internal)?;
+    Ok(Json(metadata))
+}
+
+async fn list_language_evaluation_sets(State(state): State<AppState>) -> Json<Value> {
+    let mut sets = Vec::new();
+    let root = language_evaluation_dir(&state).join("sets");
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if let Some(value) = read_json_opt(&entry.path().join("metadata.json")) {
+                sets.push(value);
+            }
+        }
+    }
+    sets.sort_by_key(|v| std::cmp::Reverse(v["created_at"].as_u64().unwrap_or(0)));
+    Json(json!({"evaluation_sets":sets,"count":sets.len()}))
+}
+
+#[derive(Debug, Deserialize)]
+struct RunLanguageEvaluationRequest {
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default = "default_instruction_generation_length")]
+    max_new_tokens: usize,
+    #[serde(default = "default_language_temperature")]
+    temperature: f64,
+    #[serde(default = "default_language_seed")]
+    seed: u64,
+}
+
+async fn run_language_evaluation(
+    State(state): State<AppState>,
+    AxumPath(evaluation_set_id): AxumPath<String>,
+    Json(payload): Json<RunLanguageEvaluationRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if payload.max_new_tokens == 0
+        || payload.max_new_tokens > 128
+        || !payload.temperature.is_finite()
+        || !(0.1..=2.0).contains(&payload.temperature)
+    {
+        return Err(ApiError::bad_request("Invalid generation settings"));
+    }
+    if !evaluation_set_id.starts_with("hana-evalset-")
+        || !evaluation_set_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+    {
+        return Err(ApiError::bad_request("Invalid evaluation set ID"));
+    }
+    let dir = language_evaluation_dir(&state)
+        .join("sets")
+        .join(&evaluation_set_id);
+    let metadata = read_json_opt(&dir.join("metadata.json"))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Evaluation set not found"))?;
+    let bytes = fs::read(dir.join("cases.jsonl")).map_err(ApiError::internal)?;
+    let hash = format!("{:x}", Sha256::digest(&bytes));
+    if metadata["cases_sha256"].as_str() != Some(hash.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Evaluation set integrity check failed",
+        ));
+    }
+    let cases: Vec<LanguageEvaluationCase> = std::str::from_utf8(&bytes)
+        .map_err(ApiError::internal)?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .map_err(ApiError::internal)?;
+    let model_id = payload
+        .model_id
+        .or_else(|| read_latest_instruction_model_id(&state))
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "No instruction-trained Hana checkpoint is available",
+            )
+        })?;
+    if !valid_language_model_id(&model_id) {
+        return Err(ApiError::bad_request("Invalid model_id"));
+    }
+    let checkpoint_path = instruction_model_dir(&state).join(format!("{model_id}.json"));
+    if !checkpoint_path.is_file() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Model checkpoint not found",
+        ));
+    }
+    let checkpoint_hash = format!(
+        "{:x}",
+        Sha256::digest(fs::read(&checkpoint_path).map_err(ApiError::internal)?)
+    );
+    let max_new_tokens = payload.max_new_tokens;
+    let temperature = payload.temperature;
+    let seed = payload.seed;
+    let results = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
+        let bundle = TransformerCheckpoint::load(&checkpoint_path)?;
+        let mut output = Vec::new();
+        for (index, case) in cases.iter().enumerate() {
+            let prompt = if case.input.trim().is_empty() { format!("Người dùng: {}\nHana:",case.instruction) } else { format!("Người dùng: {}\nThông tin: {}\nHana:",case.instruction,case.input) };
+            let generated = bundle.model.generate(&prompt,max_new_tokens,temperature,seed.wrapping_add(index as u64))?;
+            let answer = generated.rsplit_once("hana:").map(|(_,v)|v.trim().to_string()).unwrap_or(generated);
+            let normalize = |s: &str| s.to_lowercase().nfc().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+            output.push(json!({"case_index":index,"instruction":case.instruction,"expected_response":case.expected_response,"generated_response":answer,"exact_match":normalize(&answer)==normalize(&case.expected_response),"human_rating":null,"review_note":null}));
+        }
+        Ok(output)
+    }).await.map_err(ApiError::internal)?.map_err(ApiError::internal)?;
+    let exact = results.iter().filter(|v| v["exact_match"] == true).count();
+    let run_id = format!(
+        "hana-evalrun-{}-{}",
+        unix_timestamp(),
+        NEXT_EXPERIMENT_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let run = json!({"run_id":run_id,"evaluation_set_id":evaluation_set_id,"evaluation_set_sha256":hash,"model_id":model_id,"checkpoint_sha256":checkpoint_hash,"created_at":unix_timestamp(),"generation_config":{"max_new_tokens":max_new_tokens,"temperature":temperature,"seed":seed},"case_count":results.len(),"exact_match_count":exact,"exact_match_rate":exact as f64/results.len() as f64,"results":results,"rating_scale":"human_rating 1..5; optional review"});
+    let runs_dir = language_evaluation_dir(&state).join("runs");
+    fs::create_dir_all(&runs_dir).map_err(ApiError::internal)?;
+    fs::write(
+        runs_dir.join(format!("{run_id}.json")),
+        serde_json::to_vec_pretty(&run).map_err(ApiError::internal)?,
+    )
+    .map_err(ApiError::internal)?;
+    Ok(Json(run))
+}
+
+async fn list_language_evaluation_runs(State(state): State<AppState>) -> Json<Value> {
+    let mut runs = Vec::new();
+    let root = language_evaluation_dir(&state).join("runs");
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if let Some(mut v) = read_json_opt(&entry.path()) {
+                let ratings: Vec<f64> = v["results"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item["human_rating"].as_f64())
+                    .collect();
+                v["rated_cases"] = json!(ratings.len());
+                v["average_human_rating"] = if ratings.is_empty() {
+                    Value::Null
+                } else {
+                    json!(ratings.iter().sum::<f64>() / ratings.len() as f64)
+                };
+                runs.push(v);
+            }
+        }
+    }
+    runs.sort_by_key(|v| std::cmp::Reverse(v["created_at"].as_u64().unwrap_or(0)));
+    Json(json!({"runs":runs,"count":runs.len()}))
+}
+
+#[derive(Debug, Deserialize)]
+struct RateEvaluationRequest {
+    case_index: usize,
+    human_rating: u8,
+    #[serde(default)]
+    review_note: String,
+}
+
+async fn rate_language_evaluation(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(payload): Json<RateEvaluationRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if !(1..=5).contains(&payload.human_rating) || payload.review_note.chars().count() > 1000 {
+        return Err(ApiError::bad_request(
+            "human_rating must be 1..5 and review_note max 1000 chars",
+        ));
+    }
+    if !run_id.starts_with("hana-evalrun-")
+        || !run_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+    {
+        return Err(ApiError::bad_request("Invalid evaluation run ID"));
+    }
+    let path = language_evaluation_dir(&state)
+        .join("runs")
+        .join(format!("{run_id}.json"));
+    let mut run = read_json_opt(&path)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Evaluation run not found"))?;
+    let results = run["results"]
+        .as_array_mut()
+        .ok_or_else(|| ApiError::internal("Evaluation results missing"))?;
+    let result = results
+        .get_mut(payload.case_index)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Evaluation case index not found"))?;
+    result["human_rating"] = json!(payload.human_rating);
+    result["review_note"] = json!(payload.review_note);
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&run).map_err(ApiError::internal)?,
+    )
+    .map_err(ApiError::internal)?;
+    Ok(Json(
+        json!({"run_id":run_id,"case_index":payload.case_index,"human_rating":payload.human_rating,"updated":true}),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct InstructionGenerateRequest {
+    #[serde(default)]
+    model_id: Option<String>,
+    message: String,
+    #[serde(default = "default_instruction_generation_length")]
+    max_new_tokens: usize,
+    #[serde(default = "default_language_temperature")]
+    temperature: f64,
+    #[serde(default = "default_language_seed")]
+    seed: u64,
+}
+
+fn default_instruction_context() -> usize {
+    128
+}
+fn default_instruction_generation_length() -> usize {
+    96
+}
+
 fn default_transformer_epochs() -> usize {
     10
 }
@@ -1737,6 +2795,10 @@ fn transformer_model_dir(state: &AppState) -> PathBuf {
     language_model_dir(state).join("transformer")
 }
 
+fn instruction_model_dir(state: &AppState) -> PathBuf {
+    language_model_dir(state).join("chat")
+}
+
 fn read_latest_language_model_id(state: &AppState) -> Option<String> {
     read_json_opt(&language_model_dir(state).join("latest.json"))?
         .get("model_id")?
@@ -1746,6 +2808,13 @@ fn read_latest_language_model_id(state: &AppState) -> Option<String> {
 
 fn read_latest_transformer_model_id(state: &AppState) -> Option<String> {
     read_json_opt(&transformer_model_dir(state).join("latest.json"))?
+        .get("model_id")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn read_latest_instruction_model_id(state: &AppState) -> Option<String> {
+    read_json_opt(&instruction_model_dir(state).join("latest.json"))?
         .get("model_id")?
         .as_str()
         .map(str::to_string)
@@ -1788,6 +2857,28 @@ async fn api_language_status(State(state): State<AppState>) -> Json<Value> {
             "report": read_json_opt(&report),
         })
     });
+    let latest_instruction_id = read_latest_instruction_model_id(&state);
+    let latest_instruction = latest_instruction_id.as_ref().map(|id| {
+        let checkpoint = instruction_model_dir(&state).join(format!("{id}.json"));
+        let report = state
+            .root
+            .join("reports")
+            .join("language")
+            .join("chat")
+            .join(format!("{id}.json"));
+        json!({
+            "model_id": id,
+            "checkpoint": checkpoint.display().to_string(),
+            "available": checkpoint.is_file(),
+            "report": read_json_opt(&report),
+        })
+    });
+    let training_history = list_instruction_training_history(State(state.clone()))
+        .await
+        .0;
+    let language_experiments = list_language_experiments(State(state.clone())).await.0;
+    let evaluation_sets = list_language_evaluation_sets(State(state.clone())).await.0;
+    let evaluation_runs = list_language_evaluation_runs(State(state.clone())).await.0;
     Json(json!({
         "model_type": "neural_bigram_language_model",
         "architecture": "token_embedding_plus_linear_softmax",
@@ -1800,6 +2891,13 @@ async fn api_language_status(State(state): State<AppState>) -> Json<Value> {
         "transformer_trained_from_scratch": true,
         "transformer_training": TRANSFORMER_TRAINING_IN_PROGRESS.load(Ordering::Acquire) != 0,
         "latest_transformer": latest_transformer,
+        "instruction_training": TRANSFORMER_TRAINING_IN_PROGRESS.load(Ordering::Acquire) != 0,
+        "latest_instruction": latest_instruction,
+        "instruction_datasets": instruction_dataset_summaries(&state),
+        "instruction_training_history": training_history,
+        "language_experiments": language_experiments["experiments"],
+        "evaluation_sets": evaluation_sets["evaluation_sets"],
+        "evaluation_runs": evaluation_runs["runs"],
         "message": if latest_transformer.is_some() { "A Hana Transformer checkpoint trained from random initialization is available." } else if latest.is_some() { "A Hana neural bigram checkpoint is available; the Transformer has not been trained yet." } else { "No Hana language model has been trained yet. Provide a UTF-8 text corpus and train the first model." }
     }))
 }
@@ -2112,6 +3210,796 @@ async fn api_language_transformer_generate(
         "generated_text": result.0,
         "n_layers": result.1,
         "trained_from_scratch": true,
+    })))
+}
+
+async fn api_language_instruction_train(
+    State(state): State<AppState>,
+    Json(payload): Json<InstructionTrainRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let source_dataset_id = payload.dataset_id.clone();
+    let records = match (payload.records, payload.dataset_id) {
+        (Some(records), None) => records,
+        (None, Some(dataset_id)) => {
+            if !valid_instruction_dataset_id(&dataset_id) {
+                return Err(ApiError::bad_request("Invalid instruction dataset_id"));
+            }
+            let dir = instruction_dataset_dir(&state).join(&dataset_id);
+            let metadata = read_json_opt(&dir.join("metadata.json")).ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "Instruction dataset not found")
+            })?;
+            let source = fs::read(dir.join("source.jsonl")).map_err(ApiError::internal)?;
+            let actual_hash = format!("{:x}", Sha256::digest(&source));
+            if metadata["source_sha256"].as_str() != Some(actual_hash.as_str()) {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "Instruction dataset SHA-256 mismatch; refusing to train",
+                ));
+            }
+            let normalized = fs::read(dir.join("records.jsonl")).map_err(ApiError::internal)?;
+            let normalized_hash = format!("{:x}", Sha256::digest(&normalized));
+            if metadata["records_sha256"].as_str() != Some(normalized_hash.as_str()) {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "Normalized instruction dataset SHA-256 mismatch; refusing to train",
+                ));
+            }
+            parse_instruction_dataset(&normalized)
+                .map_err(ApiError::bad_request)?
+                .0
+        }
+        (Some(_), Some(_)) => {
+            return Err(ApiError::bad_request(
+                "Provide either records or dataset_id, not both",
+            ))
+        }
+        (None, None) => {
+            return Err(ApiError::bad_request(
+                "Provide records or a validated dataset_id",
+            ))
+        }
+    };
+    let explicit_split: Option<(Vec<usize>, Vec<usize>, String)> =
+        if let Some(split_id) = payload.split_id.as_deref() {
+            let Some(dataset_id) = source_dataset_id.as_deref() else {
+                return Err(ApiError::bad_request(
+                    "split_id can only be used with a stored dataset_id",
+                ));
+            };
+            if !split_id.starts_with("split-")
+                || !split_id
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+            {
+                return Err(ApiError::bad_request("Invalid split_id"));
+            }
+            let manifest_path = instruction_dataset_dir(&state)
+                .join(dataset_id)
+                .join("splits")
+                .join(format!("{split_id}.json"));
+            let manifest = read_json_opt(&manifest_path)
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Split manifest not found"))?;
+            let current_hash = read_json_opt(
+                &instruction_dataset_dir(&state)
+                    .join(dataset_id)
+                    .join("metadata.json"),
+            )
+            .and_then(|value| value["records_sha256"].as_str().map(str::to_string))
+            .unwrap_or_default();
+            if manifest["dataset_id"].as_str() != Some(dataset_id)
+                || manifest["dataset_records_sha256"].as_str() != Some(current_hash.as_str())
+            {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "Split manifest belongs to another dataset version or hash",
+                ));
+            }
+            let train = manifest["train_indices"]
+                .as_array()
+                .ok_or_else(|| ApiError::internal("Split train indices missing"))?
+                .iter()
+                .map(|v| {
+                    v.as_u64()
+                        .map(|n| n as usize)
+                        .ok_or_else(|| ApiError::internal("Invalid train index"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let validation = manifest["validation_indices"]
+                .as_array()
+                .ok_or_else(|| ApiError::internal("Split validation indices missing"))?
+                .iter()
+                .map(|v| {
+                    v.as_u64()
+                        .map(|n| n as usize)
+                        .ok_or_else(|| ApiError::internal("Invalid validation index"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let expected_manifest_hash = manifest["manifest_sha256"].as_str().unwrap_or_default();
+            let mut unsigned_manifest = manifest.clone();
+            if let Some(object) = unsigned_manifest.as_object_mut() {
+                object.remove("manifest_sha256");
+            }
+            let manifest_hash = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&unsigned_manifest).map_err(ApiError::internal)?)
+            );
+            if expected_manifest_hash != manifest_hash {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "Split manifest SHA-256 mismatch",
+                ));
+            }
+            Some((train, validation, manifest_hash))
+        } else {
+            None
+        };
+    if records.len() < 2 || records.len() > 10_000 {
+        return Err(ApiError::bad_request(
+            "records must contain between 2 and 10000 instruction/response pairs",
+        ));
+    }
+    let total_bytes: usize = records
+        .iter()
+        .map(|record| {
+            record
+                .instruction
+                .len()
+                .saturating_add(record.input.len())
+                .saturating_add(record.response.len())
+        })
+        .sum();
+    if total_bytes > MAX_LANGUAGE_CORPUS_BYTES {
+        return Err(ApiError::bad_request(
+            "Combined instruction dataset must be at most 5 MiB",
+        ));
+    }
+    if records.iter().any(|record| {
+        record.instruction.trim().is_empty()
+            || record.response.trim().is_empty()
+            || record.instruction.len() > 64 * 1024
+            || record.input.len() > 64 * 1024
+            || record.response.len() > 64 * 1024
+    }) {
+        return Err(ApiError::bad_request("Every record requires a non-empty instruction and response; each field must be at most 64 KiB"));
+    }
+    if !(1..=100).contains(&payload.epochs)
+        || !(4..=128).contains(&payload.d_model)
+        || !(1..=16).contains(&payload.n_heads)
+        || !(1..=8).contains(&payload.n_layers)
+        || payload.d_model % payload.n_heads != 0
+        || !(2..=256).contains(&payload.max_seq_len)
+        || !(1..=512).contains(&payload.ff_hidden_size)
+        || !(137..=50_000).contains(&payload.max_vocab)
+    {
+        return Err(ApiError::bad_request("Instruction Transformer limits: epochs 1..100, d_model 4..128, n_heads 1..16 (must divide d_model), n_layers 1..8, max_seq_len 2..256, ff_hidden_size 1..512, max_vocab 137..50000"));
+    }
+    if !payload.learning_rate.is_finite() || !(0.00001..=0.1).contains(&payload.learning_rate) {
+        return Err(ApiError::bad_request(
+            "Instruction learning_rate must be between 0.00001 and 0.1",
+        ));
+    }
+
+    let _training_guard = TransformerTrainingGuard::acquire()?;
+    let root = state.root.clone();
+    let source_dataset_sha256 = source_dataset_id.as_ref().and_then(|dataset_id| {
+        read_json_opt(
+            &instruction_dataset_dir(&state)
+                .join(dataset_id)
+                .join("metadata.json"),
+        )
+        .and_then(|metadata| metadata["records_sha256"].as_str().map(str::to_string))
+    });
+    let training_split_id = payload.split_id.clone();
+    let training_split_sha256 = explicit_split.as_ref().map(|(_, _, hash)| hash.clone());
+    let training_started_at = unix_timestamp();
+    let model_id = format!(
+        "hana-chat-{}-{}",
+        unix_timestamp(),
+        NEXT_LANGUAGE_MODEL_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let config = TransformerTrainConfig {
+        epochs: payload.epochs,
+        learning_rate: payload.learning_rate,
+        d_model: payload.d_model,
+        n_heads: payload.n_heads,
+        n_layers: payload.n_layers,
+        max_seq_len: payload.max_seq_len,
+        ff_hidden_size: payload.ff_hidden_size,
+        max_vocab: payload.max_vocab,
+        seed: payload.seed,
+    };
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let (model, report) = if let Some((train_indices, validation_indices, _)) = explicit_split {
+            train_transformer_instruction_model_with_split(
+                &records,
+                &train_indices,
+                &validation_indices,
+                &config,
+            )?
+        } else {
+            train_transformer_instruction_model(&records, &config)?
+        };
+        let checkpoint_path = root
+            .join("models")
+            .join("language")
+            .join("chat")
+            .join(format!("{model_id}.json"));
+        let report_path = root
+            .join("reports")
+            .join("language")
+            .join("chat")
+            .join(format!("{model_id}.json"));
+        TransformerCheckpoint {
+            model,
+            config: config.clone(),
+            report: report.clone(),
+        }
+        .save(&checkpoint_path)?;
+        let checkpoint_sha256 = format!("{:x}", Sha256::digest(fs::read(&checkpoint_path)?));
+        if let Some(parent) = report_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
+        let latest_path = root
+            .join("models")
+            .join("language")
+            .join("chat")
+            .join("latest.json");
+        fs::write(
+            &latest_path,
+            serde_json::to_vec_pretty(&json!({
+                "model_id": model_id,
+                "checkpoint": checkpoint_path.display().to_string()
+            }))?,
+        )?;
+        let history_path = root
+            .join("data")
+            .join("language")
+            .join("instruction")
+            .join("training_history.jsonl");
+        if let Some(parent) = history_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let run = json!({
+            "run_id": model_id,
+            "model_id": model_id,
+            "dataset_id": source_dataset_id,
+            "dataset_records_sha256": source_dataset_sha256,
+            "split_id": training_split_id,
+            "split_manifest_sha256": training_split_sha256,
+            "status": "completed",
+            "started_at": training_started_at,
+            "completed_at": unix_timestamp(),
+            "checkpoint": checkpoint_path.display().to_string(),
+            "checkpoint_sha256": checkpoint_sha256,
+            "training_config": {
+                "epochs": config.epochs,
+                "learning_rate": config.learning_rate,
+                "d_model": config.d_model,
+                "n_heads": config.n_heads,
+                "n_layers": config.n_layers,
+                "max_seq_len": config.max_seq_len,
+                "ff_hidden_size": config.ff_hidden_size,
+                "max_vocab": config.max_vocab,
+                "seed": config.seed
+            },
+            "report": report
+        });
+        let mut history = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(history_path)?;
+        writeln!(history, "{}", serde_json::to_string(&run)?)?;
+        Ok(json!({
+            "model_id": model_id,
+            "checkpoint": checkpoint_path.display().to_string(),
+            "report_path": report_path.display().to_string(),
+            "report": report,
+            "trained_from_scratch": true,
+            "loss_scope": "assistant_response_tokens_only"
+        }))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(result))
+}
+
+fn conversation_dir(state: &AppState) -> PathBuf {
+    state
+        .root
+        .join("data")
+        .join("language")
+        .join("conversations")
+}
+
+fn memory_store_path(state: &AppState) -> PathBuf {
+    state.root.join("data").join("language").join("memory.json")
+}
+
+fn valid_conversation_id(id: &str) -> bool {
+    id.starts_with("hana-chat-")
+        && id.len() <= 80
+        && id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+}
+
+fn save_json_atomically(path: &Path, value: &Value) -> Result<(), ApiError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| ApiError::internal("Invalid storage path"))?;
+    fs::create_dir_all(parent).map_err(ApiError::internal)?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("chat-data.json");
+    let temp = path.with_file_name(format!(
+        "{file_name}.{}.tmp",
+        NEXT_CHAT_STORAGE_WRITE.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(
+        &temp,
+        serde_json::to_vec_pretty(value).map_err(ApiError::internal)?,
+    )
+    .map_err(ApiError::internal)?;
+    if path.exists() {
+        fs::remove_file(path).map_err(ApiError::internal)?;
+    }
+    fs::rename(&temp, path).map_err(ApiError::internal)
+}
+
+async fn list_chat_conversations(State(state): State<AppState>) -> Json<Value> {
+    let mut items = Vec::new();
+    if let Ok(entries) = fs::read_dir(conversation_dir(&state)) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(mut value) = read_json_opt(&path) {
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("messages");
+                }
+                items.push(value);
+            }
+        }
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(item["updated_at"].as_u64().unwrap_or(0)));
+    Json(json!({"conversations": items}))
+}
+
+async fn create_chat_conversation(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let title = payload
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Cuộc trò chuyện mới")
+        .trim();
+    if title.is_empty() || title.chars().count() > 120 {
+        return Err(ApiError::bad_request(
+            "title must contain 1..120 characters",
+        ));
+    }
+    let id = format!(
+        "hana-chat-{}-{}",
+        unix_timestamp(),
+        NEXT_CONVERSATION_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let now = unix_timestamp();
+    let conversation = json!({
+        "conversation_id": id,
+        "title": title,
+        "created_at": now,
+        "updated_at": now,
+        "summary": "",
+        "summarized_message_count": 0,
+        "messages": []
+    });
+    save_json_atomically(
+        &conversation_dir(&state).join(format!("{id}.json")),
+        &conversation,
+    )?;
+    Ok(Json(conversation))
+}
+
+async fn get_chat_conversation(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_conversation_id(&id) {
+        return Err(ApiError::bad_request("Invalid conversation_id"));
+    }
+    let value = read_json_opt(&conversation_dir(&state).join(format!("{id}.json")))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Conversation not found"))?;
+    Ok(Json(value))
+}
+
+async fn delete_chat_conversation(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_conversation_id(&id) {
+        return Err(ApiError::bad_request("Invalid conversation_id"));
+    }
+    let path = conversation_dir(&state).join(format!("{id}.json"));
+    if !path.is_file() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Conversation not found",
+        ));
+    }
+    fs::remove_file(path).map_err(ApiError::internal)?;
+    Ok(Json(json!({"conversation_id": id, "deleted": true})))
+}
+
+async fn list_chat_memories(State(state): State<AppState>) -> Json<Value> {
+    Json(
+        json!({"memories": read_json_opt(&memory_store_path(&state)).unwrap_or_else(|| json!([]))}),
+    )
+}
+
+async fn save_chat_memory(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let content = payload
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let category = payload
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("general")
+        .trim();
+    if content.is_empty() || content.chars().count() > 2000 || category.chars().count() > 40 {
+        return Err(ApiError::bad_request(
+            "content must contain 1..2000 characters; category max 40",
+        ));
+    }
+    let path = memory_store_path(&state);
+    let mut memories = read_json_opt(&path)
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let id = format!(
+        "hana-memory-{}-{}",
+        unix_timestamp(),
+        NEXT_CONVERSATION_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let memory = json!({"memory_id": id, "content": content, "category": category, "created_at": unix_timestamp()});
+    memories.push(memory.clone());
+    save_json_atomically(&path, &json!(memories))?;
+    Ok(Json(memory))
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatMessageRequest {
+    message: String,
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default = "default_instruction_generation_length")]
+    max_new_tokens: usize,
+    #[serde(default = "default_language_temperature")]
+    temperature: f64,
+    #[serde(default = "default_language_seed")]
+    seed: u64,
+}
+
+fn relevant_memory_context(state: &AppState, message: &str) -> String {
+    let Some(items) = read_json_opt(&memory_store_path(state)).and_then(|v| v.as_array().cloned())
+    else {
+        return String::new();
+    };
+    let query: Vec<String> = message
+        .to_lowercase()
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| word.chars().count() > 2)
+        .map(str::to_string)
+        .collect();
+    let mut ranked: Vec<(usize, String)> = items
+        .iter()
+        .filter_map(|item| {
+            let content = item["content"].as_str()?;
+            let text = content.to_lowercase();
+            let score = query
+                .iter()
+                .filter(|word| text.contains(word.as_str()))
+                .count();
+            (score > 0).then(|| (score, content.to_string()))
+        })
+        .collect();
+    ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    ranked
+        .into_iter()
+        .take(3)
+        .map(|(_, content)| content)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn needs_clarification(message: &str, has_history: bool) -> bool {
+    if has_history {
+        return false;
+    }
+    let normalized = message.to_lowercase();
+    [
+        "cái đó",
+        "điều đó",
+        "nó là gì",
+        "như vậy",
+        "làm tiếp",
+        "tiếp tục phần đó",
+    ]
+    .iter()
+    .any(|phrase| normalized.contains(phrase))
+}
+
+async fn send_chat_message(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(payload): Json<ChatMessageRequest>,
+) -> Result<Response, ApiError> {
+    let message = payload.message.trim().to_string();
+    if !valid_conversation_id(&id) {
+        return Err(ApiError::bad_request("Invalid conversation_id"));
+    }
+    if message.is_empty() || message.chars().count() > 4000 {
+        return Err(ApiError::bad_request(
+            "message must contain 1..4000 characters",
+        ));
+    }
+    if payload.max_new_tokens == 0 || payload.max_new_tokens > 256 {
+        return Err(ApiError::bad_request(
+            "max_new_tokens must be between 1 and 256",
+        ));
+    }
+    if !payload.temperature.is_finite() || !(0.1..=2.0).contains(&payload.temperature) {
+        return Err(ApiError::bad_request(
+            "temperature must be between 0.1 and 2.0",
+        ));
+    }
+    let path = conversation_dir(&state).join(format!("{id}.json"));
+    let mut conversation = read_json_opt(&path)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Conversation not found"))?;
+    let messages = conversation["messages"]
+        .as_array_mut()
+        .ok_or_else(|| ApiError::internal("Conversation messages are invalid"))?;
+    let has_history = !messages.is_empty();
+    messages.push(json!({"role":"user","content":message,"created_at":unix_timestamp()}));
+    conversation["updated_at"] = json!(unix_timestamp());
+    if conversation["title"].as_str() == Some("Cuộc trò chuyện mới") {
+        conversation["title"] = json!(message.chars().take(52).collect::<String>());
+    }
+    save_json_atomically(&path, &conversation)?;
+
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    let root = state.root.clone();
+    let model_id = payload
+        .model_id
+        .or_else(|| read_latest_instruction_model_id(&state))
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "No instruction-trained Hana checkpoint is available",
+            )
+        })?;
+    if !valid_language_model_id(&model_id) {
+        return Err(ApiError::bad_request("Invalid model_id"));
+    }
+    let checkpoint_path = instruction_model_dir(&state).join(format!("{model_id}.json"));
+    let memory_context = relevant_memory_context(&state, &message);
+    let max_new_tokens = payload.max_new_tokens;
+    let temperature = payload.temperature;
+    let seed = payload.seed;
+    let conversation_snapshot = conversation.clone();
+    tokio::task::spawn_blocking(move || {
+        let emit = |event: &str, data: Value| {
+            let _ = tx.send(format!(
+                "event: {event}\ndata: {}\n\n",
+                serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string())
+            ));
+        };
+        if needs_clarification(&message, has_history) {
+            let answer =
+                "Bạn đang nhắc đến nội dung nào? Hãy gửi thêm một chút ngữ cảnh để Hana hiểu đúng.";
+            let mut updated = conversation_snapshot;
+            updated["messages"].as_array_mut().unwrap().push(json!({"role":"assistant","content":answer,"created_at":unix_timestamp(),"kind":"clarification"}));
+            updated["updated_at"] = json!(unix_timestamp());
+            let _ = save_json_atomically(
+                &root
+                    .join("data/language/conversations")
+                    .join(format!("{id}.json")),
+                &updated,
+            );
+            emit(
+                "done",
+                json!({"conversation_id":id,"assistant_response":answer,"clarification_required":true,"model_id":model_id}),
+            );
+            return;
+        }
+        let result = (|| -> anyhow::Result<(String, usize, bool)> {
+            let bundle = TransformerCheckpoint::load(&checkpoint_path)?;
+            let messages = conversation_snapshot["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let summarized_count = conversation_snapshot["summarized_message_count"]
+                .as_u64()
+                .unwrap_or(0) as usize;
+            let mut history_text = String::new();
+            let history_messages = &messages[..messages.len().saturating_sub(1)];
+            for item in history_messages
+                .iter()
+                .skip(summarized_count.min(history_messages.len()))
+            {
+                let role = item["role"].as_str().unwrap_or("user");
+                let content = item["content"].as_str().unwrap_or("");
+                history_text.push_str(if role == "assistant" {
+                    "Hana: "
+                } else {
+                    "Người dùng: "
+                });
+                history_text.push_str(content);
+                history_text.push('\n');
+            }
+            let mut summary = conversation_snapshot["summary"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let mut summarized_message_count = summarized_count.min(history_messages.len());
+            let max_context = bundle.model.config.max_seq_len;
+            let full = format!("{}{}{}\nChỉ trả lời dựa trên thông tin có căn cứ. Nếu thiếu dữ kiện, hãy nói rõ điều chưa biết hoặc hỏi lại; không tự bịa thông tin.\nNgười dùng: {message}\nHana:",
+                if summary.is_empty() { String::new() } else { format!("Tóm tắt trước đó: {summary}\n") },
+                if memory_context.is_empty() { String::new() } else { format!("Thông tin ghi nhớ liên quan (chỉ dùng khi phù hợp): {memory_context}\n") },
+                history_text);
+            let prompt = if bundle.model.tokenizer.encode(&full).len() > max_context {
+                let lines: Vec<&str> = history_text.lines().collect();
+                let keep_from = lines.len().saturating_sub(4);
+                let older = lines[..keep_from].join(" ");
+                if !older.is_empty() {
+                    let compact: String = older.chars().take(700).collect();
+                    summary = if summary.is_empty() {
+                        compact
+                    } else {
+                        format!("{} {}", summary, compact)
+                    };
+                }
+                summary = summary.chars().take(700).collect();
+                summarized_message_count = summarized_message_count.saturating_add(keep_from);
+                let recent = lines[keep_from..].join("\n");
+                let candidate = format!(
+                    "Tóm tắt hội thoại: {summary}\n{}{}\nChỉ trả lời dựa trên thông tin có căn cứ. Nếu thiếu dữ kiện, hãy nói rõ điều chưa biết hoặc hỏi lại; không tự bịa thông tin.\nNgười dùng: {message}\nHana:",
+                    if memory_context.is_empty() {
+                        String::new()
+                    } else {
+                        format!("Ghi nhớ: {memory_context}\n")
+                    },
+                    recent
+                );
+                let ids = bundle.model.tokenizer.encode(&candidate);
+                if ids.len() > max_context {
+                    bundle
+                        .model
+                        .tokenizer
+                        .decode(&ids[ids.len().saturating_sub(max_context)..])
+                } else {
+                    candidate
+                }
+            } else {
+                full
+            };
+            let mut updated = conversation_snapshot;
+            updated["summary"] = json!(summary);
+            updated["summarized_message_count"] = json!(summarized_message_count);
+            let response = bundle.model.generate_streaming(
+                &prompt,
+                max_new_tokens,
+                temperature,
+                seed,
+                |delta| {
+                    emit("token", json!({"delta":delta}));
+                },
+            )?;
+            let assistant = response.trim().to_string();
+            updated["messages"].as_array_mut().unwrap().push(
+                json!({"role":"assistant","content":assistant,"created_at":unix_timestamp()}),
+            );
+            updated["updated_at"] = json!(unix_timestamp());
+            let summary_available = updated["summary"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty());
+            let _ = save_json_atomically(
+                &root
+                    .join("data/language/conversations")
+                    .join(format!("{id}.json")),
+                &updated,
+            );
+            Ok((assistant, bundle.model.config.n_layers, summary_available))
+        })();
+        match result {
+            Ok((assistant_response, n_layers, summary_available)) => emit(
+                "done",
+                json!({"conversation_id":id,"model_id":model_id,"assistant_response":assistant_response,"n_layers":n_layers,"trained_from_scratch":true,"summary_available":summary_available}),
+            ),
+            Err(error) => emit("error", json!({"message":error.to_string()})),
+        }
+    });
+    let event_stream = stream::unfold(rx, |mut receiver| async move {
+        receiver
+            .recv()
+            .await
+            .map(|chunk| (Ok::<Bytes, Infallible>(Bytes::from(chunk)), receiver))
+    });
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache, no-transform")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(event_stream))
+        .map_err(ApiError::internal)?)
+}
+
+async fn api_language_instruction_generate(
+    State(state): State<AppState>,
+    Json(payload): Json<InstructionGenerateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let message = payload.message.trim().to_string();
+    if message.is_empty() || message.chars().count() > 4000 {
+        return Err(ApiError::bad_request(
+            "message must contain 1 to 4000 characters",
+        ));
+    }
+    if payload.max_new_tokens == 0 || payload.max_new_tokens > 128 {
+        return Err(ApiError::bad_request(
+            "max_new_tokens must be between 1 and 128",
+        ));
+    }
+    if !payload.temperature.is_finite() || !(0.1..=2.0).contains(&payload.temperature) {
+        return Err(ApiError::bad_request(
+            "temperature must be between 0.1 and 2.0",
+        ));
+    }
+    let model_id = payload
+        .model_id
+        .or_else(|| read_latest_instruction_model_id(&state))
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "No instruction-trained Hana checkpoint is available",
+            )
+        })?;
+    if !valid_language_model_id(&model_id) {
+        return Err(ApiError::bad_request("Invalid model_id"));
+    }
+    let checkpoint_path = instruction_model_dir(&state).join(format!("{model_id}.json"));
+    let prompt = format!("Người dùng: {message}\nHana:");
+    let max_new_tokens = payload.max_new_tokens;
+    let temperature = payload.temperature;
+    let seed = payload.seed;
+    let (generated, n_layers) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<(String, usize)> {
+            let bundle = TransformerCheckpoint::load(&checkpoint_path)?;
+            let generated = bundle
+                .model
+                .generate(&prompt, max_new_tokens, temperature, seed)?;
+            Ok((generated, bundle.model.config.n_layers))
+        })
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    let assistant_response = generated
+        .rsplit_once("hana:")
+        .map(|(_, answer)| answer.trim().to_string())
+        .unwrap_or_else(|| generated.clone());
+    Ok(Json(json!({
+        "model_id": model_id,
+        "model_type": "hana_transformer_decoder",
+        "assistant_response": assistant_response,
+        "generated_text": generated,
+        "n_layers": n_layers,
+        "trained_from_scratch": true,
+        "task_type": "assistant_only_instruction_finetuning"
     })))
 }
 

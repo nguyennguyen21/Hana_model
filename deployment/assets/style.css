@@ -672,4 +672,19 @@ pre.json-view {
 .language-lab .def-grid { margin: 10px 0; }
 .language-lab .language-generate { margin-top: 16px; }
 .language-lab #language-generated { margin-top: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.hana-chat-layout { display: grid; grid-template-columns: minmax(190px, 245px) minmax(0, 1fr); gap: 14px; margin-top: 14px; }
+.hana-chat-sidebar { display: flex; flex-direction: column; gap: 9px; min-width: 0; }
+.hana-chat-sidebar > .btn { width: 100%; }
+.hana-conversation-item { display: flex; flex-direction: column; gap: 4px; width: 100%; padding: 10px 11px; margin: 0 0 6px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); color: var(--ink-2); text-align: left; cursor: pointer; }
+.hana-conversation-item:hover, .hana-conversation-item.is-active { border-color: var(--focus); background: var(--surface-3); }
+.hana-conversation-item strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .8rem; }
+.hana-conversation-item small { color: var(--ink-3); font-size: .68rem; }
+.hana-chat-main { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.hana-chat-main .chat-feed { max-height: 58vh; }
+.hana-memory-box { padding: 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
+.hana-memory-box summary { cursor: pointer; font-size: .8rem; font-weight: 700; }
+.hana-memory-box form { display: grid; gap: 7px; margin-top: 10px; }
+.hana-memory-box textarea, .hana-memory-box input { width: 100%; padding: 8px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--surface); color: var(--ink); font: inherit; font-size: .78rem; }
+.hana-memory-box .muted { font-size: .68rem; line-height: 1.45; }
+@media (max-width: 760px) { .hana-chat-layout { grid-template-columns: 1fr; } .hana-chat-sidebar { order: 2; } .hana-chat-main { order: 1; } }
 @media (max-width: 700px) { .workflow-steps, .workflow-progress-list { grid-template-columns: repeat(2, minmax(0,1fr)); } .chat-topline { flex-direction: column; } .chat-metrics { grid-template-columns: repeat(2, minmax(0,1fr)); } .chat-feed { max-height: 62vh; padding: 12px; } }

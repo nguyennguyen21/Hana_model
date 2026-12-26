@@ -59,6 +59,44 @@ Hana now also has a separate, randomly initialized decoder-only Transformer in `
 
 This remains an educational, small-scale decoder, not a large-scale foundation model. Training currently processes one next-token prefix example at a time and has no dropout or batched sequence training. No large licensed corpus has been supplied or used. BPE applies Unicode NFC and lowercasing; it does not apply NFKC compatibility folding. Characters outside the fixed Vietnamese/ASCII fallback alphabet can still become `<unk>`. It must not be described as a production chatbot or a ChatGPT-level reasoner. The bigram and Transformer checkpoints are separate, and neither overwrites `models/checkpoints/best.json`.
 
+## Instruction fine-tuning (assistant-only targets)
+
+Hana now has a separate CLI path for supervised instruction/response JSONL. It still starts from random initialization; this is not fine-tuning a pretrained model. The important training distinction is that prompt tokens are context only: loss and gradient updates are applied to assistant response tokens (including the final EOS token), not to the user's instruction.
+
+Each non-empty JSONL line must be one JSON object with this schema:
+
+```json
+{"instruction":"Giải thích biến trong lập trình là gì?","input":"Ngữ cảnh bổ sung tùy chọn","response":"Biến là vùng nhớ có tên dùng để lưu trữ dữ liệu..."}
+```
+
+`input` may be omitted or set to an empty string. `instruction` and `response` are required and must not be empty. Blank lines are ignored. The parser rejects malformed JSON, unknown fields and fields larger than 64 KiB. At least two valid records are required so complete records can be held out for validation. Keep training and validation examples factually correct, diverse, licensed for use, and free of private data.
+
+Example command (replace the input path with a real, reviewed dataset):
+
+```powershell
+cargo run --release -- train-transformer-chat `
+  --input data/raw/text/vi/education/instructions.jsonl `
+  --checkpoint models/language/chat/first_model.json `
+  --report reports/language/chat/train_metrics.json `
+  --epochs 10 `
+  --learning-rate 0.001 `
+  --d-model 32 `
+  --n-heads 4 `
+  --n-layers 2 `
+  --max-seq-len 128 `
+  --ff-hidden-size 128 `
+  --max-vocab 4000 `
+  --seed 42
+
+cargo run --release -- generate-transformer-text `
+  --checkpoint models/language/chat/first_model.json `
+  --prompt "Người dùng: Giải thích biến trong lập trình là gì? Hana:" `
+  --max-new-tokens 80 `
+  --temperature 0.7
+```
+
+The report records `task_type: assistant_only_instruction_finetuning`; `training_examples` and `validation_examples` count assistant response targets, not prompt tokens. The checkpoint is stored separately from text-pretraining checkpoints and the tabular `models/checkpoints/best.json`. The local API exposes `POST /api/language/transformer/chat/train` and `POST /api/language/transformer/chat/generate`; the Language Model Lab contains a JSONL training form and a chatbox that calls this checkpoint. This feature establishes an SFT training objective and end-to-end software path, but does not itself guarantee useful answers: model capacity, context length, corpus size/quality and held-out evaluation still determine quality. No real instruction corpus is bundled with Hana.
+
 ### Train from PowerShell
 
 Use the same UTF-8 corpus format as above, with at least two documents separated by blank lines:
@@ -92,4 +130,4 @@ cargo run --release -- generate-transformer-text `
 2. Add efficient batched sequence training, dropout, learning-rate scheduling, checkpoint resume controls, gradient accumulation and streamed epoch metrics.
 3. Add deeper gradient/stability tests and benchmark memory/runtime across 1–8 blocks before increasing model width or context.
 4. Train on a licensed, deduplicated Vietnamese/English corpus; measure hardware and memory requirements before scaling model size.
-5. Add instruction-format data, evaluation sets, retrieval grounding and safety checks only after the base model learns language reliably.
+5. Connect the assistant-only instruction trainer to the API and Dashboard; add a curated evaluation set, retrieval grounding and safety checks before presenting the model as a usable chatbot.

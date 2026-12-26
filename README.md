@@ -177,10 +177,30 @@ các cột số `f0..fN-1` và `target` là nhãn nguyên trong `[0, n_classes)`
 checkpoint và metrics riêng, không ghi đè dữ liệu/checkpoint mặc định. Cũng có thể đặt file vào
 `data/raw/<loại>/<ngôn ngữ>/<chủ đề>/`, cập nhật `raw_path` trong `configs/train.json` và chạy CLI.
 
-**Mô hình ngôn ngữ tự huấn luyện:** mục **Language Model Lab · Từ đầu** nhận corpus UTF-8 và tự khởi tạo
-trọng số để học dự đoán token kế tiếp. API/CLI lưu checkpoint riêng dưới `models/language/`, không dùng
-Ollama/Qwen hoặc API nhà cung cấp. Xem `docs/FROM_SCRATCH_LANGUAGE_MODEL.md` để biết lệnh `train-text`,
-`generate-text` và giới hạn kiến trúc hiện tại. Đây mới là neural bigram baseline, chưa phải Transformer.
+**Mô hình ngôn ngữ tự huấn luyện:** Hana có neural bigram và decoder-only Transformer nhiều block, đều
+khởi tạo trọng số ngẫu nhiên. CLI và API hỗ trợ huấn luyện corpus văn bản; CLI, API và Language Model Lab
+cũng hỗ trợ instruction có giám sát (`train-transformer-chat`). Với instruction, loss chỉ áp dụng lên token
+câu trả lời của Hana, không áp dụng lên phần câu hỏi. Chatbox trong Language Model Lab gọi checkpoint
+instruction riêng. Checkpoint ngôn ngữ được lưu dưới `models/language/`, không dùng Ollama/Qwen/API nhà
+cung cấp và không ghi đè `models/checkpoints/best.json`. Xem `docs/FROM_SCRATCH_LANGUAGE_MODEL.md` để
+biết định dạng JSONL, lệnh huấn luyện và các giới hạn hiện tại. Đây vẫn là Transformer nhỏ thử nghiệm;
+chưa có corpus hội thoại thực tế được cung cấp và chưa thể tuyên bố chatbot đã trả lời tiếng Việt tốt.
+
+Language Model Lab có kho Dataset hội thoại riêng: nhận JSONL UTF-8, kiểm tra từng dòng, loại trùng,
+lưu bản gốc + bản chuẩn hóa + metadata SHA-256 theo từng `dataset_id`; dataset đã xác thực có thể
+được chọn trực tiếp trong Instruction SFT. Kho nằm tại `data/language/instruction/`, tách khỏi
+`data/processed` của pipeline phân loại.
+
+Dataset Manager hội thoại còn cung cấp quality summary (độ dài instruction/response, response ngắn,
+ký tự điều khiển), API xem trước/tìm kiếm có phân trang và kiểm tra lại SHA-256 trước khi hiển thị.
+Các lần Instruction SFT thành công được ghi vào `data/language/instruction/training_history.jsonl`,
+liên kết model/checkpoint với `dataset_id`, normalized SHA-256, cấu hình và report. Smart Data Editor
+tạo dataset con khi sửa từng record, lưu `parent_dataset_id` và không ghi đè bản gốc. Training Split
+Manager lưu manifest train/validation có seed, gom các câu có instruction/input giống nhau vào cùng
+một partition và kiểm tra hash trước khi SFT dùng split. Training Experiment Manager so sánh loss,
+cấu hình, dataset/split hash và checkpoint hash. Hana Evaluation Center lưu bộ câu hỏi test riêng,
+chạy generation bằng checkpoint đã chọn và cho phép người dùng chấm 1–5/ghi nhận xét. Exact match chỉ
+là so khớp chuỗi, không đại diện cho hiểu ngữ nghĩa. Các cảnh báo chất lượng không tự động xóa dữ liệu.
 
 Dữ liệu ảnh/audio/video vẫn cần decoder/loader và mô hình riêng; nhận diện/lưu tệp không đồng nghĩa đã
 huấn luyện được các modality đó.
@@ -213,9 +233,9 @@ xác suất.
 
 ## 6. Giới hạn và trạng thái kiểm chứng
 
-- Đã chạy `cargo test --workspace --no-fail-fast` trên workspace hiện tại: **29 unit tests + 4 pipeline tests + 10 API tests = 43/43 đạt**. Có kiểm thử tokenizer, giảm language-model loss, checkpoint round-trip, sinh token và API huấn luyện model ngôn ngữ trong workspace riêng.
-- Đã chạy `node --check deployment/assets/app.js` và `rustfmt --check` trên các tệp Rust vừa sửa. `cargo fmt --all -- --check` toàn workspace vẫn phát hiện khác biệt định dạng ở một số tệp cũ ngoài phạm vi; chưa format hàng loạt để tránh thay đổi không liên quan.
+- Đã chạy `cargo test --workspace --no-fail-fast --jobs 1` trên workspace hiện tại: **51 unit tests + 4 pipeline tests + 15 API tests = 70/70 đạt**. API test mở rộng bao gồm tạo dataset con, giữ nguyên bản gốc, duyệt record, tạo và dùng split manifest, ghi experiment/checkpoint hash, tạo evaluation set, chạy đánh giá và lưu điểm người dùng.
+- Đã chạy `cargo check --workspace`, `cargo fmt --all -- --check` và `node --check deployment/assets/app.js` thành công.
 - Đã chạy smoke test CLI `inspect-images` với PNG mẫu và xuất JSON thành công. Image preflight **chưa phải decoder pixel**; chưa có EXIF, quality analysis, preview hay image training.
-- Dashboard có nhập/huấn luyện dữ liệu bảng CSV có nhãn và mục Language Model Lab để huấn luyện neural bigram từ corpus văn bản UTF-8. Chưa có Transformer/LLM, instruction tuning, hoặc mô hình huấn luyện ảnh, âm thanh, video và dữ liệu đa phương thức.
+- Dashboard có nhập/huấn luyện dữ liệu bảng CSV có nhãn và Language Model Lab cho bigram/Transformer text, kho Dataset hội thoại JSONL có phiên bản và chatbox gọi checkpoint instruction. Chưa có corpus hội thoại thực tế được cung cấp; chất lượng trả lời chưa được xác nhận. Chưa có mô hình huấn luyện ảnh, âm thanh, video và dữ liệu đa phương thức.
 - API có xác thực tùy chọn qua `HANA_API_KEY`, access log và request metrics cơ bản; chưa có rate limiting. Docker image chưa được build xác minh trong lượt này.
 - Các model hiện hỗ trợ là những mô hình phân loại tabular trong `src/models/`; không nên coi đây là nền tảng deep learning đa phương thức hoàn chỉnh. Dữ liệu mẫu vẫn là dữ liệu tổng hợp; chưa có categorical encoder hoặc probability calibration.
