@@ -12,10 +12,11 @@ ndarray = "0.16"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 futures-util = "0.3"
 unicode-normalization = "0.1.24"
 rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 jsonschema = "0.29"
 
 [dev-dependencies]

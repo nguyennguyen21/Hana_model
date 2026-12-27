@@ -14,7 +14,8 @@ use crate::config::{resolve_path, Config};
 use crate::data::dataset::{save_split, DatasetSplit, StandardScaler};
 use crate::data::formats::{detect_format, load_table, DataFormat};
 use crate::data::quality::{
-    analyze_table, clean_table, project_required, table_to_xy, QualityReport,
+    analyze_table, assess_quality, clean_table, diagnose_table, project_required, table_to_xy,
+    DataRepairReport, QualityAssessment, QualityReport,
 };
 use crate::data::versioning::{
     compute_version_id, file_sha256, save_manifest, unix_timestamp, DatasetManifest,
@@ -35,6 +36,23 @@ pub struct PreparedData {
     pub version: String,
     pub manifest: DatasetManifest,
     pub quality: QualityReport,
+    pub quality_assessment: QualityAssessment,
+    pub repair_report: DataRepairReport,
+}
+
+#[derive(Debug, Serialize)]
+struct RepairManifest {
+    schema_version: u32,
+    source_sha256: String,
+    cleaned_sha256: String,
+    source_records: usize,
+    retained_records: usize,
+    missing_policy: String,
+    outlier_policy: String,
+    dropped_source_record_indices: Vec<usize>,
+    retained_source_record_indices: Vec<usize>,
+    applied_repairs: usize,
+    requires_review: usize,
 }
 
 /// Load a raw CSV and reject missing columns, missing/non-numeric/NaN values and invalid labels.
@@ -144,17 +162,163 @@ pub fn prepare_data(cfg: &Config, root: &Path) -> Result<PreparedData> {
 
     let loaded = load_table(&raw_path, format)?;
     let mut table = project_required(&loaded, cfg.data.n_features)?;
+    let original_table = table.clone();
     let n_rows_raw = table.n_rows();
 
     // Quality report describes the raw input before any cleaning.
     let quality = analyze_table(&table, cfg.data.n_features, cfg.data.n_classes)?;
     write_json(&processed_dir.join("quality_report.json"), &quality)?;
+    let mut quality_assessment = assess_quality(&quality);
+    let mut repair_report = diagnose_table(
+        &table,
+        cfg.data.n_features,
+        cfg.data.n_classes,
+        format == DataFormat::Csv,
+        cfg.data.missing,
+        cfg.data.outliers,
+    );
 
     let (dropped_missing_rows, clipped_values) = clean_table(
         &mut table,
         cfg.data.n_features,
         cfg.data.missing,
         cfg.data.outliers,
+    )?;
+    let mut retained_source_record_indices = Vec::new();
+    let mut dropped_source_record_indices = Vec::new();
+    for (index, row) in original_table.rows.iter().enumerate() {
+        let has_missing_feature = row.iter().take(cfg.data.n_features).any(Option::is_none);
+        if cfg.data.missing == crate::data::quality::MissingPolicy::Drop && has_missing_feature {
+            dropped_source_record_indices.push(index + 1);
+        } else {
+            retained_source_record_indices.push(index + 1);
+        }
+    }
+    for finding in &mut repair_report.diagnostics {
+        if finding.repair_status != "eligible_by_policy" {
+            continue;
+        }
+        let row = &original_table.rows[finding.record_index - 1];
+        let applied = match finding.issue_code.as_str() {
+            "missing_value" => {
+                if cfg.data.missing == crate::data::quality::MissingPolicy::Drop {
+                    finding.column.as_deref() != Some("target")
+                        && row.iter().take(cfg.data.n_features).any(Option::is_none)
+                } else {
+                    finding.column.as_deref() != Some("target")
+                        && matches!(
+                            cfg.data.missing,
+                            crate::data::quality::MissingPolicy::Mean
+                                | crate::data::quality::MissingPolicy::Median
+                        )
+                        && finding
+                            .column
+                            .as_ref()
+                            .and_then(|column| original_table.column_index(column))
+                            .is_some_and(|column_index| {
+                                original_table.rows.iter().any(|source_row| {
+                                    source_row.get(column_index).copied().flatten().is_some()
+                                })
+                            })
+                }
+            }
+            "iqr_outlier" => cfg.data.outliers == crate::data::quality::OutlierPolicy::Clip,
+            _ => false,
+        };
+        finding.repair_status = if applied { "applied" } else { "not_applied" }.into();
+    }
+    repair_report.applied_count = repair_report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.repair_status == "applied")
+        .count();
+    repair_report.review_count = repair_report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.repair_status == "requires_review")
+        .count();
+    if repair_report
+        .diagnostics
+        .iter()
+        .any(|finding| finding.severity == "error")
+    {
+        quality_assessment.status = "blocked".into();
+    } else if repair_report.review_count > 0 && quality_assessment.status == "clean" {
+        quality_assessment.status = "review_recommended".into();
+    }
+    if repair_report.review_count > 0 {
+        quality_assessment.requires_human_review = true;
+    }
+    write_json(
+        &processed_dir.join("data_repair_report.json"),
+        &repair_report,
+    )?;
+    let cleaned_path = processed_dir.join("cleaned_dataset.csv");
+    {
+        let mut writer = csv::Writer::from_path(&cleaned_path)?;
+        writer.write_record(&table.headers)?;
+        for row in &table.rows {
+            let cells: Vec<String> = row
+                .iter()
+                .map(|value| value.map(|v| v.to_string()).unwrap_or_default())
+                .collect();
+            writer.write_record(cells)?;
+        }
+        writer.flush()?;
+    }
+    let repair_manifest = RepairManifest {
+        schema_version: 1,
+        source_sha256: raw_hash.clone(),
+        cleaned_sha256: file_sha256(&cleaned_path)?,
+        source_records: n_rows_raw,
+        retained_records: table.n_rows(),
+        missing_policy: format!("{:?}", cfg.data.missing),
+        outlier_policy: format!("{:?}", cfg.data.outliers),
+        dropped_source_record_indices,
+        retained_source_record_indices,
+        applied_repairs: repair_report.applied_count,
+        requires_review: repair_report.review_count,
+    };
+    write_json(
+        &processed_dir.join("repair_manifest.json"),
+        &repair_manifest,
+    )?;
+    if dropped_missing_rows > 0 {
+        quality_assessment.automatic_repairs_performed.push(format!(
+            "Đã loại {dropped_missing_rows} dòng thiếu dữ liệu theo chính sách cấu hình."
+        ));
+    }
+    let imputed_features: usize = quality
+        .missing_by_column
+        .iter()
+        .filter(|(column, _)| column.as_str() != "target")
+        .filter(|(column, _)| {
+            quality
+                .features
+                .get(*column)
+                .is_some_and(|stats| stats.count > 0)
+        })
+        .map(|(_, count)| *count)
+        .sum();
+    if imputed_features > 0
+        && matches!(
+            cfg.data.missing,
+            crate::data::quality::MissingPolicy::Mean | crate::data::quality::MissingPolicy::Median
+        )
+    {
+        quality_assessment.automatic_repairs_performed.push(format!(
+            "Đã điền {imputed_features} ô feature thiếu theo chính sách {:?}.",
+            cfg.data.missing
+        ));
+    }
+    if clipped_values > 0 {
+        quality_assessment.automatic_repairs_performed.push(format!(
+            "Đã giới hạn {clipped_values} giá trị ngoại lệ theo quy tắc IQR."
+        ));
+    }
+    write_json(
+        &processed_dir.join("quality_assessment.json"),
+        &quality_assessment,
     )?;
     let (rows, y) = table_to_xy(&table, cfg.data.n_features, cfg.data.n_classes)?;
     let n_rows_used = rows.len();
@@ -238,5 +402,7 @@ pub fn prepare_data(cfg: &Config, root: &Path) -> Result<PreparedData> {
         version,
         manifest,
         quality,
+        quality_assessment,
+        repair_report,
     })
 }

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::data::formats::RawTable;
 
@@ -58,6 +59,260 @@ pub struct QualityReport {
     pub outlier_total: usize,
     pub class_counts: BTreeMap<String, usize>,
     pub constant_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QualityFinding {
+    pub code: String,
+    pub severity: String,
+    pub message: String,
+    pub recommended_action: String,
+    pub automatic_repair: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QualityAssessment {
+    pub status: String,
+    pub findings: Vec<QualityFinding>,
+    pub automatic_repairs_performed: Vec<String>,
+    pub requires_human_review: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RowDiagnostic {
+    /// One-based data-record index; independent of the header line.
+    pub record_index: usize,
+    /// Physical CSV line number when the source is CSV (header is line 1).
+    pub source_line: Option<usize>,
+    pub column: Option<String>,
+    pub issue_code: String,
+    pub severity: String,
+    pub recommended_action: String,
+    pub repair_status: String,
+    pub source_row_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DataRepairReport {
+    pub total_records: usize,
+    pub affected_records: usize,
+    pub findings_count: usize,
+    pub applied_count: usize,
+    pub review_count: usize,
+    pub diagnostics: Vec<RowDiagnostic>,
+}
+
+/// Produce auditable row/cell findings without changing the supplied table.
+pub fn diagnose_table(
+    table: &RawTable,
+    n_features: usize,
+    n_classes: usize,
+    is_csv: bool,
+    missing: MissingPolicy,
+    outliers: OutlierPolicy,
+) -> DataRepairReport {
+    let mut diagnostics = Vec::new();
+    let mut duplicate_keys = std::collections::BTreeSet::new();
+    let feature_stats: Vec<FeatureStats> = (0..n_features)
+        .map(|column| {
+            let values: Vec<Option<f64>> = table
+                .rows
+                .iter()
+                .map(|row| row.get(column).copied().flatten())
+                .collect();
+            feature_stats(&values)
+        })
+        .collect();
+
+    for (index, row) in table.rows.iter().enumerate() {
+        let canonical = serde_json::to_vec(row).unwrap_or_default();
+        let row_hash = format!("{:x}", Sha256::digest(&canonical));
+        let key: Vec<u64> = row
+            .iter()
+            .map(|cell| cell.map(f64::to_bits).unwrap_or(u64::MAX))
+            .collect();
+        let duplicate = !duplicate_keys.insert(key);
+        for (column_index, header) in table.headers.iter().enumerate() {
+            let value = row.get(column_index).copied().flatten();
+            let issue = if value.is_none() {
+                Some((
+                    "missing_value",
+                    if header == "target" {
+                        "error"
+                    } else {
+                        "warning"
+                    },
+                    if header == "target" {
+                        "Bổ sung nhãn thủ công; không được tự suy đoán nhãn."
+                    } else {
+                        "Chọn chính sách điền feature hoặc loại dòng có kiểm soát."
+                    },
+                    if header == "target" || missing == MissingPolicy::Error {
+                        "requires_review"
+                    } else if feature_stats
+                        .get(column_index)
+                        .is_some_and(|stats| stats.count == 0)
+                        && matches!(missing, MissingPolicy::Mean | MissingPolicy::Median)
+                    {
+                        "requires_review"
+                    } else if missing == MissingPolicy::Drop {
+                        "eligible_by_policy"
+                    } else {
+                        "eligible_by_policy"
+                    },
+                ))
+            } else if header == "target"
+                && value.is_some_and(|v| v.fract() != 0.0 || v < 0.0 || v >= n_classes as f64)
+            {
+                Some((
+                    "invalid_label",
+                    "error",
+                    "Kiểm tra và sửa nhãn theo schema; không tự tạo nhãn.",
+                    "requires_review",
+                ))
+            } else if column_index < n_features
+                && value.is_some_and(|v| {
+                    v < feature_stats[column_index].lower_fence
+                        || v > feature_stats[column_index].upper_fence
+                })
+            {
+                Some((
+                    "iqr_outlier",
+                    "warning",
+                    "Đối chiếu nguồn; chỉ clipping khi policy được bật.",
+                    if outliers == OutlierPolicy::Clip {
+                        "eligible_by_policy"
+                    } else {
+                        "requires_review"
+                    },
+                ))
+            } else {
+                None
+            };
+            if let Some((code, severity, action, status)) = issue {
+                diagnostics.push(RowDiagnostic {
+                    record_index: index + 1,
+                    source_line: is_csv.then_some(index + 2),
+                    column: Some(header.clone()),
+                    issue_code: code.into(),
+                    severity: severity.into(),
+                    recommended_action: action.into(),
+                    repair_status: status.into(),
+                    source_row_sha256: row_hash.clone(),
+                });
+            }
+        }
+        if duplicate {
+            diagnostics.push(RowDiagnostic {
+                record_index: index + 1,
+                source_line: is_csv.then_some(index + 2),
+                column: None,
+                issue_code: "possible_duplicate".into(),
+                severity: "warning".into(),
+                recommended_action: "Đối chiếu nguồn; không tự xóa bản ghi trùng.".into(),
+                repair_status: "requires_review".into(),
+                source_row_sha256: row_hash,
+            });
+        }
+    }
+    let affected_records = diagnostics
+        .iter()
+        .map(|item| item.record_index)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let review_count = diagnostics
+        .iter()
+        .filter(|item| item.repair_status == "requires_review")
+        .count();
+    DataRepairReport {
+        total_records: table.n_rows(),
+        affected_records,
+        findings_count: diagnostics.len(),
+        applied_count: 0,
+        review_count,
+        diagnostics,
+    }
+}
+
+/// Convert descriptive statistics into actionable, non-destructive findings.
+/// Duplicate rows and outliers are reported, never silently removed or rewritten.
+pub fn assess_quality(report: &QualityReport) -> QualityAssessment {
+    let mut findings = Vec::new();
+    if report.n_rows == 0 {
+        findings.push(QualityFinding {
+            code: "empty_dataset".into(),
+            severity: "error".into(),
+            message: "Dataset không có bản ghi.".into(),
+            recommended_action: "Bổ sung dữ liệu hợp lệ trước khi huấn luyện.".into(),
+            automatic_repair: false,
+        });
+    }
+    if report.missing_total > 0 {
+        findings.push(QualityFinding {
+            code: "missing_values".into(), severity: "warning".into(),
+            message: format!("Phát hiện {} ô dữ liệu bị thiếu.", report.missing_total),
+            recommended_action: "Chọn chính sách drop/mean/median cho feature; nhãn target phải được bổ sung thủ công.".into(),
+            automatic_repair: true,
+        });
+    }
+    if report.duplicate_rows > 0 {
+        findings.push(QualityFinding {
+            code: "duplicate_rows".into(), severity: "warning".into(),
+            message: format!("Phát hiện {} dòng trùng hoàn toàn.", report.duplicate_rows),
+            recommended_action: "Kiểm tra nguồn dữ liệu; chỉ loại bản ghi trùng sau khi xác nhận chúng không phải quan sát lặp hợp lệ.".into(),
+            automatic_repair: false,
+        });
+    }
+    if !report.constant_columns.is_empty() {
+        findings.push(QualityFinding {
+            code: "constant_features".into(), severity: "warning".into(),
+            message: format!("Các feature không biến thiên: {}.", report.constant_columns.join(", ")),
+            recommended_action: "Xác minh cột có bị lỗi thu thập; cân nhắc loại feature ở bước chọn đặc trưng, không tự xóa cột nguồn.".into(),
+            automatic_repair: false,
+        });
+    }
+    if report.outlier_total > 0 {
+        findings.push(QualityFinding {
+            code: "outliers_detected".into(), severity: "warning".into(),
+            message: format!("Phát hiện {} giá trị ngoại lệ theo quy tắc IQR.", report.outlier_total),
+            recommended_action: "Đối chiếu đơn vị và nguồn đo; chỉ clipping khi cấu hình cho phép và lưu lại số lượng đã thay đổi.".into(),
+            automatic_repair: true,
+        });
+    }
+    let mut counts: Vec<usize> = report.class_counts.values().copied().collect();
+    counts.sort_unstable();
+    if counts.len() < 2 {
+        findings.push(QualityFinding {
+            code: "insufficient_classes".into(),
+            severity: "error".into(),
+            message: "Dữ liệu không có đủ ít nhất hai lớp hợp lệ.".into(),
+            recommended_action: "Bổ sung nhãn thuộc các lớp cần phân loại; không tự tạo nhãn."
+                .into(),
+            automatic_repair: false,
+        });
+    } else if counts[0] > 0 && counts[counts.len() - 1] as f64 / counts[0] as f64 >= 10.0 {
+        findings.push(QualityFinding {
+            code: "severe_class_imbalance".into(), severity: "warning".into(),
+            message: "Tỷ lệ lớp lớn nhất/lớp nhỏ nhất đạt ít nhất 10:1.".into(),
+            recommended_action: "Xem xét stratified split, metric macro-F1 và bổ sung dữ liệu lớp thiểu số; không nhân bản mẫu tự động.".into(),
+            automatic_repair: false,
+        });
+    }
+    let has_error = findings.iter().any(|finding| finding.severity == "error");
+    let requires_human_review = findings.iter().any(|finding| !finding.automatic_repair);
+    QualityAssessment {
+        status: if has_error {
+            "blocked"
+        } else if findings.is_empty() {
+            "clean"
+        } else {
+            "review_recommended"
+        }
+        .into(),
+        findings,
+        automatic_repairs_performed: Vec::new(),
+        requires_human_review,
+    }
 }
 
 /// Keep only `f0..f{n_features-1}` and `target`, preserving row order.
@@ -301,6 +556,7 @@ pub fn clean_table(
     missing: MissingPolicy,
     outliers: OutlierPolicy,
 ) -> Result<(usize, usize)> {
+    let rows_before = table.n_rows();
     match missing {
         MissingPolicy::Error => {
             if let Some((row, col)) = table
@@ -317,9 +573,19 @@ pub fn clean_table(
             }
         }
         MissingPolicy::Drop => {
+            if let Some(row) = table
+                .rows
+                .iter()
+                .position(|row| row.get(n_features).copied().flatten().is_none())
+            {
+                bail!(
+                    "Record {}: target is missing (cannot automatically discard or impute labels)",
+                    row + 1
+                );
+            }
             table
                 .rows
-                .retain(|row| row.iter().all(|cell| cell.is_some()));
+                .retain(|row| row.iter().take(n_features).all(|cell| cell.is_some()));
         }
         MissingPolicy::Mean | MissingPolicy::Median => {
             // Labels can never be imputed.
@@ -344,7 +610,6 @@ pub fn clean_table(
         }
     }
 
-    let rows_before = table.n_rows();
     let mut clipped = 0usize;
     if outliers == OutlierPolicy::Clip {
         for col in 0..n_features {
@@ -426,7 +691,10 @@ mod tests {
             vec![Some(1.0), Some(2.0), Some(0.0)],
             vec![None, Some(4.0), Some(1.0)],
         ]);
-        clean_table(&mut t, 2, MissingPolicy::Drop, OutlierPolicy::Keep).unwrap();
+        let (dropped, clipped) =
+            clean_table(&mut t, 2, MissingPolicy::Drop, OutlierPolicy::Keep).unwrap();
+        assert_eq!(dropped, 1);
+        assert_eq!(clipped, 0);
         assert_eq!(t.n_rows(), 1);
 
         // Error policy rejects
@@ -445,5 +713,124 @@ mod tests {
             clean_table(&mut t, 2, MissingPolicy::Error, OutlierPolicy::Clip).unwrap();
         assert_eq!(clipped, 1);
         assert!(t.rows[4][0].unwrap() < 100.0);
+    }
+
+    #[test]
+    fn assessment_flags_risks_without_silently_repairing_source_data() {
+        let t = table(vec![
+            vec![Some(1.0), Some(7.0), Some(0.0)],
+            vec![Some(1.0), Some(7.0), Some(0.0)],
+            vec![Some(2.0), Some(7.0), Some(0.0)],
+            vec![Some(4.0), Some(7.0), Some(1.0)],
+            vec![Some(5.0), Some(7.0), Some(1.0)],
+            vec![Some(6.0), Some(7.0), Some(1.0)],
+            vec![Some(7.0), Some(7.0), Some(1.0)],
+            vec![Some(8.0), Some(7.0), Some(1.0)],
+            vec![Some(9.0), Some(7.0), Some(1.0)],
+            vec![Some(10.0), Some(7.0), Some(1.0)],
+            vec![Some(11.0), Some(7.0), Some(1.0)],
+            vec![Some(12.0), Some(7.0), Some(1.0)],
+            vec![Some(13.0), Some(7.0), Some(1.0)],
+            vec![Some(14.0), Some(7.0), Some(1.0)],
+            vec![Some(15.0), Some(7.0), Some(1.0)],
+            vec![Some(16.0), Some(7.0), Some(1.0)],
+            vec![Some(17.0), Some(7.0), Some(1.0)],
+            vec![Some(18.0), Some(7.0), Some(1.0)],
+            vec![Some(19.0), Some(7.0), Some(1.0)],
+            vec![Some(20.0), Some(7.0), Some(1.0)],
+            vec![Some(21.0), Some(7.0), Some(1.0)],
+            vec![Some(22.0), Some(7.0), Some(1.0)],
+            vec![Some(23.0), Some(7.0), Some(1.0)],
+            vec![Some(24.0), Some(7.0), Some(1.0)],
+            vec![Some(25.0), Some(7.0), Some(1.0)],
+            vec![Some(26.0), Some(7.0), Some(1.0)],
+            vec![Some(27.0), Some(7.0), Some(1.0)],
+            vec![Some(28.0), Some(7.0), Some(1.0)],
+            vec![Some(29.0), Some(7.0), Some(1.0)],
+            vec![Some(30.0), Some(7.0), Some(1.0)],
+            vec![Some(31.0), Some(7.0), Some(1.0)],
+            vec![Some(32.0), Some(7.0), Some(1.0)],
+            vec![Some(33.0), Some(7.0), Some(1.0)],
+            vec![Some(34.0), Some(7.0), Some(1.0)],
+            vec![Some(35.0), Some(7.0), Some(1.0)],
+            vec![Some(36.0), Some(7.0), Some(1.0)],
+            vec![Some(37.0), Some(7.0), Some(1.0)],
+            vec![Some(38.0), Some(7.0), Some(1.0)],
+            vec![Some(39.0), Some(7.0), Some(1.0)],
+            vec![Some(40.0), Some(7.0), Some(1.0)],
+        ]);
+        let report = analyze_table(&t, 2, 2).unwrap();
+        assert_eq!(report.class_counts.get("0"), Some(&3));
+        assert_eq!(report.class_counts.get("1"), Some(&37));
+        let assessment = assess_quality(&report);
+        assert_eq!(assessment.status, "review_recommended");
+        assert!(assessment.requires_human_review);
+        assert!(assessment
+            .findings
+            .iter()
+            .any(|finding| finding.code == "duplicate_rows" && !finding.automatic_repair));
+        assert!(assessment
+            .findings
+            .iter()
+            .any(|finding| finding.code == "constant_features"));
+        assert!(assessment
+            .findings
+            .iter()
+            .any(|finding| finding.code == "severe_class_imbalance"));
+        assert!(assessment.automatic_repairs_performed.is_empty());
+    }
+
+    #[test]
+    fn row_diagnostics_keep_csv_header_offset_and_never_repair_labels_or_duplicates() {
+        let t = table(vec![
+            vec![None, Some(2.0), Some(0.0)],
+            vec![Some(1.0), Some(2.0), None],
+            vec![Some(1.0), Some(2.0), Some(0.0)],
+            vec![Some(1.0), Some(2.0), Some(0.0)],
+        ]);
+        let report = diagnose_table(&t, 2, 2, true, MissingPolicy::Mean, OutlierPolicy::Keep);
+        assert_eq!(report.total_records, 4);
+        assert!(report.diagnostics.iter().any(|item| item.record_index == 1
+            && item.source_line == Some(2)
+            && item.column.as_deref() == Some("f0")
+            && item.repair_status == "eligible_by_policy"));
+        assert!(report.diagnostics.iter().any(|item| item.record_index == 2
+            && item.column.as_deref() == Some("target")
+            && item.issue_code == "missing_value"
+            && item.repair_status == "requires_review"));
+        assert!(report.diagnostics.iter().any(|item| item.record_index == 4
+            && item.issue_code == "possible_duplicate"
+            && item.repair_status == "requires_review"));
+        assert_eq!(
+            t.rows[0][0], None,
+            "diagnostics must not mutate the source table"
+        );
+
+        let all_missing_feature = table(vec![
+            vec![None, Some(2.0), Some(0.0)],
+            vec![None, Some(3.0), Some(1.0)],
+        ]);
+        let blocked_repair = diagnose_table(
+            &all_missing_feature,
+            2,
+            2,
+            true,
+            MissingPolicy::Median,
+            OutlierPolicy::Keep,
+        );
+        assert!(blocked_repair
+            .diagnostics
+            .iter()
+            .filter(|item| item.column.as_deref() == Some("f0"))
+            .all(|item| item.repair_status == "requires_review"));
+
+        let mut missing_label = table(vec![vec![Some(1.0), Some(2.0), None]]);
+        assert!(clean_table(
+            &mut missing_label,
+            2,
+            MissingPolicy::Drop,
+            OutlierPolicy::Keep,
+        )
+        .is_err());
     }
 }

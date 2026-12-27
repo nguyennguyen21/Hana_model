@@ -277,7 +277,28 @@ async fn uploaded_tabular_dataset_is_prepared_and_trained_in_isolated_workspace(
     assert_eq!(prepared["counts"]["train"], 24);
     assert_eq!(prepared["counts"]["val"], 8);
     assert_eq!(prepared["counts"]["test"], 8);
+    assert_eq!(prepared["quality_assessment"]["status"], "clean");
+    assert_eq!(
+        prepared["quality_assessment"]["requires_human_review"],
+        false
+    );
     let dataset_id = prepared["dataset_id"].as_str().unwrap();
+    assert!(dir
+        .path()
+        .join("data/workspaces")
+        .join(dataset_id)
+        .join("processed/quality_assessment.json")
+        .is_file());
+    let processed = dir
+        .path()
+        .join("data/workspaces")
+        .join(dataset_id)
+        .join("processed");
+    assert!(processed.join("data_repair_report.json").is_file());
+    assert!(processed.join("repair_manifest.json").is_file());
+    assert!(processed.join("cleaned_dataset.csv").is_file());
+    assert_eq!(prepared["data_repair"]["total_records"], 40);
+    assert_eq!(prepared["data_repair"]["affected_records"], 0);
 
     let response = send(&app, get_request("/api/training/status")).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -298,13 +319,32 @@ async fn uploaded_tabular_dataset_is_prepared_and_trained_in_isolated_workspace(
     let train = json_request(
         "POST",
         "/api/training/run",
-        &json!({ "dataset_id": dataset_id, "model_kind": "softmax_regression" }).to_string(),
+        &json!({ "dataset_id": dataset_id, "request_id": "test-training-idempotency-001", "model_kind": "softmax_regression", "auto": true, "epochs": 2 }).to_string(),
     );
     let response = send(&app, train).await;
     assert_eq!(response.status(), StatusCode::OK);
     let trained = json_body(response).await;
     assert_eq!(trained["report"]["model_type"], "softmax_regression");
     assert_eq!(trained["served"], false);
+    assert_eq!(trained["auto_config"]["enabled"], true);
+    assert_eq!(trained["auto_config"]["workload"], "tabular_training");
+    assert_eq!(trained["auto_config"]["selected"]["epochs"], 2);
+    assert_eq!(trained["auto_config"]["overrides"][0], "epochs");
+    let replay = json_request(
+        "POST", "/api/training/run",
+        &json!({ "dataset_id": dataset_id, "request_id": "test-training-idempotency-001", "model_kind": "softmax_regression", "auto": true, "epochs": 2 }).to_string(),
+    );
+    let replay_response = send(&app, replay).await;
+    assert_eq!(replay_response.status(), StatusCode::OK);
+    let replayed = json_body(replay_response).await;
+    assert_eq!(replayed["experiment_id"], trained["experiment_id"]);
+    let jobs_dir = dir.path().join("data/training/jobs");
+    assert_eq!(fs::read_dir(&jobs_dir).unwrap().count(), 1);
+    let status_response = send(&app, get_request("/api/training/status")).await;
+    let status = json_body(status_response).await;
+    assert_eq!(status["jobs"][0]["status"], "succeeded");
+    assert_eq!(status["jobs"][0]["retry_count"], 0);
+    assert_eq!(status["recovery_policy"]["resume_supported"], false);
     let experiment_id = trained["experiment_id"].as_str().unwrap();
     assert!(Path::new(trained["checkpoint"].as_str().unwrap()).exists());
     let experiment_path = dir
@@ -383,6 +423,36 @@ async fn model_builder_preserves_existing_specs_and_multimodal_assets_are_staged
     assert_eq!(asset["modality"], "image");
     assert_eq!(asset["training_ready"], false);
     assert_eq!(asset["status"], "stored_unprocessed");
+    assert_eq!(asset["detected_format"], "png");
+    assert_eq!(asset["processing_state"], "awaiting_decoder");
+    assert_eq!(asset["capability"], "recognized_and_staged");
+    assert_eq!(
+        asset["source_sha256"],
+        format!("{:x}", Sha256::digest([137, 80, 78, 71, 13, 10, 26, 10]))
+    );
+
+    // A matching extension alone is not enough to register an asset.
+    for (uri, bytes) in [
+        (
+            "/api/data/assets?filename=spoof.png&modality=image",
+            b"not a png".to_vec(),
+        ),
+        (
+            "/api/data/assets?filename=broken.json&modality=text",
+            b"{broken json".to_vec(),
+        ),
+        (
+            "/api/data/assets?filename=broken.jsonl&modality=text",
+            b"{\"ok\":true}\nnot-json\n".to_vec(),
+        ),
+        (
+            "/api/data/assets?filename=broken.txt&modality=text",
+            vec![0xff, 0xfe],
+        ),
+    ] {
+        let response = send_raw_upload(&app, uri, bytes, None).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+    }
 
     let response = send(&app, get_request("/api/data/assets")).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -756,12 +826,14 @@ async fn dashboard_api_and_static_assets_serve_workspace_data() {
             .to_vec(),
     )
     .unwrap();
-    assert!(html.contains("Hana · Model Studio"));
+    assert!(html.contains("Hana AI · Tự động hóa"));
     assert!(html.contains("/assets/app.js"));
     assert!(html.contains("data-view=\"input\""));
-    assert!(html.contains("data-view=\"workflow\""));
-    assert!(html.contains("data-view=\"language\""));
+    assert!(html.contains("data-view=\"monitor\""));
     assert!(html.contains("data-view=\"chat\""));
+    assert!(!html.contains("data-view=\"overview\""));
+    assert!(!html.contains("data-view=\"language\""));
+    assert!(!html.contains("data-view=\"images\""));
 
     let response = send(&app, get_request("/assets/app.js")).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -783,6 +855,13 @@ async fn dashboard_api_and_static_assets_serve_workspace_data() {
     assert!(js.contains("/api/overview"));
     assert!(js.contains("dataset-upload-form"));
     assert!(js.contains("/api/training/run"));
+    assert!(js.contains("PRIMARY_VIEWS = new Set([\"input\", \"monitor\", \"chat\"]);"));
+    assert!(js.contains(
+        "body: { dataset_id: result.dataset_id, request_id: trainingRequestId, auto: true }"
+    ));
+    assert!(js.contains("trainingHistoryPanel"));
+    assert!(js.contains("[429, 503].includes(trainError.status)"));
+    assert!(js.contains("instruction-chat-form"));
     assert!(js.contains("/api/evaluation/run"));
     assert!(js.contains("/api/language/train"));
     assert!(js.contains("/api/language/generate"));
@@ -2138,7 +2217,7 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
     assert_eq!(export["counts"]["test"], 3);
 
     let pretrain_body = json!({
-        "export_id":export["export_id"],"epochs":1,"learning_rate":0.001,
+        "export_id":export["export_id"],"auto":true,"epochs":1,"learning_rate":0.001,
         "d_model":4,"n_heads":1,"n_layers":1,"max_seq_len":16,
         "ff_hidden_size":8,"max_vocab":137,"seed":42
     });
@@ -2156,6 +2235,13 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
         "pretraining response: {pretrain}"
     );
     assert_eq!(pretrain["trained_from_scratch"], true);
+    assert_eq!(pretrain["auto_config"]["enabled"], true);
+    assert_eq!(pretrain["auto_config"]["workload"], "language_transformer");
+    assert_eq!(pretrain["auto_config"]["selected"]["d_model"], 4);
+    assert!(pretrain["auto_config"]["overrides"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("d_model")));
     assert_eq!(
         pretrain["training_provenance"]["export_id"],
         export["export_id"]
@@ -2173,7 +2259,8 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
     assert!(checkpoint_path.is_file());
     assert!(checkpoint_path.starts_with(temp.path().join("models/language/transformer")));
 
-    let sft_body = json!({"export_id":export["export_id"],"base_model_id":pretrain["model_id"],"epochs":1,"learning_rate":0.0003,"seed":42});
+    let sft_body =
+        json!({"export_id":export["export_id"],"base_model_id":pretrain["model_id"],"auto":true});
     let sft = send_transformer_training(
         &app,
         "/api/language/transformer/chat/train-from-export",
@@ -2188,6 +2275,9 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
     assert_eq!(sft["test_evaluation"]["partition"], "test");
     assert_eq!(sft["test_evaluation"]["used_for_gradient_updates"], false);
     assert_eq!(sft["promotion_status"], "candidate_pending_approval");
+    assert_eq!(sft["auto_config"]["enabled"], true);
+    assert_eq!(sft["auto_config"]["workload"], "instruction_sft_export");
+    assert!(sft["auto_config"]["selected"]["epochs"].as_u64().unwrap() >= 2);
     assert!(PathBuf::from(sft["checkpoint"].as_str().unwrap()).is_file());
 
     let language_status = send(&app, get_request("/api/language")).await;
@@ -2206,6 +2296,38 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
         ),
     ).await;
     assert_eq!(candidate_generation.status(), StatusCode::CONFLICT);
+    let benchmark_knowledge = json!({
+        "title":"Hana benchmark reference",
+        "publisher":"Hana integration fixture",
+        "source_url":"https://example.org/benchmark-hana",
+        "license":"CC-BY-4.0",
+        "license_url":"https://creativecommons.org/licenses/by/4.0/",
+        "content":"Hana là trợ lý tiếng Việt được xây dựng trong dự án Hana AI Platform."
+    });
+    let knowledge_response = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/knowledge",
+            &benchmark_knowledge.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(knowledge_response.status(), StatusCode::OK);
+    let knowledge = json_body(knowledge_response).await;
+    let knowledge_review = send(
+        &app,
+        json_request(
+            "POST",
+            &format!(
+                "/api/language/knowledge/{}/review",
+                knowledge["document_id"].as_str().unwrap()
+            ),
+            &json!({"approved":true,"reviewer":"integration-test-reviewer"}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(knowledge_review.status(), StatusCode::OK);
     let benchmark_categories = [
         "conversation",
         "general_knowledge",
@@ -2220,11 +2342,13 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
         .map(|(index, category)| {
             json!({
                 "category": category,
-                "instruction": format!("Câu hỏi đánh giá {category} số {index}"),
+                "instruction": if *category == "rag_citations" { "Dựa trên tài liệu, Hana là gì?".to_string() } else { format!("Câu hỏi đánh giá {category} số {index}") },
                 "input": if *category == "multi_turn_memory" { "Lịch sử: người dùng đã nói tên trợ lý là Hana." } else { "" },
                 "expected_response": format!("Đáp án tham chiếu {index}"),
                 "source_reference": format!("authored://release-benchmark/{index}"),
-                "scoring_rubric": "Người đánh giá kiểm tra tính đúng, đủ, rõ ràng và phù hợp ngữ cảnh."
+                "scoring_rubric": "Người đánh giá kiểm tra tính đúng, đủ, rõ ràng và phù hợp ngữ cảnh.",
+                "expected_source_urls": if *category == "rag_citations" { vec!["https://example.org/benchmark-hana".to_string()] } else { Vec::<String>::new() },
+                "require_citation": *category == "rag_citations"
             })
         })
         .collect::<Vec<_>>();
@@ -2245,7 +2369,7 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
         json_request(
             "POST",
             &format!("/api/language/evaluation-sets/{benchmark_set_id}/run"),
-            &json!({"model_id":sft["model_id"],"max_new_tokens":4,"temperature":0.7,"seed":73,"use_rag":false}).to_string(),
+            &json!({"model_id":sft["model_id"],"max_new_tokens":4,"temperature":0.7,"seed":73,"use_rag":true}).to_string(),
         ),
     )
     .await;
@@ -2253,7 +2377,10 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
     let benchmark_run = json_body(benchmark_run).await;
     assert_eq!(benchmark_run["partition"], "test");
     assert_eq!(benchmark_run["used_for_gradient_updates"], false);
-    assert_eq!(benchmark_run["category_summary"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        benchmark_run["category_summary"].as_array().unwrap().len(),
+        6
+    );
     let benchmark_run_id = benchmark_run["run_id"].as_str().unwrap().to_string();
     for case_index in 0..6 {
         let rating = send(
@@ -2271,14 +2398,20 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
         &app,
         json_request(
             "POST",
-            &format!("/api/language/transformer/chat/candidates/{}/promote", sft["model_id"].as_str().unwrap()),
+            &format!(
+                "/api/language/transformer/chat/candidates/{}/promote",
+                sft["model_id"].as_str().unwrap()
+            ),
             &json!({"approve":true,"reviewer":"integration-test-reviewer"}).to_string(),
         ),
     )
     .await;
     assert_eq!(missing_benchmark_approval.status(), StatusCode::CONFLICT);
     let status_without_benchmark = json_body(send(&app, get_request("/api/language")).await).await;
-    assert_eq!(status_without_benchmark["conversation_pipeline"]["latest_instruction_available"], false);
+    assert_eq!(
+        status_without_benchmark["conversation_pipeline"]["latest_instruction_available"],
+        false
+    );
     let candidate_checkpoint = PathBuf::from(sft["checkpoint"].as_str().unwrap());
     let candidate_bytes = fs::read(&candidate_checkpoint).unwrap();
     let mut tampered_bytes = candidate_bytes.clone();
@@ -2325,15 +2458,25 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
         "promoted_to_production"
     );
     let candidate_report: Value = serde_json::from_slice(
-        &fs::read(temp.path().join("reports/language/chat").join(format!("{}.json", sft["model_id"].as_str().unwrap()))).unwrap(),
-    ).unwrap();
-    assert_eq!(candidate_report["conversation_benchmark"]["run_id"], benchmark_run_id);
+        &fs::read(
+            temp.path()
+                .join("reports/language/chat")
+                .join(format!("{}.json", sft["model_id"].as_str().unwrap())),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        candidate_report["conversation_benchmark"]["run_id"],
+        benchmark_run_id
+    );
     let locked_rating = send(
         &app,
         json_request(
             "POST",
             &format!("/api/language/evaluation-runs/{benchmark_run_id}/ratings"),
-            &json!({"case_index":0,"human_rating":5,"review_note":"Không được sửa sau promotion."}).to_string(),
+            &json!({"case_index":0,"human_rating":5,"review_note":"Không được sửa sau promotion."})
+                .to_string(),
         ),
     )
     .await;
@@ -2711,6 +2854,11 @@ async fn image_lab_end_to_end_dataset_train_predict_train_vae_generate() {
     let body = json_body(response).await;
     assert_eq!(body["total_images"], 30);
     assert_eq!(body["classes"], json!(["circle", "square", "cross"]));
+    assert_eq!(body["auto_config"]["enabled"], true);
+    assert_eq!(body["auto_config"]["workload"], "image_dataset");
+    assert!(root
+        .join("reports/images/shapes-dataset-auto.json")
+        .is_file());
     assert!(root
         .join("data/raw/images/shapes/circle/0000.png")
         .is_file());
@@ -2891,6 +3039,9 @@ async fn image_lab_end_to_end_dataset_train_predict_train_vae_generate() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let manifest = json_body(response).await;
+    assert_eq!(manifest["auto_config"]["enabled"], true);
+    assert_eq!(manifest["auto_config"]["workload"], "image_generate");
+    assert!(root.join("reports/images/generated-auto.json").is_file());
     assert_eq!(manifest["items"].as_array().unwrap().len(), 3);
     assert_eq!(
         (manifest["width"].as_u64(), manifest["height"].as_u64()),
@@ -2952,7 +3103,74 @@ async fn image_lab_end_to_end_dataset_train_predict_train_vae_generate() {
     assert_eq!(status["dataset"]["exists"], true);
     assert_eq!(status["classifier"]["checkpoint_exists"], true);
     assert_eq!(status["vae"]["checkpoint_exists"], true);
+    assert_eq!(status["dataset_auto_config"]["workload"], "image_dataset");
+    assert_eq!(status["generate_auto_config"]["workload"], "image_generate");
     assert!(status["generated"]["items"].as_array().unwrap().len() == 3);
+
+    // Auto Tune derives image hyperparameters from the actual dataset and host profile.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/train",
+        Some(r#"{"auto":true}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let auto_classifier = json_body(response).await;
+    assert_eq!(auto_classifier["auto_config"]["enabled"], true);
+    assert_eq!(
+        auto_classifier["auto_config"]["workload"],
+        "image_classifier"
+    );
+    assert_eq!(auto_classifier["auto_config"]["hint"]["images"], 30);
+    assert_eq!(auto_classifier["auto_config"]["selected"]["image_size"], 16);
+    assert!(
+        auto_classifier["auto_config"]["rationale"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 3
+    );
+    assert!(root
+        .join("reports/images/shapes-classifier-auto.json")
+        .is_file());
+
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/vae/train",
+        Some(r#"{"auto":true}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let auto_vae = json_body(response).await;
+    assert_eq!(auto_vae["auto_config"]["enabled"], true);
+    assert_eq!(auto_vae["auto_config"]["workload"], "image_vae");
+    assert_eq!(auto_vae["auto_config"]["hint"]["classes"], 3);
+    assert!(
+        auto_vae["auto_config"]["selected"]["epochs"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(root.join("reports/images/shapes-vae-auto.json").is_file());
+
+    let response = send_with_headers(&app, "GET", "/api/images", None, &key).await;
+    let status = json_body(response).await;
+    assert_eq!(status["job"]["running"], false);
+    assert_eq!(
+        status["classifier"]["auto_config"]["workload"],
+        "image_classifier"
+    );
+    assert_eq!(status["vae"]["auto_config"]["workload"], "image_vae");
+    assert!(
+        status["auto_previews"]["classifier"]["selected"]["batch_size"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
 }
 
 #[tokio::test]
@@ -3295,4 +3513,89 @@ async fn evaluation_set_schema_tracks_six_benchmark_domains_and_partition() {
     for category in categories {
         assert_eq!(metadata["category_counts"][category], 1);
     }
+}
+
+#[tokio::test]
+async fn system_hardware_reports_honest_cpu_profile_and_image_presets() {
+    let app = build_router(demo_state(false));
+    let response = send(&app, get_request("/api/system/hardware")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = json_body(response).await;
+    assert_eq!(value["machine_scope"], "backend_host");
+    assert!(value["refresh_policy"]
+        .as_str()
+        .unwrap()
+        .contains("per_request"));
+    assert_eq!(value["hardware"]["accelerator"], "cpu");
+    assert_eq!(
+        value["hardware"]["gpu_available"],
+        !value["hardware"]["gpu_devices"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(value["hardware"]["gpu_backend_supported"], false);
+    assert!(value["hardware"]["host_logical_cores"].as_u64().unwrap() >= 1);
+    assert!(value["hardware"]["logical_cores"].as_u64().unwrap() >= 1);
+    assert_eq!(value["hardware"]["accelerator"], "cpu");
+    assert_eq!(value["hardware"]["training_parallelism"], "single_threaded");
+    assert!(value["hardware"]["logical_cores"].as_u64().unwrap() >= 1);
+    assert_eq!(value["auto"]["default_enabled"], true);
+    assert_eq!(value["auto"]["image_previews"].as_array().unwrap().len(), 4);
+    assert!(value["auto"]["policy"].as_array().unwrap().len() >= 2);
+}
+
+#[tokio::test]
+async fn cluster_node_list_and_scheduler_preview_are_read_only_and_removal_requires_admin_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let open_app = build_router(demo_state(false).with_root(dir.path()));
+
+    let response = send(&open_app, get_request("/api/cluster/nodes")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let nodes = json_body(response).await;
+    assert_eq!(nodes["node_count"], 0);
+    assert_eq!(nodes["dispatch_enabled"], false);
+
+    let response = send(
+        &open_app,
+        json_request(
+            "POST",
+            "/api/cluster/scheduler/preview",
+            r#"{"workload":"tabular","required_cpu_cores":1,"required_memory_mb":512}"#,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let preview = json_body(response).await;
+    assert_eq!(preview["mode"], "preview_only");
+    assert_eq!(preview["dispatch_enabled"], false);
+    assert!(preview["selected_node"].is_null());
+
+    let response = send(
+        &open_app,
+        Request::builder()
+            .method("DELETE")
+            .uri("/api/cluster/nodes/worker-01")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let admin_app = build_router(
+        demo_state(false)
+            .with_root(dir.path())
+            .with_api_key(Some("cluster-admin-secret".to_string())),
+    );
+    let response = send_with_headers(
+        &admin_app,
+        "DELETE",
+        "/api/cluster/nodes/worker-01",
+        None,
+        &[("x-api-key", "cluster-admin-secret")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let removed = json_body(response).await;
+    assert_eq!(removed["removed"], false);
 }

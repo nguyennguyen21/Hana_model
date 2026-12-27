@@ -257,6 +257,21 @@ chạy thành công. Exact match chỉ là so khớp chuỗi, không đại di�
 vẫn dựa trên retrieval/citation/heuristic và cần người đánh giá nội dung. Các cảnh báo chất lượng không
 tự động xóa dữ liệu.
 
+**Hardware Profiler & Auto Tune:** API `/api/system/hardware` nhận diện CPU, số luồng host/hiệu lực,
+RAM tổng/khả dụng, giới hạn cgroup/container và danh sách GPU/VRAM khi hệ điều hành cung cấp thông tin.
+Profile đại diện cho máy chạy Hana API (không phải máy mở trình duyệt); mỗi máy cài/chạy một Hana instance sẽ
+tự phát hiện cấu hình riêng. Node Registry, Node Agent đăng ký/heartbeat và scheduler preview đã có ở mức nền tảng;
+điều phối job huấn luyện từ xa thực sự vẫn chưa được triển khai.
+Có collector riêng cho Windows, Linux và macOS; GPU inventory được cache trong vòng đời tiến trình,
+RAM/CPU quota được đọc lại theo request. Mỗi instance Hana tự lập profile trên máy đang chạy, không dùng
+cấu hình cố định từ máy phát triển. Auto Tune có preset theo dataset/model cho tabular, bigram,
+Transformer pretraining, SFT, Image Dataset, Classifier, VAE và sinh ảnh. Các workflow UI ưu tiên Auto;
+chỉ giữ các lựa chọn nghiệp vụ như dataset/class/model, không bắt buộc nhập hyperparameter. Giá trị gửi
+tường minh qua API vẫn được ghi nhận là `overrides`. GPU được phát hiện không có nghĩa backend train đã
+dùng được GPU: build hiện tại vẫn train CPU đơn luồng. Auto Tune là heuristic thận trọng theo phần cứng/
+kích thước dữ liệu, không phải thuật toán tìm tối ưu toàn cục hay bằng chứng tăng tốc; cấu hình cuối vẫn
+đi qua validation của training API và cần đánh giá validation/test.
+
 Dữ liệu ảnh/audio/video vẫn cần decoder/loader và mô hình riêng; nhận diện/lưu tệp không đồng nghĩa đã
 huấn luyện được các modality đó.
 
@@ -291,7 +306,25 @@ xác suất.
 
 ## 6. Giới hạn và trạng thái kiểm chứng
 
-- Lần chạy `cargo test --workspace` gần nhất trên workspace hiện tại: **61 unit tests + 3 image integration tests + 4 pipeline tests + 4 corpus unit tests + 28 API tests = 100/100 đạt** (số test API có thể tăng khi có thêm test song song). API test bao gồm kiểm tra schema/provenance corpus, bằng chứng license theo từng tài liệu, source bất biến, export, chia nhóm dữ liệu, readiness, SFT thử nghiệm bị cách ly khỏi Hana Chat và SFT production theo provenance; luồng ảnh kiểm tra tạo dataset/classifier/VAE/sinh ảnh, upload ảnh vào dataset, chặn upload sai loại/class/tên tệp, dự đoán ảnh tải lên và classifier dùng ảnh upload sau khi train lại.
+**Giao diện tinh gọn:** điều hướng chính hiện chỉ còn ba trang `Dữ liệu đầu vào`, `Theo dõi huấn luyện` và `Hana Chat`.
+Các module chuyên biệt cũ vẫn được giữ trong code/backend để bảo toàn API, model và report; chúng không còn là trang
+điều hướng cho người dùng. CSV có schema `f0..fN-1,target` sau khi hợp lệ sẽ tự chuẩn bị và gọi tabular training với
+Auto Tune. Training Monitor tự làm mới 5 giây, hiển thị hardware, worker, trạng thái tác vụ, dữ liệu raw đang chờ
+adapter và lỗi gần nhất. Chat có khung hội thoại model đã duyệt (khóa nếu chưa có checkpoint production) cùng trợ lý
+tra cứu báo cáo dựa trên metrics thực. Auto Tune là preset heuristic có giải thích, không phải tìm kiếm tối ưu toàn
+cục. Backend hiện CPU đơn luồng, GPU chỉ được phát hiện chứ chưa train GPU; chưa có telemetry RAM/CPU theo từng process
+hoặc stream loss từng epoch cho mọi model.
+
+**Node Fleet (giai đoạn nền tảng):** Training Control Center hiện đọc Node Registry lưu tại
+`data/cluster/nodes.json`, hỗ trợ API đăng ký node, heartbeat, trạng thái online/offline và xem trước lựa chọn node
+theo CPU/RAM/GPU backend. Cần cấu hình `HANA_NODE_TOKEN`; nên bật thêm `HANA_API_KEY` cho API quản trị và chỉ truyền
+token qua HTTPS reverse proxy hoặc VPN/TLS. Scheduler hiện chỉ `preview_only` (`dispatch_enabled=false`): chưa có
+Node Agent chỉ đăng ký phần cứng/heartbeat (chạy bằng `cargo run -p hana-api --bin hana-node-agent` trên từng
+worker, yêu cầu `HANA_SERVER_URL`, `HANA_NODE_ID`, `HANA_NODE_TOKEN` và `HANA_API_KEY` nếu server bật API key).
+Chưa có job queue/lease, truyền dataset/checkpoint hoặc thực thi training từ xa. Vì vậy chưa thể xem đây là
+huấn luyện phân tán nhiều máy.
+
+- Lần chạy `cargo test --workspace` gần nhất sau khi bổ sung kiểm soát quyền gỡ node: **61 core unit tests + 3 image integration tests + 4 pipeline tests + 16 hana-api unit tests + 1 Node Agent test + 30 API integration tests = 115/115 đạt**. Các test bao gồm Auto Tune, hardware profile, cluster registry/scheduler preview, kiểm tra HTTPS cho agent và quyền quản trị node. Đây là kiểm thử chức năng; không phải benchmark hiệu năng hay chất lượng hội thoại.
 - Đã chạy `cargo check --workspace`, `cargo fmt --all -- --check`, `node --check deployment/assets/app.js`, kiểm tra cú pháp các PowerShell collector, parse JSON Schema/registry/VOER queue và `git diff --check` thành công.
 - Đã chạy smoke test trình duyệt thật trên dashboard Image Lab: tạo dataset tổng hợp, tải một và nhiều ảnh PNG lên class mới, huấn luyện classifier, dự đoán ảnh mẫu vừa tải lên và dự đoán ảnh tải lên qua biểu mẫu (preview ảnh, xác suất, không lỗi console). Lượt smoke này đã phát hiện và sửa hai lỗi chặn biểu mẫu: `pattern` HTML không hợp lệ dưới cờ regex `v` của trình duyệt và `step` của learning rate khiến giá trị mặc định `0.01` bị coi là không hợp lệ.
 - Đã chạy smoke test CLI `inspect-images` với PNG mẫu và xuất JSON thành công, cùng smoke test API thật (server `hana-api`, `HANA_ROOT` tạm): token dataset/classifier, upload ảnh PNG vào class mới, xem trước ảnh upload, dự đoán ảnh tải lên, train lại classifier có class upload, upload thiếu khóa trả `401`, ảnh giả trả `400`. Image Lab hiện có bounded pixel decoder (PNG/JPEG/BMP), classifier MLP và VAE thử nghiệm; test dùng ảnh hình học tổng hợp, chưa chứng minh khả năng tổng quát hóa trên ảnh thực tế. Ảnh upload chỉ nhận PNG/JPEG/BMP tối đa 16 MiB, chưa kiểm duyệt nội dung, chưa tự xóa; GIF/WebP/TIFF chưa decode được. EXIF, đánh giá chất lượng ảnh và xử lý audio/video chưa hoàn thiện.

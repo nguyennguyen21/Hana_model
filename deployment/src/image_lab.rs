@@ -35,6 +35,10 @@ const CLASSIFIER_CHECKPOINT_REL: &str = "models/image/shapes-classifier.json";
 const CLASSIFIER_REPORT_REL: &str = "reports/images/shapes-classifier.json";
 const VAE_CHECKPOINT_REL: &str = "models/image/shapes-vae.json";
 const VAE_REPORT_REL: &str = "reports/images/shapes-vae.json";
+const CLASSIFIER_AUTO_REL: &str = "reports/images/shapes-classifier-auto.json";
+const VAE_AUTO_REL: &str = "reports/images/shapes-vae-auto.json";
+const DATASET_AUTO_REL: &str = "reports/images/shapes-dataset-auto.json";
+const GENERATE_AUTO_REL: &str = "reports/images/generated-auto.json";
 const GENERATED_REL: &str = "reports/images/generated";
 const MAX_DATASET_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -352,6 +356,7 @@ fn classifier_summary(root: &Path) -> Value {
         "metadata": checkpoint.as_ref().and_then(|value| value.get("metadata")).cloned(),
         "report_path": CLASSIFIER_REPORT_REL,
         "report": read_json(&report_path),
+        "auto_config": read_json(&root.join(CLASSIFIER_AUTO_REL)),
     })
 }
 
@@ -365,6 +370,7 @@ fn vae_summary(root: &Path) -> Value {
         "metadata": checkpoint.as_ref().and_then(|value| value.get("metadata")).cloned(),
         "report_path": VAE_REPORT_REL,
         "report": read_json(&report_path),
+        "auto_config": read_json(&root.join(VAE_AUTO_REL)),
     })
 }
 
@@ -374,6 +380,13 @@ pub async fn status(State(state): State<AppState>) -> Json<Value> {
     let uploads = read_uploads(&dataset_dir);
     let uploaded_count = uploads.as_array().map(|items| items.len()).unwrap_or(0);
     let generated_manifest = read_json(&state.root.join(GENERATED_REL).join("manifest.json"));
+    let hardware = super::auto_tune::hardware_profile();
+    let hint = super::auto_tune::ImageDatasetHint::from_dir(&dataset_dir);
+    let hint = if hint.images == 0 {
+        super::auto_tune::ImageDatasetHint::synthetic_default()
+    } else {
+        hint
+    };
     Json(json!({
         "dataset": {
             "path": DATASET_REL,
@@ -382,12 +395,24 @@ pub async fn status(State(state): State<AppState>) -> Json<Value> {
             "uploads": uploads,
             "uploaded_count": uploaded_count,
             "max_upload_bytes": MAX_IMAGE_UPLOAD_BYTES,
+            "class_count": hint.classes,
+            "image_count": hint.images,
         },
         "classifier": classifier_summary(&state.root),
         "vae": vae_summary(&state.root),
         "generated": generated_manifest,
+        "dataset_auto_config": read_json(&state.root.join(DATASET_AUTO_REL)),
+        "generate_auto_config": read_json(&state.root.join(GENERATE_AUTO_REL)),
         "generated_path": GENERATED_REL,
         "defaults": defaults(),
+        "hardware": hardware,
+        "job": { "running": state.image_job_flag().load(Ordering::Acquire) },
+        "auto_previews": {
+            "dataset": super::auto_tune::preview_value(super::auto_tune::WORKLOAD_IMAGE_DATASET, &hardware, None),
+            "classifier": super::auto_tune::preview_value(super::auto_tune::WORKLOAD_IMAGE_CLASSIFIER, &hardware, Some(&hint)),
+            "vae": super::auto_tune::preview_value(super::auto_tune::WORKLOAD_IMAGE_VAE, &hardware, Some(&hint)),
+            "generate": super::auto_tune::preview_value(super::auto_tune::WORKLOAD_IMAGE_GENERATE, &hardware, Some(&hint)),
+        },
         "limitations": limitations(),
         "supported_decode_formats": ["png", "jpeg", "bmp"],
         "preflight_only_formats": ["gif", "webp", "tiff"],
@@ -400,6 +425,7 @@ pub struct DatasetRequest {
     pub per_class: Option<usize>,
     pub image_size: Option<usize>,
     pub seed: Option<u64>,
+    pub auto: Option<bool>,
 }
 
 /// `POST /api/images/dataset` — render a deterministic synthetic PNG dataset.
@@ -409,23 +435,77 @@ pub async fn make_dataset(
 ) -> Result<Json<Value>, ApiError> {
     let _guard = ImageJobGuard::acquire(&state)?;
     let default = SyntheticImageConfig::default();
+    let hardware = super::auto_tune::hardware_profile();
+    let (computed, rationale) = super::auto_tune::tune_image_dataset(&hardware);
+    let auto_enabled = payload.auto.unwrap_or(true);
+    let classes = match payload.classes {
+        Some(classes) if classes.is_empty() => {
+            return Err(ApiError::bad_request("classes must not be empty"));
+        }
+        Some(classes) => classes,
+        None => default.classes,
+    };
+    let class_count = classes.len();
+    let per_class = payload.per_class.unwrap_or(if auto_enabled {
+        computed.per_class
+    } else {
+        default.per_class
+    });
+    let image_size = payload.image_size.unwrap_or(if auto_enabled {
+        computed.image_size
+    } else {
+        default.image_size
+    });
+    let seed = payload.seed.unwrap_or(if auto_enabled {
+        computed.seed
+    } else {
+        default.seed
+    });
+    let selected_value = json!({ "classes": classes, "per_class": per_class, "image_size": image_size, "seed": seed });
     let config = SyntheticImageConfig {
         out_dir: state.root.join(DATASET_REL),
-        classes: match payload.classes {
-            Some(classes) if classes.is_empty() => {
-                return Err(ApiError::bad_request("classes must not be empty"));
-            }
-            Some(classes) => classes,
-            None => default.classes,
-        },
-        per_class: payload.per_class.unwrap_or(default.per_class),
-        image_size: payload.image_size.unwrap_or(default.image_size),
-        seed: payload.seed.unwrap_or(default.seed),
+        classes: serde_json::from_value(selected_value["classes"].clone())
+            .map_err(ApiError::internal)?,
+        per_class,
+        image_size,
+        seed,
     };
     let manifest = tokio::task::spawn_blocking(move || generate_synthetic_images(&config))
         .await
         .map_err(|error| ApiError::internal(format!("image dataset task failed: {error}")))?
         .map_err(ApiError::bad_request)?;
+    let overrides = if auto_enabled {
+        ["per_class", "image_size", "seed"]
+            .iter()
+            .filter(|key| match **key {
+                "per_class" => payload.per_class.is_some(),
+                "image_size" => payload.image_size.is_some(),
+                "seed" => payload.seed.is_some(),
+                _ => false,
+            })
+            .map(|key| format!("{key}: giá trị gửi lên ghi đè Auto Tune"))
+            .collect()
+    } else {
+        vec!["Auto Tune đã tắt; dùng thông số mặc định/thủ công".to_string()]
+    };
+    let auto_value = if auto_enabled {
+        super::auto_tune::AutoReport::new(
+            super::auto_tune::WORKLOAD_IMAGE_DATASET,
+            &hardware,
+            json!({ "classes": class_count }),
+            serde_json::to_value(&computed).unwrap_or(Value::Null),
+            selected_value,
+            overrides,
+            rationale,
+        )
+        .to_value()
+    } else {
+        Value::Null
+    };
+    if auto_enabled {
+        hana::utils::io::write_json(&state.root.join(DATASET_AUTO_REL), &auto_value)
+            .map_err(ApiError::internal)?;
+    }
     Ok(Json(json!({
         "path": DATASET_REL,
         "total_images": manifest.total_images,
@@ -436,6 +516,7 @@ pub async fn make_dataset(
         "created_at": manifest.created_at,
         "note": manifest.note,
         "manifest_items": manifest.items.len(),
+        "auto_config": auto_value,
     })))
 }
 
@@ -451,6 +532,7 @@ pub struct TrainClassifierRequest {
     pub l2: Option<f64>,
     pub val_fraction: Option<f64>,
     pub seed: Option<u64>,
+    pub auto: Option<bool>,
 }
 
 /// `POST /api/images/classifier/train` — train and persist the image MLP classifier.
@@ -473,17 +555,57 @@ pub async fn train_classifier(
             ),
         ));
     }
-    let image_size = payload.image_size.unwrap_or(16);
+    let hardware = super::auto_tune::hardware_profile();
+    let hint = super::auto_tune::ImageDatasetHint::from_dir(&data_dir);
+    if hint.classes < 1 || hint.images < 2 {
+        return Err(ApiError::bad_request(
+            "Image dataset must contain at least one class and two valid images",
+        ));
+    }
+    let (computed, rationale) = super::auto_tune::tune_image_classifier(&hardware, &hint);
+    let auto_enabled = payload.auto.unwrap_or(true);
+    let image_size = payload.image_size.unwrap_or(if auto_enabled {
+        computed.image_size
+    } else {
+        16
+    });
     let config = ImageClassifierConfig {
-        epochs: payload.epochs.unwrap_or(30),
-        hidden_size: payload.hidden_size.unwrap_or(default.hidden_size),
-        learning_rate: payload.learning_rate.unwrap_or(default.learning_rate),
-        batch_size: payload.batch_size.unwrap_or(default.batch_size),
-        l2: payload.l2.unwrap_or(default.l2),
-        seed: payload.seed.unwrap_or(default.seed),
+        epochs: payload
+            .epochs
+            .unwrap_or(if auto_enabled { computed.epochs } else { 30 }),
+        hidden_size: payload.hidden_size.unwrap_or(if auto_enabled {
+            computed.hidden_size
+        } else {
+            default.hidden_size
+        }),
+        learning_rate: payload.learning_rate.unwrap_or(if auto_enabled {
+            computed.learning_rate
+        } else {
+            default.learning_rate
+        }),
+        batch_size: payload.batch_size.unwrap_or(if auto_enabled {
+            computed.batch_size
+        } else {
+            default.batch_size
+        }),
+        l2: payload.l2.unwrap_or(if auto_enabled {
+            computed.l2
+        } else {
+            default.l2
+        }),
+        seed: payload.seed.unwrap_or(if auto_enabled {
+            computed.seed
+        } else {
+            default.seed
+        }),
     };
-    let val_fraction = payload.val_fraction.unwrap_or(0.2);
+    let val_fraction = payload.val_fraction.unwrap_or(if auto_enabled {
+        computed.val_fraction
+    } else {
+        0.2
+    });
     config.validate().map_err(ApiError::bad_request)?;
+    let config_report = config.clone();
     let root = state.root.clone();
     let (checkpoint, report) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let dataset = load_image_dataset(
@@ -501,6 +623,61 @@ pub async fn train_classifier(
     .await
     .map_err(|error| ApiError::internal(format!("image classifier task failed: {error}")))?
     .map_err(ApiError::bad_request)?;
+    let computed_value = serde_json::to_value(&computed).unwrap_or(Value::Null);
+    let selected_value = json!({
+        "epochs": config_report.epochs, "image_size": image_size, "hidden_size": config_report.hidden_size,
+        "learning_rate": config_report.learning_rate, "batch_size": config_report.batch_size, "l2": config_report.l2,
+        "val_fraction": val_fraction, "seed": config_report.seed
+    });
+    let overrides = if auto_enabled {
+        [
+            "epochs",
+            "image_size",
+            "hidden_size",
+            "learning_rate",
+            "batch_size",
+            "l2",
+            "val_fraction",
+            "seed",
+        ]
+        .iter()
+        .filter(|key| match **key {
+            "epochs" => payload.epochs.is_some(),
+            "image_size" => payload.image_size.is_some(),
+            "hidden_size" => payload.hidden_size.is_some(),
+            "learning_rate" => payload.learning_rate.is_some(),
+            "batch_size" => payload.batch_size.is_some(),
+            "l2" => payload.l2.is_some(),
+            "val_fraction" => payload.val_fraction.is_some(),
+            "seed" => payload.seed.is_some(),
+            _ => false,
+        })
+        .map(|key| format!("{key}: giá trị gửi lên ghi đè Auto Tune"))
+        .collect::<Vec<_>>()
+    } else {
+        vec!["Auto Tune đã tắt; dùng thông số thủ công/default".to_string()]
+    };
+    let auto_report = if auto_enabled {
+        Some(super::auto_tune::AutoReport::new(
+            super::auto_tune::WORKLOAD_IMAGE_CLASSIFIER,
+            &hardware,
+            hint.to_value(),
+            computed_value,
+            selected_value,
+            overrides,
+            rationale,
+        ))
+    } else {
+        None
+    };
+    let auto_value = auto_report
+        .as_ref()
+        .map(super::auto_tune::AutoReport::to_value)
+        .unwrap_or(Value::Null);
+    if auto_enabled {
+        hana::utils::io::write_json(&state.root.join(CLASSIFIER_AUTO_REL), &auto_value)
+            .map_err(ApiError::internal)?;
+    }
     let training_accuracy = report.metadata.train_accuracy;
     Ok(Json(json!({
         "checkpoint": CLASSIFIER_CHECKPOINT_REL,
@@ -515,6 +692,7 @@ pub async fn train_classifier(
             .map(|meta| meta.len())
             .unwrap_or(0),
         "model_type": checkpoint.model_type,
+        "auto_config": auto_value,
     })))
 }
 
@@ -579,6 +757,7 @@ pub struct TrainVaeRequest {
     pub batch_size: Option<usize>,
     pub val_fraction: Option<f64>,
     pub seed: Option<u64>,
+    pub auto: Option<bool>,
 }
 
 /// `POST /api/images/vae/train` — train and persist the tiny class-conditional VAE.
@@ -601,18 +780,62 @@ pub async fn train_generator(
             ),
         ));
     }
-    let image_size = payload.image_size.unwrap_or(16);
+    let hardware = super::auto_tune::hardware_profile();
+    let hint = super::auto_tune::ImageDatasetHint::from_dir(&data_dir);
+    if hint.classes < 1 || hint.images < 2 {
+        return Err(ApiError::bad_request(
+            "Image dataset must contain at least one class and two valid images",
+        ));
+    }
+    let (computed, rationale) = super::auto_tune::tune_image_vae(&hardware, &hint);
+    let auto_enabled = payload.auto.unwrap_or(true);
+    let image_size = payload.image_size.unwrap_or(if auto_enabled {
+        computed.image_size
+    } else {
+        16
+    });
     let config = VaeTrainConfig {
-        epochs: payload.epochs.unwrap_or(25),
-        hidden_size: payload.hidden_size.unwrap_or(default.hidden_size),
-        latent_dim: payload.latent_dim.unwrap_or(default.latent_dim),
-        learning_rate: payload.learning_rate.unwrap_or(default.learning_rate),
-        beta: payload.beta.unwrap_or(default.beta),
-        batch_size: payload.batch_size.unwrap_or(default.batch_size),
-        seed: payload.seed.unwrap_or(default.seed),
+        epochs: payload
+            .epochs
+            .unwrap_or(if auto_enabled { computed.epochs } else { 25 }),
+        hidden_size: payload.hidden_size.unwrap_or(if auto_enabled {
+            computed.hidden_size
+        } else {
+            default.hidden_size
+        }),
+        latent_dim: payload.latent_dim.unwrap_or(if auto_enabled {
+            computed.latent_dim
+        } else {
+            default.latent_dim
+        }),
+        learning_rate: payload.learning_rate.unwrap_or(if auto_enabled {
+            computed.learning_rate
+        } else {
+            default.learning_rate
+        }),
+        beta: payload.beta.unwrap_or(if auto_enabled {
+            computed.beta
+        } else {
+            default.beta
+        }),
+        batch_size: payload.batch_size.unwrap_or(if auto_enabled {
+            computed.batch_size
+        } else {
+            default.batch_size
+        }),
+        seed: payload.seed.unwrap_or(if auto_enabled {
+            computed.seed
+        } else {
+            default.seed
+        }),
     };
-    let val_fraction = payload.val_fraction.unwrap_or(0.2);
+    let val_fraction = payload.val_fraction.unwrap_or(if auto_enabled {
+        computed.val_fraction
+    } else {
+        0.2
+    });
     config.validate().map_err(ApiError::bad_request)?;
+    let config_report = config.clone();
     let root = state.root.clone();
     let (checkpoint, report) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let dataset = load_image_dataset(
@@ -630,6 +853,63 @@ pub async fn train_generator(
     .await
     .map_err(|error| ApiError::internal(format!("image VAE task failed: {error}")))?
     .map_err(ApiError::bad_request)?;
+    let computed_value = serde_json::to_value(&computed).unwrap_or(Value::Null);
+    let selected_value = json!({
+        "epochs": config_report.epochs, "image_size": image_size, "hidden_size": config_report.hidden_size,
+        "latent_dim": config_report.latent_dim, "learning_rate": config_report.learning_rate, "beta": config_report.beta,
+        "batch_size": config_report.batch_size, "val_fraction": val_fraction, "seed": config_report.seed
+    });
+    let overrides = if auto_enabled {
+        [
+            "epochs",
+            "image_size",
+            "hidden_size",
+            "latent_dim",
+            "learning_rate",
+            "beta",
+            "batch_size",
+            "val_fraction",
+            "seed",
+        ]
+        .iter()
+        .filter(|key| match **key {
+            "epochs" => payload.epochs.is_some(),
+            "image_size" => payload.image_size.is_some(),
+            "hidden_size" => payload.hidden_size.is_some(),
+            "latent_dim" => payload.latent_dim.is_some(),
+            "learning_rate" => payload.learning_rate.is_some(),
+            "beta" => payload.beta.is_some(),
+            "batch_size" => payload.batch_size.is_some(),
+            "val_fraction" => payload.val_fraction.is_some(),
+            "seed" => payload.seed.is_some(),
+            _ => false,
+        })
+        .map(|key| format!("{key}: giá trị gửi lên ghi đè Auto Tune"))
+        .collect::<Vec<_>>()
+    } else {
+        vec!["Auto Tune đã tắt; dùng thông số thủ công/default".to_string()]
+    };
+    let auto_report = if auto_enabled {
+        Some(super::auto_tune::AutoReport::new(
+            super::auto_tune::WORKLOAD_IMAGE_VAE,
+            &hardware,
+            hint.to_value(),
+            computed_value,
+            selected_value,
+            overrides,
+            rationale,
+        ))
+    } else {
+        None
+    };
+    let auto_value = auto_report
+        .as_ref()
+        .map(super::auto_tune::AutoReport::to_value)
+        .unwrap_or(Value::Null);
+    if auto_enabled {
+        hana::utils::io::write_json(&state.root.join(VAE_AUTO_REL), &auto_value)
+            .map_err(ApiError::internal)?;
+    }
     Ok(Json(json!({
         "checkpoint": VAE_CHECKPOINT_REL,
         "report_path": VAE_REPORT_REL,
@@ -642,6 +922,7 @@ pub async fn train_generator(
             .map(|meta| meta.len())
             .unwrap_or(0),
         "model_type": checkpoint.model_type,
+        "auto_config": auto_value,
     })))
 }
 
@@ -651,6 +932,7 @@ pub struct GenerateRequest {
     pub scale: Option<u32>,
     pub seed: Option<u64>,
     pub classes: Option<Vec<String>>,
+    pub auto: Option<bool>,
 }
 
 /// `POST /api/images/vae/generate` — sample PNGs from the saved VAE checkpoint.
@@ -688,13 +970,30 @@ pub async fn generate(
         }
         None => None,
     };
+    let hardware = super::auto_tune::hardware_profile();
+    let (computed, rationale) = super::auto_tune::tune_image_generate(&hardware);
+    let auto_enabled = payload.auto.unwrap_or(true);
+    let samples_per_class = payload.samples_per_class.unwrap_or(if auto_enabled {
+        computed.samples_per_class
+    } else {
+        default.samples_per_class
+    });
+    let scale = payload.scale.unwrap_or(if auto_enabled {
+        computed.scale
+    } else {
+        default.scale
+    });
+    let seed = payload.seed.unwrap_or(if auto_enabled {
+        computed.seed
+    } else {
+        default.seed
+    });
+    let selected_value = json!({ "samples_per_class": samples_per_class, "scale": scale, "seed": seed, "classes": classes });
     let config = VaeGenerateConfig {
         output_dir: state.root.join(GENERATED_REL),
-        samples_per_class: payload
-            .samples_per_class
-            .unwrap_or(default.samples_per_class),
-        scale: payload.scale.unwrap_or(default.scale),
-        seed: payload.seed.unwrap_or(default.seed),
+        samples_per_class,
+        scale,
+        seed,
         classes,
     };
     config.validate().map_err(ApiError::bad_request)?;
@@ -719,9 +1018,38 @@ pub async fn generate(
     .await
     .map_err(|error| ApiError::internal(format!("image generation task failed: {error}")))?
     .map_err(ApiError::bad_request)?;
-    Ok(Json(
-        serde_json::to_value(manifest).map_err(ApiError::internal)?,
-    ))
+    let overrides = if auto_enabled {
+        ["samples_per_class", "scale", "seed"]
+            .iter()
+            .filter(|key| match **key {
+                "samples_per_class" => payload.samples_per_class.is_some(),
+                "scale" => payload.scale.is_some(),
+                "seed" => payload.seed.is_some(),
+                _ => false,
+            })
+            .map(|key| format!("{key}: giá trị gửi lên ghi đè Auto Tune"))
+            .collect()
+    } else {
+        vec!["Auto Tune đã tắt; dùng thông số mặc định/thủ công".to_string()]
+    };
+    let auto_value = if auto_enabled {
+        super::auto_tune::AutoReport::new(
+            super::auto_tune::WORKLOAD_IMAGE_GENERATE, &hardware,
+            json!({ "class_count": manifest.items.iter().map(|item| item.class.as_str()).collect::<BTreeSet<_>>().len() }),
+            serde_json::to_value(&computed).unwrap_or(Value::Null), selected_value, overrides, rationale,
+        ).to_value()
+    } else {
+        Value::Null
+    };
+    if auto_enabled {
+        hana::utils::io::write_json(&state.root.join(GENERATE_AUTO_REL), &auto_value)
+            .map_err(ApiError::internal)?;
+    }
+    let mut response = serde_json::to_value(manifest).map_err(ApiError::internal)?;
+    if let Some(object) = response.as_object_mut() {
+        object.insert("auto_config".to_string(), auto_value);
+    }
+    Ok(Json(response))
 }
 
 /// `GET /api/images/generated/{file}` — serve one generated PNG from the dedicated folder.

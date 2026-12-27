@@ -53,6 +53,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use unicode_normalization::UnicodeNormalization;
 
+pub mod auto_tune;
+mod cluster;
 mod corpus;
 mod image_lab;
 mod rag;
@@ -273,6 +275,7 @@ pub struct AppState {
     pub checkpoint_path: PathBuf,
     pub registry_dir: PathBuf,
     pub api_key: Option<String>,
+    cluster: Arc<cluster::NodeRegistry>,
     inner: Arc<Inner>,
 }
 
@@ -309,6 +312,9 @@ impl AppState {
             checkpoint_path,
             registry_dir: PathBuf::from("models/registry"),
             api_key: None,
+            cluster: Arc::new(cluster::NodeRegistry::new(PathBuf::from(
+                "data/cluster/nodes.json",
+            ))),
             inner: Arc::new(Inner {
                 checkpoint: RwLock::new(checkpoint.map(Arc::new)),
                 served: RwLock::new(served),
@@ -346,6 +352,8 @@ impl AppState {
         if default_registry {
             self.registry_dir = self.root.join("models").join("registry");
         }
+        self.cluster
+            .set_path(self.root.join("data").join("cluster").join("nodes.json"));
         self
     }
 
@@ -564,6 +572,21 @@ pub fn build_router(state: AppState) -> Router {
         .route("/models/{name}/activate", post(activate_model))
         .route("/models/{name}/rollback", post(rollback_model))
         .route("/api/overview", get(api_overview))
+        .route("/api/system/hardware", get(api_system_hardware))
+        .route("/api/cluster/nodes", get(cluster::list_nodes))
+        .route("/api/cluster/nodes/register", post(cluster::register_node))
+        .route(
+            "/api/cluster/nodes/{node_id}/heartbeat",
+            post(cluster::heartbeat),
+        )
+        .route(
+            "/api/cluster/nodes/{node_id}",
+            axum::routing::delete(cluster::remove_node),
+        )
+        .route(
+            "/api/cluster/scheduler/preview",
+            post(cluster::schedule_preview),
+        )
         .route("/api/datasets", get(api_datasets))
         .route("/api/language/datasets", get(list_instruction_datasets))
         .route(
@@ -1249,6 +1272,88 @@ fn allowed_asset_extension(modality: &str, extension: &str) -> bool {
     }
 }
 
+/// Validate the payload signature before accepting a raw asset. This is an
+/// intake check only: it does not claim that a decoder or trainer exists.
+fn validate_asset_payload(
+    modality: &str,
+    extension: &str,
+    body: &[u8],
+) -> Result<&'static str, &'static str> {
+    let ext = extension.to_ascii_lowercase();
+    let matches = match modality {
+        "image" => match ext.as_str() {
+            "png" => body.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "jpg" | "jpeg" => body.starts_with(&[0xff, 0xd8, 0xff]),
+            "webp" => body.len() >= 12 && &body[..4] == b"RIFF" && &body[8..12] == b"WEBP",
+            "bmp" => body.starts_with(b"BM"),
+            "gif" => body.starts_with(b"GIF87a") || body.starts_with(b"GIF89a"),
+            "tif" | "tiff" => body.starts_with(b"II*\0") || body.starts_with(b"MM\0*"),
+            _ => false,
+        },
+        "text" => {
+            let text = std::str::from_utf8(body).map_err(|_| "Text asset must be valid UTF-8")?;
+            match ext.as_str() {
+                "json" => {
+                    serde_json::from_str::<Value>(text).map_err(|_| "JSON asset is malformed")?;
+                    true
+                }
+                "jsonl" => {
+                    let mut count = 0usize;
+                    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+                        serde_json::from_str::<Value>(line)
+                            .map_err(|_| "JSONL asset contains a malformed line")?;
+                        count += 1;
+                    }
+                    if count == 0 {
+                        return Err("JSONL asset contains no records");
+                    }
+                    true
+                }
+                _ => true,
+            }
+        }
+        "audio" => match ext.as_str() {
+            "wav" => body.len() >= 12 && &body[..4] == b"RIFF" && &body[8..12] == b"WAVE",
+            "flac" => body.starts_with(b"fLaC"),
+            "ogg" => body.starts_with(b"OggS"),
+            "mp3" => {
+                body.starts_with(b"ID3")
+                    || (body.len() >= 2 && body[0] == 0xff && body[1] & 0xe0 == 0xe0)
+            }
+            "m4a" => body.len() >= 12 && &body[4..8] == b"ftyp",
+            _ => false,
+        },
+        "video" => match ext.as_str() {
+            "mp4" | "mov" => body.len() >= 12 && &body[4..8] == b"ftyp",
+            "mkv" | "webm" => body.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
+            "avi" => body.len() >= 12 && &body[..4] == b"RIFF" && &body[8..12] == b"AVI ",
+            _ => false,
+        },
+        _ => false,
+    };
+    if !matches {
+        return Err("File extension does not match the payload signature");
+    }
+    Ok(match ext.as_str() {
+        "png" => "png",
+        "bmp" => "bmp",
+        "gif" => "gif",
+        "webp" => "webp",
+        "jpeg" | "jpg" => "jpeg",
+        "tiff" | "tif" => "tiff",
+        "flac" => "flac",
+        "ogg" => "ogg",
+        "wav" => "wav",
+        "mp3" => "mp3",
+        "avi" => "avi",
+        "mp4" | "m4a" => "mp4_container",
+        "txt" | "md" | "json" | "jsonl" => "text",
+        "mov" => "quicktime_container",
+        "mkv" => "matroska",
+        _ => "binary_media",
+    })
+}
+
 async fn upload_data_asset(
     State(state): State<AppState>,
     Query(query): Query<DataAssetQuery>,
@@ -1267,6 +1372,8 @@ async fn upload_data_asset(
     if body.len() > MAX_ASSET_UPLOAD_BYTES {
         return Err(ApiError::bad_request("File exceeds 100 MiB limit"));
     }
+    let detected_format =
+        validate_asset_payload(&query.modality, extension, &body).map_err(ApiError::bad_request)?;
     let root = fs::canonicalize(&state.root).map_err(ApiError::internal)?;
     let id = format!(
         "asset-{}-{}",
@@ -1281,14 +1388,26 @@ async fn upload_data_asset(
     fs::create_dir_all(&dir).map_err(ApiError::internal)?;
     let ext = extension.to_ascii_lowercase();
     let file_path = dir.join(format!("{id}.{ext}"));
-    fs::write(&file_path, &body).map_err(ApiError::internal)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file_path)
+        .map_err(ApiError::internal)?;
+    file.write_all(&body).map_err(ApiError::internal)?;
+    file.sync_all().map_err(ApiError::internal)?;
+    let source_sha256 = format!("{:x}", Sha256::digest(&body));
     let metadata = json!({
         "asset_id": id,
         "source_filename": filename.file_name().and_then(|v| v.to_str()).unwrap_or("upload"),
         "modality": query.modality,
+        "detected_format": detected_format,
+        "source_sha256": source_sha256,
         "size_bytes": body.len(),
         "stored_file": file_path.strip_prefix(&root).unwrap_or(&file_path).display().to_string(),
         "status": "stored_unprocessed",
+        "processing_state": "awaiting_decoder",
+        "capability": "recognized_and_staged",
+        "processing_note": "Payload signature and size validated. A compatible decoder and training adapter are still required.",
         "training_ready": false,
         "created_at": unix_timestamp()
     });
@@ -1443,6 +1562,18 @@ async fn upload_dataset(
         "counts": prepared.counts,
         "manifest": prepared.manifest,
         "quality": prepared.quality,
+        "quality_assessment": prepared.quality_assessment,
+        "data_repair": {
+            "total_records": prepared.repair_report.total_records,
+            "affected_records": prepared.repair_report.affected_records,
+            "findings_count": prepared.repair_report.findings_count,
+            "applied_count": prepared.repair_report.applied_count,
+            "review_count": prepared.repair_report.review_count,
+            "diagnostics_preview": prepared.repair_report.diagnostics.iter().take(100).collect::<Vec<_>>(),
+            "report_file": prepared.processed_dir.join("data_repair_report.json").display().to_string(),
+            "manifest_file": prepared.processed_dir.join("repair_manifest.json").display().to_string(),
+            "cleaned_dataset_file": prepared.processed_dir.join("cleaned_dataset.csv").display().to_string()
+        },
         "training_ready": true,
     })))
 }
@@ -1450,6 +1581,10 @@ async fn upload_dataset(
 #[derive(Debug, Deserialize)]
 struct RunDatasetTrainingRequest {
     dataset_id: String,
+    #[serde(default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    auto: Option<bool>,
     #[serde(default)]
     model_kind: Option<String>,
     #[serde(default)]
@@ -1469,8 +1604,40 @@ async fn run_dataset_training(
     State(state): State<AppState>,
     Json(payload): Json<RunDatasetTrainingRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let training_guard = TrainingGuard::acquire()?;
     let root = fs::canonicalize(&state.root).map_err(ApiError::internal)?;
+    let request_id = payload.request_id.clone().unwrap_or_else(|| {
+        format!(
+            "training-{}-{}",
+            unix_timestamp(),
+            NEXT_EXPERIMENT_ID.fetch_add(1, Ordering::Relaxed)
+        )
+    });
+    if request_id.len() < 8
+        || request_id.len() > 96
+        || !request_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err(ApiError::bad_request(
+            "request_id must contain 8..96 letters, digits, '-' or '_'",
+        ));
+    }
+    let jobs_dir = root.join("data").join("training").join("jobs");
+    fs::create_dir_all(&jobs_dir).map_err(ApiError::internal)?;
+    let job_path = jobs_dir.join(format!("{request_id}.json"));
+    if let Some(existing) = read_json_opt(&job_path) {
+        match existing["status"].as_str().unwrap_or_default() {
+            "succeeded" => {
+                if let Some(result) = existing.get("result") {
+                    return Ok(Json(result.clone()));
+                }
+            }
+            "running" => return Err(ApiError::new(StatusCode::CONFLICT, "This request_id is already running")),
+            "failed" => return Err(ApiError::new(StatusCode::CONFLICT, "This request_id already failed; inspect job history and submit a new request_id for an intentional new attempt")),
+            _ => return Err(ApiError::new(StatusCode::CONFLICT, "This request_id is already recorded and cannot be reused")),
+        }
+    }
+    let training_guard = TrainingGuard::acquire()?;
     let workspace = dataset_workspace(&root, &payload.dataset_id)?;
     let processed_dir = workspace.join("processed");
     let manifest = read_json_opt(&processed_dir.join("manifest.json")).ok_or_else(|| {
@@ -1510,6 +1677,49 @@ async fn run_dataset_training(
     if let Some(kind) = payload.model_kind.as_deref() {
         config.model.kind = ModelKind::from_str(kind).map_err(ApiError::bad_request)?;
     }
+    let mut auto_report = None;
+    if payload.auto == Some(true) {
+        let hardware = auto_tune::hardware_profile();
+        let hint = auto_tune::TabularHint {
+            rows: config.data.n_samples,
+            features: config.data.n_features,
+            classes: config.data.n_classes,
+        };
+        let (computed, rationale) =
+            auto_tune::tune_tabular(&hardware, config.model.kind.as_str(), &hint);
+        let mut selected = computed.clone();
+        let mut overrides = Vec::new();
+        if let Some(value) = payload.epochs {
+            selected.epochs = value;
+            overrides.push("epochs".to_string());
+        }
+        if let Some(value) = payload.learning_rate {
+            selected.learning_rate = value;
+            overrides.push("learning_rate".to_string());
+        }
+        if let Some(value) = payload.batch_size {
+            selected.batch_size = value;
+            overrides.push("batch_size".to_string());
+        }
+        if let Some(value) = payload.seed {
+            selected.seed = value;
+            overrides.push("seed".to_string());
+        }
+        config.training.epochs = selected.epochs;
+        config.training.learning_rate = selected.learning_rate;
+        config.training.batch_size = selected.batch_size;
+        config.model.l2 = selected.l2;
+        config.seed = selected.seed;
+        auto_report = Some(auto_tune::AutoReport::new(
+            auto_tune::WORKLOAD_TABULAR,
+            &hardware,
+            hint.to_value(),
+            serde_json::to_value(&computed).map_err(ApiError::internal)?,
+            serde_json::to_value(&selected).map_err(ApiError::internal)?,
+            overrides,
+            rationale,
+        ));
+    }
     if let Some(value) = payload.epochs {
         config.training.epochs = value;
     }
@@ -1524,16 +1734,54 @@ async fn run_dataset_training(
     }
     config.validate().map_err(ApiError::bad_request)?;
 
+    let started_at = unix_timestamp();
+    let mut job = json!({
+        "request_id": request_id,
+        "dataset_id": payload.dataset_id,
+        "status": "running",
+        "stage": "training",
+        "attempt_count": 1,
+        "retry_count": 0,
+        "failure_classification": null,
+        "error": null,
+        "created_at": started_at,
+        "updated_at": started_at,
+        "result": null
+    });
+    save_json_atomically(&job_path, &job)?;
+
     let training_root = root.clone();
-    let output = tokio::task::spawn_blocking(move || {
+    let training_result = tokio::task::spawn_blocking(move || {
         // Keep the process-wide guard inside the blocking task: dropping the HTTP
         // request future must not permit a second job while this one is still running.
         let _training_guard = training_guard;
         train_model(&config, &training_root)
     })
-    .await
-    .map_err(ApiError::internal)?
-    .map_err(|error| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
+    .await;
+    let output = match training_result {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            job["status"] = json!("failed");
+            job["stage"] = json!("training");
+            job["failure_classification"] = json!("training_execution_unclassified");
+            job["error"] = json!(error.to_string());
+            job["updated_at"] = json!(unix_timestamp());
+            let _ = save_json_atomically(&job_path, &job);
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                error.to_string(),
+            ));
+        }
+        Err(error) => {
+            job["status"] = json!("failed");
+            job["stage"] = json!("worker_join");
+            job["failure_classification"] = json!("worker_or_runtime_failure");
+            job["error"] = json!(error.to_string());
+            job["updated_at"] = json!(unix_timestamp());
+            let _ = save_json_atomically(&job_path, &job);
+            return Err(ApiError::internal(error));
+        }
+    };
 
     let registered = if let Some(name) = payload
         .model_name
@@ -1574,6 +1822,7 @@ async fn run_dataset_training(
         "created_at": unix_timestamp(),
         "status": "trained",
         "training": output.report,
+        "auto_config": auto_report.as_ref().map(auto_tune::AutoReport::to_value),
         "evaluation": null,
     });
     fs::write(
@@ -1588,14 +1837,23 @@ async fn run_dataset_training(
             .map_err(ApiError::internal)?,
     )
     .map_err(ApiError::internal)?;
-    Ok(Json(json!({
-        "dataset_id": payload.dataset_id,
-        "experiment_id": experiment_id,
-        "report": output.report,
-        "checkpoint": output.checkpoint_path.display().to_string(),
-        "registered": registered,
-        "served": false,
-    })))
+    let response = auto_tune::attach_auto_report(
+        json!({
+            "dataset_id": payload.dataset_id,
+            "experiment_id": experiment_id,
+            "report": output.report,
+            "checkpoint": output.checkpoint_path.display().to_string(),
+            "registered": registered,
+            "served": false,
+        }),
+        auto_report,
+    );
+    job["status"] = json!("succeeded");
+    job["stage"] = json!("completed");
+    job["updated_at"] = json!(unix_timestamp());
+    job["result"] = response.clone();
+    save_json_atomically(&job_path, &job)?;
+    Ok(Json(response))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1812,32 +2070,95 @@ async fn api_training(State(state): State<AppState>) -> Json<Value> {
         "train": train,
         "tuning": tuning,
         "train_file": report_path(&state, "train_metrics.json").display().to_string(),
+        "hardware": auto_tune::hardware_json(),
+        "auto": {
+            "default_enabled": true,
+            "mode": "hardware_and_dataset_aware_presets",
+            "policy": auto_tune::auto_limitations(),
+        },
     }))
 }
 
-async fn api_training_status() -> Json<Value> {
+async fn api_system_hardware() -> Json<Value> {
+    let hardware = auto_tune::hardware_profile();
+    let image_previews = [
+        auto_tune::WORKLOAD_IMAGE_DATASET,
+        auto_tune::WORKLOAD_IMAGE_CLASSIFIER,
+        auto_tune::WORKLOAD_IMAGE_VAE,
+        auto_tune::WORKLOAD_IMAGE_GENERATE,
+    ]
+    .iter()
+    .map(|workload| auto_tune::preview_value(workload, &hardware, None))
+    .collect::<Vec<_>>();
+    Json(json!({
+        "machine_scope": "backend_host",
+        "refresh_policy": "cpu_ram_and_container_limits_per_request; gpu_inventory_cached_until_process_restart",
+        "hardware": hardware,
+        "auto": {
+            "default_enabled": true,
+            "mode": "hardware_and_dataset_aware_presets",
+            "policy": auto_tune::auto_limitations(),
+            "workloads": [
+                auto_tune::WORKLOAD_IMAGE_DATASET,
+                auto_tune::WORKLOAD_IMAGE_CLASSIFIER,
+                auto_tune::WORKLOAD_IMAGE_VAE,
+                auto_tune::WORKLOAD_IMAGE_GENERATE,
+                auto_tune::WORKLOAD_TABULAR,
+                auto_tune::WORKLOAD_LANGUAGE_BIGRAM,
+                auto_tune::WORKLOAD_LANGUAGE_TRANSFORMER,
+                auto_tune::WORKLOAD_INSTRUCTION_SFT,
+                auto_tune::WORKLOAD_SFT_EXPORT,
+            ],
+            "image_previews": image_previews,
+            "override_rule": "Explicit request fields override auto-computed values; omitted fields use the auto values when auto=true.",
+        },
+    }))
+}
+
+async fn api_training_status(State(state): State<AppState>) -> Json<Value> {
     let running = TRAINING_IN_PROGRESS.load(Ordering::Acquire) != 0;
+    let jobs_dir = state.root.join("data").join("training").join("jobs");
+    let mut jobs = fs::read_dir(&jobs_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .filter_map(|entry| read_json_opt(&entry.path()))
+        .collect::<Vec<_>>();
+    jobs.sort_by_key(|job| std::cmp::Reverse(job["updated_at"].as_u64().unwrap_or(0)));
+    jobs.truncate(20);
+    let last_failure = jobs.iter().find(|job| job["status"] == "failed").cloned();
     Json(json!({
         "running": running,
         "progress_mode": "stage_only",
         "epoch_streaming": false,
-        "message": if running { "Training request is executing; epoch metrics are available after the run completes." } else { "No training request is currently running." }
+        "message": if running { "Training request is executing; epoch metrics are available after the run completes." } else { "No training request is currently running." },
+        "jobs": jobs,
+        "last_failure": last_failure,
+        "recovery_policy": {
+            "automatic_retry": false,
+            "retry_count": "0 for synchronous tabular training; retry is not automatic because execution is not checkpoint-resumable",
+            "resume_supported": false
+        }
     }))
 }
 
 #[derive(Debug, Deserialize)]
 struct LanguageTrainRequest {
     documents: Vec<String>,
-    #[serde(default = "default_language_epochs")]
-    epochs: usize,
-    #[serde(default = "default_language_learning_rate")]
-    learning_rate: f64,
-    #[serde(default = "default_language_hidden_size")]
-    hidden_size: usize,
-    #[serde(default = "default_language_max_vocab")]
-    max_vocab: usize,
-    #[serde(default = "default_language_seed")]
-    seed: u64,
+    #[serde(default)]
+    auto: Option<bool>,
+    #[serde(default)]
+    epochs: Option<usize>,
+    #[serde(default)]
+    learning_rate: Option<f64>,
+    #[serde(default)]
+    hidden_size: Option<usize>,
+    #[serde(default)]
+    max_vocab: Option<usize>,
+    #[serde(default)]
+    seed: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1846,24 +2167,26 @@ struct TransformerTrainRequest {
     documents: Vec<String>,
     #[serde(default)]
     export_id: Option<String>,
-    #[serde(default = "default_transformer_epochs")]
-    epochs: usize,
-    #[serde(default = "default_transformer_learning_rate")]
-    learning_rate: f64,
-    #[serde(default = "default_transformer_d_model")]
-    d_model: usize,
-    #[serde(default = "default_transformer_heads")]
-    n_heads: usize,
-    #[serde(default = "default_transformer_layers")]
-    n_layers: usize,
-    #[serde(default = "default_transformer_context")]
-    max_seq_len: usize,
-    #[serde(default = "default_transformer_ff_size")]
-    ff_hidden_size: usize,
-    #[serde(default = "default_language_max_vocab")]
-    max_vocab: usize,
-    #[serde(default = "default_language_seed")]
-    seed: u64,
+    #[serde(default)]
+    auto: Option<bool>,
+    #[serde(default)]
+    epochs: Option<usize>,
+    #[serde(default)]
+    learning_rate: Option<f64>,
+    #[serde(default)]
+    d_model: Option<usize>,
+    #[serde(default)]
+    n_heads: Option<usize>,
+    #[serde(default)]
+    n_layers: Option<usize>,
+    #[serde(default)]
+    max_seq_len: Option<usize>,
+    #[serde(default)]
+    ff_hidden_size: Option<usize>,
+    #[serde(default)]
+    max_vocab: Option<usize>,
+    #[serde(default)]
+    seed: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1874,24 +2197,26 @@ struct InstructionTrainRequest {
     dataset_id: Option<String>,
     #[serde(default)]
     split_id: Option<String>,
-    #[serde(default = "default_transformer_epochs")]
-    epochs: usize,
-    #[serde(default = "default_transformer_learning_rate")]
-    learning_rate: f64,
-    #[serde(default = "default_transformer_d_model")]
-    d_model: usize,
-    #[serde(default = "default_transformer_heads")]
-    n_heads: usize,
-    #[serde(default = "default_transformer_layers")]
-    n_layers: usize,
-    #[serde(default = "default_instruction_context")]
-    max_seq_len: usize,
-    #[serde(default = "default_transformer_ff_size")]
-    ff_hidden_size: usize,
-    #[serde(default = "default_language_max_vocab")]
-    max_vocab: usize,
-    #[serde(default = "default_language_seed")]
-    seed: u64,
+    #[serde(default)]
+    auto: Option<bool>,
+    #[serde(default)]
+    epochs: Option<usize>,
+    #[serde(default)]
+    learning_rate: Option<f64>,
+    #[serde(default)]
+    d_model: Option<usize>,
+    #[serde(default)]
+    n_heads: Option<usize>,
+    #[serde(default)]
+    n_layers: Option<usize>,
+    #[serde(default)]
+    max_seq_len: Option<usize>,
+    #[serde(default)]
+    ff_hidden_size: Option<usize>,
+    #[serde(default)]
+    max_vocab: Option<usize>,
+    #[serde(default)]
+    seed: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1899,12 +2224,14 @@ struct InstructionTrainFromExportRequest {
     export_id: String,
     #[serde(default)]
     base_model_id: Option<String>,
-    #[serde(default = "default_transformer_epochs")]
-    epochs: usize,
-    #[serde(default = "default_transformer_learning_rate")]
-    learning_rate: f64,
-    #[serde(default = "default_language_seed")]
-    seed: u64,
+    #[serde(default)]
+    auto: Option<bool>,
+    #[serde(default)]
+    epochs: Option<usize>,
+    #[serde(default)]
+    learning_rate: Option<f64>,
+    #[serde(default)]
+    seed: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3110,11 +3437,7 @@ async fn run_language_evaluation(
     });
     let runs_dir = language_evaluation_dir(&state).join("runs");
     fs::create_dir_all(&runs_dir).map_err(ApiError::internal)?;
-    fs::write(
-        runs_dir.join(format!("{run_id}.json")),
-        serde_json::to_vec_pretty(&run).map_err(ApiError::internal)?,
-    )
-    .map_err(ApiError::internal)?;
+    save_json_atomically(&runs_dir.join(format!("{run_id}.json")), &run)?;
     if let Some(lock) = test_lock.as_mut() {
         lock.commit();
     }
@@ -3200,11 +3523,7 @@ async fn rate_language_evaluation(
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Evaluation case index not found"))?;
     result["human_rating"] = json!(payload.human_rating);
     result["review_note"] = json!(payload.review_note);
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(&run).map_err(ApiError::internal)?,
-    )
-    .map_err(ApiError::internal)?;
+    save_json_atomically(&path, &run)?;
     Ok(Json(
         json!({"run_id":run_id,"case_index":payload.case_index,"human_rating":payload.human_rating,"updated":true}),
     ))
@@ -3562,6 +3881,7 @@ async fn api_language_status(State(state): State<AppState>) -> Json<Value> {
         "transformer": false,
         "trained_from_scratch": true,
         "latest": latest,
+        "bigram_training": LANGUAGE_TRAINING_IN_PROGRESS.load(Ordering::Acquire) != 0,
         "transformer_architecture": "stacked_decoder_only_causal_multi_head_attention",
         "transformer_trained_from_scratch": true,
         "transformer_training": TRANSFORMER_TRAINING_IN_PROGRESS.load(Ordering::Acquire) != 0,
@@ -3581,6 +3901,18 @@ async fn api_language_status(State(state): State<AppState>) -> Json<Value> {
         "language_experiments": language_experiments["experiments"],
         "evaluation_sets": evaluation_sets["evaluation_sets"],
         "evaluation_runs": evaluation_runs["runs"],
+        "hardware": auto_tune::hardware_profile(),
+        "auto": {
+            "default_enabled": true,
+            "mode": "hardware_and_dataset_aware_presets",
+            "policy": auto_tune::auto_limitations(),
+            "workloads": [
+                auto_tune::WORKLOAD_LANGUAGE_BIGRAM,
+                auto_tune::WORKLOAD_LANGUAGE_TRANSFORMER,
+                auto_tune::WORKLOAD_INSTRUCTION_SFT,
+                auto_tune::WORKLOAD_SFT_EXPORT,
+            ],
+        },
         "message": if latest_transformer.is_some() { "A Hana Transformer checkpoint trained from random initialization is available." } else if latest.is_some() { "A Hana neural bigram checkpoint is available; the Transformer has not been trained yet." } else { "No Hana language model has been trained yet. Provide a UTF-8 text corpus and train the first model." }
     }))
 }
@@ -3610,12 +3942,70 @@ async fn api_language_train(
             "Each text document must be at most 256 KiB",
         ));
     }
-    let config = LanguageTrainConfig {
-        epochs: payload.epochs,
-        learning_rate: payload.learning_rate,
-        hidden_size: payload.hidden_size,
-        max_vocab: payload.max_vocab,
-        seed: payload.seed,
+    let (config, auto_report) = if payload.auto == Some(true) {
+        let hardware = auto_tune::hardware_profile();
+        let hint =
+            auto_tune::TextHint::from_documents(payload.documents.iter().map(String::as_str));
+        let (computed, rationale) = auto_tune::tune_language_bigram(&hardware, &hint);
+        let mut selected = computed.clone();
+        let mut overrides = Vec::new();
+        if let Some(value) = payload.epochs {
+            selected.epochs = value;
+            overrides.push("epochs".to_string());
+        }
+        if let Some(value) = payload.learning_rate {
+            selected.learning_rate = value;
+            overrides.push("learning_rate".to_string());
+        }
+        if let Some(value) = payload.hidden_size {
+            selected.hidden_size = value;
+            overrides.push("hidden_size".to_string());
+        }
+        if let Some(value) = payload.max_vocab {
+            selected.max_vocab = value;
+            overrides.push("max_vocab".to_string());
+        }
+        if let Some(value) = payload.seed {
+            selected.seed = value;
+            overrides.push("seed".to_string());
+        }
+        let report = auto_tune::AutoReport::new(
+            auto_tune::WORKLOAD_LANGUAGE_BIGRAM,
+            &hardware,
+            hint.to_value(),
+            serde_json::to_value(&computed).map_err(ApiError::internal)?,
+            serde_json::to_value(&selected).map_err(ApiError::internal)?,
+            overrides,
+            rationale,
+        );
+        let config = LanguageTrainConfig {
+            epochs: selected.epochs,
+            learning_rate: selected.learning_rate,
+            hidden_size: selected.hidden_size,
+            max_vocab: selected.max_vocab,
+            seed: selected.seed,
+        };
+        (config, Some(report))
+    } else {
+        let epochs = payload.epochs.unwrap_or_else(default_language_epochs);
+        let learning_rate = payload
+            .learning_rate
+            .unwrap_or_else(default_language_learning_rate);
+        let hidden_size = payload
+            .hidden_size
+            .unwrap_or_else(default_language_hidden_size);
+        let max_vocab = payload.max_vocab.unwrap_or_else(default_language_max_vocab);
+        let seed = payload.seed.unwrap_or_else(default_language_seed);
+        (
+            LanguageTrainConfig {
+                epochs,
+                learning_rate,
+                hidden_size,
+                max_vocab,
+                seed,
+            },
+            None,
+        )
     };
     if config.epochs == 0
         || config.epochs > 500
@@ -3628,9 +4018,9 @@ async fn api_language_train(
             "epochs must be 1..500, hidden_size 1..512, max_vocab 8..50000",
         ));
     }
-    if payload
+    if config
         .max_vocab
-        .checked_mul(payload.hidden_size)
+        .checked_mul(config.hidden_size)
         .is_none_or(|size| size > 1_000_000)
     {
         return Err(ApiError::bad_request(
@@ -3668,7 +4058,7 @@ async fn api_language_train(
             "trained_from_scratch": true,
         }))
     }).await.map_err(ApiError::internal)?.map_err(ApiError::internal)?;
-    Ok(Json(result))
+    Ok(Json(auto_tune::attach_auto_report(result, auto_report)))
 }
 
 async fn api_language_generate(
@@ -3998,29 +4388,95 @@ async fn api_language_transformer_train(
             ));
         }
     }
-    if !(1..=100).contains(&payload.epochs)
-        || !(4..=128).contains(&payload.d_model)
-        || !(1..=16).contains(&payload.n_heads)
-        || !(1..=8).contains(&payload.n_layers)
-        || payload.d_model % payload.n_heads != 0
-        || !(2..=256).contains(&payload.max_seq_len)
-        || !(1..=512).contains(&payload.ff_hidden_size)
-        || !(137..=50_000).contains(&payload.max_vocab)
+    let hint = if let Some((training, _, _, _)) = export_partitions.as_ref() {
+        auto_tune::TextHint::from_documents(training.iter().map(String::as_str))
+    } else {
+        auto_tune::TextHint::from_documents(payload.documents.iter().map(String::as_str))
+    };
+    let hardware = auto_tune::hardware_profile();
+    let (computed, rationale) = auto_tune::tune_language_transformer(&hardware, &hint);
+    let mut selected = computed.clone();
+    let mut overrides = Vec::new();
+    macro_rules! select_transformer_param {
+        ($field:ident) => {
+            if let Some(value) = payload.$field {
+                selected.$field = value;
+                overrides.push(stringify!($field).to_string());
+            }
+        };
+    }
+    if payload.auto == Some(true) {
+        select_transformer_param!(epochs);
+        select_transformer_param!(learning_rate);
+        select_transformer_param!(d_model);
+        select_transformer_param!(n_heads);
+        select_transformer_param!(n_layers);
+        select_transformer_param!(max_seq_len);
+        select_transformer_param!(ff_hidden_size);
+        select_transformer_param!(max_vocab);
+        select_transformer_param!(seed);
+    } else {
+        selected.epochs = payload.epochs.unwrap_or_else(default_transformer_epochs);
+        selected.learning_rate = payload
+            .learning_rate
+            .unwrap_or_else(default_transformer_learning_rate);
+        selected.d_model = payload.d_model.unwrap_or_else(default_transformer_d_model);
+        selected.n_heads = payload.n_heads.unwrap_or_else(default_transformer_heads);
+        selected.n_layers = payload.n_layers.unwrap_or_else(default_transformer_layers);
+        selected.max_seq_len = payload
+            .max_seq_len
+            .unwrap_or_else(default_transformer_context);
+        selected.ff_hidden_size = payload
+            .ff_hidden_size
+            .unwrap_or_else(default_transformer_ff_size);
+        selected.max_vocab = payload.max_vocab.unwrap_or(4000);
+        selected.seed = payload.seed.unwrap_or_else(default_language_seed);
+    }
+    let auto_report = (payload.auto == Some(true)).then(|| {
+        auto_tune::AutoReport::new(
+            auto_tune::WORKLOAD_LANGUAGE_TRANSFORMER,
+            &hardware,
+            hint.to_value(),
+            serde_json::to_value(&computed).unwrap_or(Value::Null),
+            serde_json::to_value(&selected).unwrap_or(Value::Null),
+            overrides,
+            rationale,
+        )
+    });
+    let config = TransformerTrainConfig {
+        epochs: selected.epochs,
+        learning_rate: selected.learning_rate,
+        d_model: selected.d_model,
+        n_heads: selected.n_heads,
+        n_layers: selected.n_layers,
+        max_seq_len: selected.max_seq_len,
+        ff_hidden_size: selected.ff_hidden_size,
+        max_vocab: selected.max_vocab,
+        seed: selected.seed,
+    };
+    if !(1..=100).contains(&config.epochs)
+        || !(4..=128).contains(&config.d_model)
+        || !(1..=16).contains(&config.n_heads)
+        || !(1..=8).contains(&config.n_layers)
+        || config.d_model % config.n_heads != 0
+        || !(2..=256).contains(&config.max_seq_len)
+        || !(1..=512).contains(&config.ff_hidden_size)
+        || !(137..=50_000).contains(&config.max_vocab)
     {
         return Err(ApiError::bad_request(
             "Transformer limits: epochs 1..100, d_model 4..128, n_heads 1..16 (must divide d_model), n_layers 1..8, max_seq_len 2..256, ff_hidden_size 1..512, max_vocab 137..50000 (Vietnamese/ASCII fallback alphabet)",
         ));
     }
-    if payload
+    if config
         .max_vocab
-        .checked_mul(payload.d_model)
+        .checked_mul(config.d_model)
         .is_none_or(|size| size > 1_000_000)
     {
         return Err(ApiError::bad_request(
             "max_vocab * d_model must not exceed 1,000,000 embedding parameters",
         ));
     }
-    if !payload.learning_rate.is_finite() || !(0.00001..=0.1).contains(&payload.learning_rate) {
+    if !config.learning_rate.is_finite() || !(0.00001..=0.1).contains(&config.learning_rate) {
         return Err(ApiError::bad_request(
             "Transformer learning_rate must be between 0.00001 and 0.1",
         ));
@@ -4033,17 +4489,6 @@ async fn api_language_transformer_train(
         unix_timestamp(),
         NEXT_LANGUAGE_MODEL_ID.fetch_add(1, Ordering::Relaxed)
     );
-    let config = TransformerTrainConfig {
-        epochs: payload.epochs,
-        learning_rate: payload.learning_rate,
-        d_model: payload.d_model,
-        n_heads: payload.n_heads,
-        n_layers: payload.n_layers,
-        max_seq_len: payload.max_seq_len,
-        ff_hidden_size: payload.ff_hidden_size,
-        max_vocab: payload.max_vocab,
-        seed: payload.seed,
-    };
     let documents = payload.documents;
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
         let (model, report, test_evaluation, training_provenance) =
@@ -4132,7 +4577,7 @@ async fn api_language_transformer_train(
     .await
     .map_err(ApiError::internal)?
     .map_err(ApiError::internal)?;
-    Ok(Json(result))
+    Ok(Json(auto_tune::attach_auto_report(result, auto_report)))
 }
 
 async fn api_language_transformer_generate(
@@ -4339,18 +4784,86 @@ async fn api_language_instruction_train(
     }) {
         return Err(ApiError::bad_request("Every record requires a non-empty instruction and response; each field must be at most 64 KiB"));
     }
-    if !(1..=100).contains(&payload.epochs)
-        || !(4..=128).contains(&payload.d_model)
-        || !(1..=16).contains(&payload.n_heads)
-        || !(1..=8).contains(&payload.n_layers)
-        || payload.d_model % payload.n_heads != 0
-        || !(2..=256).contains(&payload.max_seq_len)
-        || !(1..=512).contains(&payload.ff_hidden_size)
-        || !(137..=50_000).contains(&payload.max_vocab)
+    let hint = auto_tune::TextHint::from_instruction_records(records.iter().map(|record| {
+        (
+            record.instruction.as_str(),
+            record.input.as_str(),
+            record.response.as_str(),
+        )
+    }));
+    let hardware = auto_tune::hardware_profile();
+    let (computed, rationale) = auto_tune::tune_instruction_sft(&hardware, &hint);
+    let mut selected = computed.clone();
+    let mut overrides = Vec::new();
+    macro_rules! select_instruction_param {
+        ($field:ident) => {
+            if let Some(value) = payload.$field {
+                selected.$field = value;
+                overrides.push(stringify!($field).to_string());
+            }
+        };
+    }
+    if payload.auto == Some(true) {
+        select_instruction_param!(epochs);
+        select_instruction_param!(learning_rate);
+        select_instruction_param!(d_model);
+        select_instruction_param!(n_heads);
+        select_instruction_param!(n_layers);
+        select_instruction_param!(max_seq_len);
+        select_instruction_param!(ff_hidden_size);
+        select_instruction_param!(max_vocab);
+        select_instruction_param!(seed);
+    } else {
+        selected.epochs = payload.epochs.unwrap_or_else(default_transformer_epochs);
+        selected.learning_rate = payload
+            .learning_rate
+            .unwrap_or_else(default_transformer_learning_rate);
+        selected.d_model = payload.d_model.unwrap_or_else(default_transformer_d_model);
+        selected.n_heads = payload.n_heads.unwrap_or_else(default_transformer_heads);
+        selected.n_layers = payload.n_layers.unwrap_or_else(default_transformer_layers);
+        selected.max_seq_len = payload
+            .max_seq_len
+            .unwrap_or_else(default_transformer_context);
+        selected.ff_hidden_size = payload
+            .ff_hidden_size
+            .unwrap_or_else(default_transformer_ff_size);
+        selected.max_vocab = payload.max_vocab.unwrap_or(4000);
+        selected.seed = payload.seed.unwrap_or_else(default_language_seed);
+    }
+    let auto_report = (payload.auto == Some(true)).then(|| {
+        auto_tune::AutoReport::new(
+            auto_tune::WORKLOAD_INSTRUCTION_SFT,
+            &hardware,
+            hint.to_value(),
+            serde_json::to_value(&computed).unwrap_or(Value::Null),
+            serde_json::to_value(&selected).unwrap_or(Value::Null),
+            overrides,
+            rationale,
+        )
+    });
+    let config = TransformerTrainConfig {
+        epochs: selected.epochs,
+        learning_rate: selected.learning_rate,
+        d_model: selected.d_model,
+        n_heads: selected.n_heads,
+        n_layers: selected.n_layers,
+        max_seq_len: selected.max_seq_len,
+        ff_hidden_size: selected.ff_hidden_size,
+        max_vocab: selected.max_vocab,
+        seed: selected.seed,
+    };
+    if !(1..=100).contains(&config.epochs)
+        || !(4..=128).contains(&config.d_model)
+        || !(1..=16).contains(&config.n_heads)
+        || !(1..=8).contains(&config.n_layers)
+        || config.d_model % config.n_heads != 0
+        || !(2..=256).contains(&config.max_seq_len)
+        || !(1..=512).contains(&config.ff_hidden_size)
+        || !(137..=50_000).contains(&config.max_vocab)
     {
         return Err(ApiError::bad_request("Instruction Transformer limits: epochs 1..100, d_model 4..128, n_heads 1..16 (must divide d_model), n_layers 1..8, max_seq_len 2..256, ff_hidden_size 1..512, max_vocab 137..50000"));
     }
-    if !payload.learning_rate.is_finite() || !(0.00001..=0.1).contains(&payload.learning_rate) {
+    if !config.learning_rate.is_finite() || !(0.00001..=0.1).contains(&config.learning_rate) {
         return Err(ApiError::bad_request(
             "Instruction learning_rate must be between 0.00001 and 0.1",
         ));
@@ -4374,17 +4887,7 @@ async fn api_language_instruction_train(
         unix_timestamp(),
         NEXT_LANGUAGE_MODEL_ID.fetch_add(1, Ordering::Relaxed)
     );
-    let config = TransformerTrainConfig {
-        epochs: payload.epochs,
-        learning_rate: payload.learning_rate,
-        d_model: payload.d_model,
-        n_heads: payload.n_heads,
-        n_layers: payload.n_layers,
-        max_seq_len: payload.max_seq_len,
-        ff_hidden_size: payload.ff_hidden_size,
-        max_vocab: payload.max_vocab,
-        seed: payload.seed,
-    };
+    let auto_report_for_run = auto_report.as_ref().map(auto_tune::AutoReport::to_value);
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
         let (model, report) = if let Some((train_indices, validation_indices, _)) = explicit_split {
             train_transformer_instruction_model_with_split(
@@ -4428,7 +4931,8 @@ async fn api_language_instruction_train(
                     "dataset_records_sha256": source_dataset_sha256,
                     "split_id": training_split_id,
                     "split_manifest_sha256": training_split_sha256
-                }
+                },
+                "auto_config": auto_report_for_run
             }))?,
         )?;
         let history_path = root
@@ -4452,6 +4956,7 @@ async fn api_language_instruction_train(
             "checkpoint": checkpoint_path.display().to_string(),
             "checkpoint_sha256": checkpoint_sha256,
             "training_mode": "experimental_unverified_direct_sft",
+            "auto_config": auto_report_for_run,
             "promoted_to_production": false,
             "training_config": {
                 "epochs": config.epochs,
@@ -4485,7 +4990,7 @@ async fn api_language_instruction_train(
     .await
     .map_err(ApiError::internal)?
     .map_err(ApiError::internal)?;
-    Ok(Json(result))
+    Ok(Json(auto_tune::attach_auto_report(result, auto_report)))
 }
 
 fn parse_export_sft_partition(
@@ -4705,12 +5210,54 @@ async fn api_language_instruction_train_from_export(
 ) -> Result<Json<Value>, ApiError> {
     let (train_records, validation_records, test_records, export_manifest) =
         read_verified_sft_export(&state, &payload.export_id)?;
-    if !(1..=100).contains(&payload.epochs) {
+    let hint = auto_tune::TextHint::from_instruction_records(train_records.iter().map(|record| {
+        (
+            record.instruction.as_str(),
+            record.input.as_str(),
+            record.response.as_str(),
+        )
+    }));
+    let hardware = auto_tune::hardware_profile();
+    let (computed, rationale) = auto_tune::tune_sft_export(&hardware, &hint);
+    let mut selected = computed.clone();
+    let mut overrides = Vec::new();
+    if payload.auto == Some(true) {
+        if let Some(value) = payload.epochs {
+            selected.epochs = value;
+            overrides.push("epochs".to_string());
+        }
+        if let Some(value) = payload.learning_rate {
+            selected.learning_rate = value;
+            overrides.push("learning_rate".to_string());
+        }
+        if let Some(value) = payload.seed {
+            selected.seed = value;
+            overrides.push("seed".to_string());
+        }
+    } else {
+        selected.epochs = payload.epochs.unwrap_or_else(default_transformer_epochs);
+        selected.learning_rate = payload
+            .learning_rate
+            .unwrap_or_else(default_transformer_learning_rate);
+        selected.seed = payload.seed.unwrap_or_else(default_language_seed);
+    }
+    let auto_report = (payload.auto == Some(true)).then(|| {
+        auto_tune::AutoReport::new(
+            auto_tune::WORKLOAD_SFT_EXPORT,
+            &hardware,
+            hint.to_value(),
+            serde_json::to_value(&computed).unwrap_or(Value::Null),
+            serde_json::to_value(&selected).unwrap_or(Value::Null),
+            overrides,
+            rationale,
+        )
+    });
+    if !(1..=100).contains(&selected.epochs) {
         return Err(ApiError::bad_request(
             "SFT epochs must be between 1 and 100",
         ));
     }
-    if !payload.learning_rate.is_finite() || !(0.000001..=0.1).contains(&payload.learning_rate) {
+    if !selected.learning_rate.is_finite() || !(0.000001..=0.1).contains(&selected.learning_rate) {
         return Err(ApiError::bad_request(
             "SFT learning_rate must be between 0.000001 and 0.1",
         ));
@@ -4765,6 +5312,7 @@ async fn api_language_instruction_train_from_export(
         NEXT_LANGUAGE_MODEL_ID.fetch_add(1, Ordering::Relaxed)
     );
     let training_started_at = unix_timestamp();
+    let auto_report_for_run = auto_report.as_ref().map(auto_tune::AutoReport::to_value);
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
         let current_base_hash = format!("{:x}", Sha256::digest(fs::read(&base_checkpoint_path)?));
         if current_base_hash != base_checkpoint_sha256 {
@@ -4775,15 +5323,15 @@ async fn api_language_instruction_train_from_export(
             anyhow::bail!("Base checkpoint must be a next-token pretrained Transformer, not an SFT/chat checkpoint");
         }
         let config = TransformerTrainConfig {
-            epochs: payload.epochs,
-            learning_rate: payload.learning_rate,
+            epochs: selected.epochs,
+            learning_rate: selected.learning_rate,
             d_model: base_bundle.model.config.d_model,
             n_heads: base_bundle.model.config.n_heads,
             n_layers: base_bundle.model.config.n_layers,
             max_seq_len: base_bundle.model.config.max_seq_len,
             ff_hidden_size: base_bundle.model.config.ff_hidden_size,
             max_vocab: base_bundle.model.tokenizer.vocab_size().max(137),
-            seed: payload.seed,
+            seed: selected.seed,
         };
         let mut records = train_records;
         let train_count = records.len();
@@ -4842,6 +5390,7 @@ async fn api_language_instruction_train_from_export(
             "test_evaluation": test_evaluation,
             "training_provenance": training_provenance,
             "checkpoint_sha256": checkpoint_sha256
+            ,"auto_config": auto_report_for_run
         });
         fs::write(&report_path, serde_json::to_vec_pretty(&run_report)?)?;
         let history_path = root.join("data/language/instruction/training_history.jsonl");
@@ -4859,6 +5408,7 @@ async fn api_language_instruction_train_from_export(
             "checkpoint": checkpoint_path.display().to_string(),
             "checkpoint_sha256": checkpoint_sha256,
             "training_provenance": training_provenance,
+            "auto_config": auto_report_for_run,
             "test_evaluation": test_evaluation,
             "training_config": {
                 "epochs": config.epochs,
@@ -4893,7 +5443,7 @@ async fn api_language_instruction_train_from_export(
     .await
     .map_err(ApiError::internal)?
     .map_err(ApiError::internal)?;
-    Ok(Json(result))
+    Ok(Json(auto_tune::attach_auto_report(result, auto_report)))
 }
 
 async fn api_language_instruction_promote(
@@ -4974,16 +5524,24 @@ async fn api_language_instruction_promote(
         .join("runs")
         .join(format!("{benchmark_run_id}.json"));
     let benchmark_bytes = fs::read(&benchmark_path).map_err(|_| {
-        ApiError::new(StatusCode::NOT_FOUND, "Conversation benchmark run not found")
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Conversation benchmark run not found",
+        )
     })?;
-    let benchmark_run: Value = serde_json::from_slice(&benchmark_bytes).map_err(ApiError::internal)?;
+    let benchmark_run: Value =
+        serde_json::from_slice(&benchmark_bytes).map_err(ApiError::internal)?;
     let benchmark_run_sha256 = format!("{:x}", Sha256::digest(&benchmark_bytes));
     let benchmark_results = benchmark_run["results"]
         .as_array()
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "Benchmark results are missing"))?;
     let human_reviewed_cases = benchmark_results
         .iter()
-        .filter(|result| result["human_rating"].as_u64().is_some_and(|rating| (1..=5).contains(&rating)))
+        .filter(|result| {
+            result["human_rating"]
+                .as_u64()
+                .is_some_and(|rating| (1..=5).contains(&rating))
+        })
         .count();
     report["conversation_benchmark"] = json!({
         "run_id": benchmark_run_id,
@@ -5202,8 +5760,8 @@ fn instruction_candidate_benchmark_is_valid(
         let category = result["category"].as_str().unwrap_or_default();
         !valid_language_evaluation_category(category)
             || result["source_reference"]
-            .as_str()
-            .is_none_or(|source| source.trim().is_empty())
+                .as_str()
+                .is_none_or(|source| source.trim().is_empty())
             || result["scoring_rubric"]
                 .as_str()
                 .is_none_or(|rubric| rubric.trim().is_empty())
@@ -5212,10 +5770,17 @@ fn instruction_candidate_benchmark_is_valid(
                 .is_some_and(|rating| (1..=5).contains(&rating))
             || (category == "rag_citations"
                 && (result["require_citation"] != true
-                    || (result["expected_citation_ids"].as_array().is_none_or(Vec::is_empty)
-                        && result["expected_source_urls"].as_array().is_none_or(Vec::is_empty))))
+                    || result["expected_source_retrieved"] != true
+                    || (result["expected_citation_ids"]
+                        .as_array()
+                        .is_none_or(Vec::is_empty)
+                        && result["expected_source_urls"]
+                            .as_array()
+                            .is_none_or(Vec::is_empty))))
             || (category == "multi_turn_memory"
-                && result["input"].as_str().is_none_or(|input| input.trim().is_empty()))
+                && result["input"]
+                    .as_str()
+                    .is_none_or(|input| input.trim().is_empty()))
     }) {
         return false;
     }

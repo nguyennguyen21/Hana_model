@@ -4,8 +4,9 @@
 
   const VIEW_META = {
     overview: { title: "Overview", crumb: "hana / overview", hint: "Serving state, dataset health and the latest run at a glance." },
-    input: { title: "Data Input", crumb: "hana / data input", hint: "Import supported local data and prepare labelled tabular datasets for training." },
+    input: { title: "Dữ liệu đầu vào", crumb: "hana / data input", hint: "Chỉ cần đưa dữ liệu vào; Hana tự nhận diện và xử lý theo năng lực hiện có." },
     builder: { title: "Model Builder", crumb: "hana / model builder", hint: "Reuse an existing model family or save a new training configuration." },
+    monitor: { title: "Theo dõi huấn luyện", crumb: "hana / training / monitor", hint: "Theo dõi tự động tài nguyên, tiến trình, kết quả và các lỗi cần xử lý." },
     datasets: { title: "Datasets", crumb: "hana / datasets", hint: "Processed splits, quality report and version history." },
     corpus: { title: "Vietnamese Corpus Manager", crumb: "hana / language / corpus", hint: "Quản lý JSONL có nguồn, giấy phép, kiểm duyệt và kiểm tra chất lượng trước khi huấn luyện." },
     knowledge: { title: "Knowledge Base · RAG", crumb: "hana / language / knowledge", hint: "Nhập tài liệu có nguồn, kiểm duyệt và tìm kiếm BM25 với mã trích dẫn." },
@@ -17,10 +18,12 @@
     experiments: { title: "Experiments", crumb: "hana / experiments", hint: "Every JSON report under reports/metrics." },
     inference: { title: "Local Inference", crumb: "hana / local inference", hint: "Run predictions locally with a saved checkpoint; no AI provider API key is used." },
     workflow: { title: "Automation Workflow", crumb: "hana / model lab / automation", hint: "Run data-to-model steps in one guided workflow." },
-    chat: { title: "Hana Results Chat", crumb: "hana / model ops / results chat", hint: "Tra cứu báo cáo ML; mô hình ngôn ngữ tự huấn luyện đang được xây dựng riêng." },
+    chat: { title: "Hana Chat", crumb: "hana / chat", hint: "Trao đổi với Hana và tra cứu kết quả từ các mô hình đã sẵn sàng." },
   };
+  const PRIMARY_VIEWS = new Set(["input", "monitor", "chat"]);
   const SERIES_COLORS = ["#b8412a", "#2a6c66", "#996d14", "#38607d", "#6d4a7a"];
   const REFRESH_MS = 15000;
+  const MONITOR_REFRESH_MS = 5000;
 
   function readSessionJson(key) {
     try {
@@ -40,7 +43,7 @@
   }
 
   const state = {
-    view: "overview",
+    view: "input",
     apiKey: sessionStorage.getItem("hana.apiKey") || "",
     autoRefresh: false,
     selectedExperiment: null,
@@ -65,7 +68,9 @@
     activeConversationId: null,
     workflowBusy: false,
     trainingBusy: false,
+    lastAutomationError: readSessionJson("hana.lastAutomationError"),
     trainingPollTimer: null,
+    monitorPollTimer: null,
     lastData: null,
     loadSeq: 0,
     timer: null,
@@ -111,6 +116,12 @@
   }
   function modelName(v) { return v ? String(v).replace(/_/g, " ") : "—"; }
   function dash(v) { return v === null || v === undefined || v === "" ? "—" : String(v); }
+  function autoConfigSummary(config) {
+    if (!config || !config.enabled || !config.selected) return "";
+    const selected = Object.entries(config.selected).map(([key, value]) => `${key}=${value}`).join(" · ");
+    const overrides = Array.isArray(config.overrides) && config.overrides.length ? ` · override: ${config.overrides.join(", ")}` : "";
+    return `Auto Tune (${config.workload}): ${selected}${overrides}`;
+  }
 
   // ------------------------------------------------------------------
   // API client
@@ -307,8 +318,11 @@
 
   function renderChat(data) {
     const messages = state.chatMessages.length ? state.chatMessages : [{ id: "welcome", role: "assistant", content: "Xin chào! Đây là khu vực tra cứu báo cáo huấn luyện và đánh giá ML hiện có. Bộ não ngôn ngữ tự xây dựng của Hana chưa hoàn thành; không có mô hình bên ngoài đứng sau câu trả lời tại đây.", created_at: new Date().toISOString() }];
+    const instructionReady = data.language?.conversation_pipeline?.chat_ready === true && data.language?.latest_instruction?.available === true;
+    const instructionChat = `<section class="panel" style="margin-bottom:18px"><div class="panel-head"><h2>Hana AI · Chat với mô hình đã huấn luyện</h2><span class="tag ${instructionReady ? "tag-good" : "tag-warn"}">${instructionReady ? "Checkpoint sẵn sàng" : "Chưa có checkpoint được duyệt"}</span></div><p class="muted">Câu trả lời được sinh từ checkpoint Hana đã được phê duyệt. Nếu chưa có checkpoint phù hợp, khung chat sẽ khóa thay vì giả lập câu trả lời của mô hình.</p><div class="hana-chat-layout"><aside class="hana-chat-sidebar"><button class="btn btn-primary" id="instruction-chat-new" data-action="new-instruction-conversation" type="button" ${instructionReady ? "" : "disabled"}>＋ Cuộc trò chuyện mới</button><div id="instruction-chat-conversations"><p class="muted">Đang tải lịch sử…</p></div></aside><div class="hana-chat-main"><div id="instruction-chat-log" class="chat-feed" aria-live="polite"><div class="chat-empty">${instructionReady ? "Tạo cuộc trò chuyện mới hoặc chọn một cuộc trò chuyện đã lưu." : "Hana chưa có checkpoint hội thoại production. Cần hoàn tất pipeline dữ liệu, SFT và phê duyệt trước khi chat."}</div></div><form id="instruction-chat-form" class="chat-composer"><textarea id="instruction-chat-message" rows="2" maxlength="4000" placeholder="Nhắn tin với Hana…" required ${instructionReady ? "" : "disabled"}></textarea><button class="btn btn-primary" type="submit" ${instructionReady ? "" : "disabled"}>Gửi</button></form></div></div></section>`;
     return `<section class="chat-shell">
-      <div class="chat-topline"><div><span class="smart-input-kicker">HANA · MODEL REPORTS</span><h2>Trao đổi với kết quả mô hình</h2><p>Tra cứu các báo cáo huấn luyện/đánh giá đã lưu. Đây chưa phải chatbot LLM; Hana đang phát triển mô hình ngôn ngữ riêng từ trọng số khởi tạo mới.</p></div><div class="chat-top-actions"><span class="tag tag-warn">No external LLM</span><button class="btn btn-small btn-ghost" type="button" data-action="clear-chat">Xóa hội thoại</button></div></div>
+      ${instructionChat}
+      <div class="chat-topline"><div><span class="smart-input-kicker">HANA · TRAINING RESULTS</span><h2>Trao đổi với kết quả huấn luyện</h2><p>Hỏi về các báo cáo, metrics, checkpoint và lịch sử train. Phần trả lời báo cáo dùng dữ liệu thực đã lưu; phần Hana AI phía trên chỉ hoạt động khi có checkpoint hội thoại được duyệt.</p></div><div class="chat-top-actions"><span class="tag tag-accent">Report assistant</span><button class="btn btn-small btn-ghost" type="button" data-action="clear-chat">Xóa hội thoại</button></div></div>
       <div class="chat-feed" id="chat-feed" role="log" aria-live="polite">${messages.map(renderChatMessage).join("")}</div>
       <div class="chat-suggestions"><button type="button" class="chat-chip" data-chat-prompt="Tóm tắt lần huấn luyện gần nhất">Tóm tắt lần train gần nhất</button><button type="button" class="chat-chip" data-chat-prompt="Đánh giá chất lượng trên tập test">Đánh giá trên tập test</button><button type="button" class="chat-chip" data-chat-prompt="Giải thích các chỉ số và confusion matrix">Giải thích các chỉ số</button><button type="button" class="chat-chip" data-chat-prompt="Kiểm tra dấu hiệu overfitting từ lịch sử loss">Kiểm tra overfitting</button></div>
       <form class="chat-composer" id="results-chat-form"><textarea id="results-chat-input" rows="2" maxlength="1000" placeholder="Hỏi về accuracy, loss, F1, checkpoint, dataset…"></textarea><button class="btn btn-primary" type="submit">Gửi <span aria-hidden="true">↑</span></button></form>
@@ -418,12 +432,14 @@
     return `<section class="language-lab">
       <div class="section-intro"><span class="smart-input-kicker">HANA · TRAIN FROM RANDOM INITIALIZATION</span><h2>Mô hình ngôn ngữ tự xây dựng</h2><p>Huấn luyện trọng số mới trực tiếp bằng Rust. Không tải Qwen, GPT hay mô hình có sẵn.</p></div>
       <div class="notice notice-warn"><strong>Trạng thái chính xác:</strong> Bigram là baseline. Transformer là decoder-only nhiều block, dùng causal multi-head self-attention, BPE tiếng Việt, LayerNorm và FFN; trọng số được khởi tạo ngẫu nhiên. Bên dưới có thêm huấn luyện instruction chỉ tính loss trên câu trả lời của Hana. Đây vẫn là mô hình nhỏ thử nghiệm, chưa phải LLM quy mô lớn và chưa được chứng minh có khả năng trả lời tiếng Việt tốt.</div>
+      <section class="panel"><div class="panel-head"><h3>Auto Tune · Phần cứng hiện tại</h3><span class="tag tag-accent">${esc(data.hardware?.accelerator || "unknown").toUpperCase()}</span></div><dl class="def-grid"><div><dt>CPU host / hiệu lực</dt><dd>${fmtInt(data.hardware?.host_logical_cores)} / ${fmtInt(data.hardware?.logical_cores)}</dd></div><div><dt>Total RAM</dt><dd>${data.hardware?.total_memory_mb == null ? "Không đọc được" : `${fmtInt(data.hardware.total_memory_mb)} MB`}</dd></div><div><dt>Available RAM</dt><dd>${data.hardware?.available_memory_mb == null ? "Không đọc được" : `${fmtInt(data.hardware.available_memory_mb)} MB`}</dd></div><div><dt>Auto memory budget</dt><dd>${fmtInt(data.hardware?.memory_budget_mb)} MB</dd></div><div><dt>GPU inventory</dt><dd>${fmtInt((data.hardware?.gpu_devices || []).length)} · ${data.hardware?.gpu_backend_supported ? "backend khả dụng" : "chưa có GPU backend"}</dd></div><div><dt>Parallelism</dt><dd>${esc(data.hardware?.training_parallelism || "unknown")}</dd></div></dl><p class="panel-note">Auto Tune dùng preset thận trọng theo phần cứng và kích thước dữ liệu. Dù có phát hiện GPU, build hiện tại vẫn train CPU đơn luồng; đây không phải benchmark tối ưu hiệu năng.</p>${(data.auto?.policy || []).map((note) => `<p class="muted">• ${esc(note)}</p>`).join("")}</section>
       ${pipelineCard}
       <div class="grid grid-2 language-grid">
         <section class="panel"><div class="panel-head"><h3>1. Dữ liệu huấn luyện</h3><span class="tag tag-neutral">UTF-8 text</span></div>
           <form id="language-train-form" class="stack-form">
             <label class="field"><span>Corpus văn bản tiếng Việt / tiếng Anh</span><textarea id="language-corpus" rows="12" maxlength="1500000" placeholder="Dán nội dung tài liệu ở đây. Ngăn cách các tài liệu bằng một dòng trống. Ví dụ: Hana là hệ thống học máy..." required></textarea><small>Cần ít nhất 2 tài liệu không rỗng. Mỗi đoạn cách nhau bằng một dòng trống; Hana giữ riêng một phần tài liệu để validation.</small></label>
-            <div class="form-grid form-grid-2">
+            <label class="field"><span><input name="auto" type="checkbox" checked> Tự động chọn tham số theo phần cứng và corpus</span><small>Bỏ chọn để nhập cấu hình thủ công bên dưới.</small></label>
+            <div class="form-grid form-grid-2" data-auto-params>
               <label class="field"><span>Epochs</span><input name="epochs" type="number" min="1" max="500" value="30"></label>
               <label class="field"><span>Learning rate</span><input name="learning_rate" type="number" min="0.000001" max="1" step="0.001" value="0.05"></label>
               <label class="field"><span>Embedding size</span><input name="hidden_size" type="number" min="1" max="512" value="32"></label>
@@ -444,7 +460,8 @@
       <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>4. Huấn luyện Transformer decoder từ đầu</h3><span class="tag tag-accent">Causal attention · AdamW</span></div>
         <p class="muted">Dùng chính corpus ở mục 1. Tài liệu vẫn được chia train/validation theo seed; chỉ train được dùng để cập nhật trọng số. Bắt đầu bằng cấu hình nhỏ để kiểm thử trên CPU.</p>
         <form id="transformer-train-form" class="stack-form">
-          <div class="form-grid form-grid-2">
+          <label class="field"><span><input name="auto" type="checkbox" checked> Auto Tune theo phần cứng và số lượng văn bản</span><small>Bỏ chọn để dùng các tham số thủ công.</small></label>
+          <div class="form-grid form-grid-2" data-auto-params>
             <label class="field"><span>Epochs</span><input name="epochs" type="number" min="1" max="100" value="10"></label>
             <label class="field"><span>Learning rate</span><input name="learning_rate" type="number" min="0.00001" max="0.1" step="0.0001" value="0.001"></label>
             <label class="field"><span>d_model</span><input name="d_model" type="number" min="4" max="128" step="4" value="32"></label>
@@ -484,7 +501,8 @@
           <label class="field"><span>Dùng dataset đã nhập (ưu tiên) hoặc dán JSONL bên dưới</span><select id="instruction-dataset-select" name="dataset_id"><option value="">-- Chọn dataset đã nhập / dùng JSONL dán --</option>${instructionDatasets.map((dataset) => `<option value="${esc(dataset.dataset_id)}">${esc(dataset.source_filename)} · ${fmtInt(dataset.record_count)} bản ghi · ${esc(dataset.dataset_id)}</option>`).join("")}</select></label>
           <label class="field"><span>Split manifest đã lưu (tùy chọn)</span><select id="instruction-split-select" name="split_id"><option value="">-- Dùng split mặc định của SFT --</option>${availableSplits.map((split)=>`<option value="${esc(split.split_id)}" ${state.instructionSplitManifest && state.instructionSplitManifest.split_id===split.split_id?"selected":""}>${esc(split.source_filename)} · train ${fmtInt(split.train_count)} / val ${fmtInt(split.validation_count)} · seed ${split.seed} · ${esc(split.split_id)}</option>`).join("")}${state.instructionSplitManifest && !availableSplits.some((split)=>split.split_id===state.instructionSplitManifest.split_id)?`<option value="${esc(state.instructionSplitManifest.split_id)}" selected>Vừa tạo · ${esc(state.instructionSplitManifest.split_id)}</option>`:""}</select><small>Chỉ dùng split thuộc đúng dataset đã chọn; API sẽ kiểm tra dataset hash trước khi train.</small></label>
           <label class="field"><span>JSONL thủ công (tùy chọn nếu đã chọn dataset)</span><textarea id="instruction-jsonl" rows="7" maxlength="4500000" placeholder='{"instruction":"Bạn là ai?","response":"Tôi là Hana."}\n{"instruction":"AI là gì?","response":"AI là trí tuệ nhân tạo."}'></textarea><small>Chỉ dữ liệu người dùng cung cấp mới được dùng để huấn luyện; ví dụ chỉ minh họa schema.</small></label>
-          <div class="form-grid form-grid-2">
+          <label class="field"><span><input name="auto" type="checkbox" checked> Auto Tune cho SFT thử nghiệm</span><small>Chỉ chọn cấu hình; không thay đổi trạng thái experimental và không cho phép promote.</small></label>
+          <div class="form-grid form-grid-2" data-auto-params>
             <label class="field"><span>Epochs</span><input name="epochs" type="number" min="1" max="100" value="10"></label>
             <label class="field"><span>Learning rate</span><input name="learning_rate" type="number" min="0.00001" max="0.1" step="0.0001" value="0.001"></label>
             <label class="field"><span>d_model</span><input name="d_model" type="number" min="4" max="128" step="4" value="32"></label>
@@ -760,18 +778,18 @@
   // ------------------------------------------------------------------
   function renderInputData(data) {
     return `<section class="smart-input-shell" aria-labelledby="smart-input-title">
-      <div class="smart-input-heading"><span class="smart-input-kicker">HANA · SMART DATA INTAKE</span><h2 id="smart-input-title">Đưa dữ liệu của bạn vào Hana</h2><p>Một nơi tiếp nhận cho tệp dữ liệu hoặc nội dung bạn dán trực tiếp. Hana tự kiểm tra định dạng và gợi ý cách tiếp nhận.</p></div>
+      <div class="smart-input-heading"><span class="smart-input-kicker">HANA · SMART DATA INTAKE</span><h2 id="smart-input-title">Chỉ cần đưa dữ liệu vào</h2><p>Hana tự nhận diện định dạng, kiểm tra dữ liệu, chọn luồng xử lý phù hợp và đưa tác vụ vào theo dõi. Bạn không cần tự chọn model hay hyperparameter.</p></div>
       <form id="smart-input-form" class="smart-input-card" autocomplete="off">
         <input id="smart-input-files" name="files" type="file" multiple hidden accept=".csv,.png,.jpg,.jpeg,.webp,.bmp,.gif,.tif,.tiff,.txt,.md,.json,.jsonl,.wav,.mp3,.flac,.ogg,.m4a,.mp4,.mov,.mkv,.webm,.avi">
         <div class="smart-dropzone" id="smart-dropzone" role="button" tabindex="0" aria-label="Chọn hoặc kéo thả dữ liệu vào đây">
           <div class="smart-drop-icon" aria-hidden="true">＋</div><strong>Kéo thả dữ liệu vào đây</strong><span>hoặc <button class="smart-browse" type="button" id="smart-browse">chọn tệp từ thiết bị</button></span>
-          <small>CSV · hình ảnh · văn bản · âm thanh · video · tối đa 100 MiB mỗi tệp</small>
+          <small>CSV · JSON / JSONL · TXT / Markdown · PNG / JPEG / WEBP / BMP · WAV / MP3 / FLAC · MP4 / MOV / MKV · tối đa 100 MiB mỗi tệp</small>
         </div>
         <div class="smart-divider"><span>HOẶC DÁN NỘI DUNG</span></div>
         <label class="smart-paste-label" for="smart-input-text">Dán văn bản hoặc dữ liệu CSV</label>
         <textarea id="smart-input-text" name="content" rows="6" placeholder="Dán nội dung văn bản, JSON hoặc dữ liệu CSV tại đây…"></textarea>
         <div class="smart-input-footer"><div id="smart-detection" class="smart-detection" aria-live="polite">Chưa có dữ liệu · Hana đang chờ đầu vào</div><button class="btn btn-primary smart-submit" type="submit" id="smart-submit" disabled>Phân tích và tiếp nhận dữ liệu <span aria-hidden="true">→</span></button></div>
-        <p class="smart-privacy-note">Dữ liệu được gửi đến máy chủ Hana đang chạy trên máy của bạn. Tệp đa phương thức hiện được lưu ở trạng thái chờ xử lý; chỉ CSV có nhãn đúng cấu trúc mới đi vào luồng chuẩn bị dữ liệu huấn luyện.</p>
+        <p class="smart-privacy-note">Hana hiện tự chuẩn bị và huấn luyện CSV có cấu trúc f0…fN + target. Văn bản, JSON/JSONL, ảnh, âm thanh và video được nhận diện và lưu an toàn ở trạng thái chờ adapter xử lý chuyên biệt; không tự nhận là đã train khi backend chưa có pipeline tương ứng.</p>
       </form>
       <div id="smart-input-result" class="smart-result" aria-live="polite" hidden></div>
     </section>`;
@@ -1077,10 +1095,13 @@
       <form id="dataset-train-form" class="input-form" autocomplete="off">
         <label class="field"><span>Model name (optional)</span><input id="dataset-model-name" name="model_name" maxlength="64" placeholder="hana-classifier"></label>
         <label class="field"><span>Model family</span><select id="dataset-model" name="model_kind">${["softmax_regression","logistic_regression","decision_tree","random_forest","knn","svm","neural_network"].map((kind) => `<option value="${kind}">${kind}</option>`).join("")}</select></label>
+        <label class="field"><span><input name="auto" type="checkbox" checked> Hana tự chọn thông số theo phần cứng và dataset</span><small>Mặc định tự động; bỏ chọn chỉ khi muốn tự đặt hyperparameter.</small></label>
+        <div class="form-grid" data-auto-params>
         <label class="field"><span>Epochs</span><input name="epochs" type="number" min="1" max="100000" value="100"></label>
         <label class="field"><span>Learning rate</span><input name="learning_rate" type="number" min="0.000001" max="10" step="any" value="0.2"></label>
         <label class="field"><span>Batch size</span><input name="batch_size" type="number" min="1" max="1000000" value="64"></label>
         <label class="field"><span>Random seed</span><input name="seed" type="number" min="0" value="42"></label>
+        </div>
         <p class="form-hint">Current model implementations train locally on CPU. Optimizer/GPU options are not available in the current backend.</p>
         <div class="form-actions"><button class="btn btn-primary" type="submit"><span>Start training</span></button></div>
       </form></section>` : "";
@@ -1122,6 +1143,32 @@
     return parts.join("");
   }
 
+  function qualityAssessmentSummary(assessment) {
+    if (!assessment || typeof assessment !== "object") return "";
+    const findings = Array.isArray(assessment.findings) ? assessment.findings : [];
+    const repairs = Array.isArray(assessment.automatic_repairs_performed) ? assessment.automatic_repairs_performed : [];
+    const statusLabel = assessment.status === "clean" ? "Không phát hiện cảnh báo" : assessment.status === "blocked" ? "Dữ liệu bị chặn" : "Cần xem xét chất lượng";
+    const findingHtml = findings.length
+      ? `<ul>${findings.map((finding) => `<li><strong>${esc(finding.code || "quality")}</strong> · ${esc(finding.message || "")}<br><span class="muted">Đề xuất: ${esc(finding.recommended_action || "Kiểm tra dữ liệu nguồn.")}</span></li>`).join("")}</ul>`
+      : `<p class="muted">Không phát hiện vấn đề chất lượng theo các phép kiểm tra hiện có.</p>`;
+    const repairHtml = repairs.length ? `<p><strong>Đã xử lý theo cấu hình:</strong></p><ul>${repairs.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : "";
+    return `<section class="notice ${findings.length ? "notice-warn" : "notice-info"}" style="margin-top:12px"><strong>${esc(statusLabel)}</strong>${assessment.requires_human_review ? `<p>Hana đề nghị kiểm tra thủ công trước khi sử dụng kết quả cho mục đích quan trọng.</p>` : ""}${findingHtml}${repairHtml}</section>`;
+  }
+
+  function dataRepairSummary(report) {
+    if (!report || typeof report !== "object") return "";
+    const diagnostics = Array.isArray(report.diagnostics_preview) ? report.diagnostics_preview : [];
+    const preview = diagnostics.slice(0, 8).map((item) =>
+      `<li><strong>Dòng ${fmtInt(item.source_line || item.record_index)}${item.column ? ` · ${esc(item.column)}` : ""}</strong> · ${esc(item.issue_code)} <span class="muted">(${esc(item.repair_status)})</span><br><span class="muted">${esc(item.recommended_action || "")}</span></li>`
+    ).join("");
+    return `<section class="notice ${report.review_count ? "notice-warn" : "notice-info"}" style="margin-top:12px"><strong>Chẩn đoán và sửa dữ liệu</strong>${defGrid([
+      ["Dòng bị ảnh hưởng", fmtInt(report.affected_records)],
+      ["Phát hiện", fmtInt(report.findings_count)],
+      ["Sửa đã áp dụng", fmtInt(report.applied_count)],
+      ["Cần xem xét", fmtInt(report.review_count)],
+    ])}<p class="muted">Bản gốc được giữ nguyên. Bản đã chuẩn bị và manifest kiểm toán được lưu riêng trong workspace.</p>${preview ? `<details><summary>Xem nhanh chẩn đoán (${Math.min(diagnostics.length, 8)})</summary><ul>${preview}</ul></details>` : ""}${report.findings_count > diagnostics.length ? `<p class="muted">API chỉ hiển thị ${diagnostics.length} chẩn đoán đầu; toàn bộ báo cáo được lưu riêng.</p>` : ""}</section>`;
+  }
+
   function renderWorkflow(data) {
     const datasets = Array.isArray(data.uploaded_datasets) ? data.uploaded_datasets : [];
     const selectedId = state.uploadedDataset && state.uploadedDataset.dataset_id;
@@ -1135,10 +1182,13 @@
         <form id="workflow-form" class="input-form" autocomplete="off">
           <label class="field field-wide"><span>Dataset</span><select name="dataset_id">${options}</select></label>
           <label class="field"><span>Model family</span><select name="model_kind">${["random_forest","softmax_regression","neural_network","decision_tree","logistic_regression","svm","knn"].map((kind) => `<option value="${kind}" ${kind === "random_forest" ? "selected" : ""}>${kind}</option>`).join("")}</select></label>
+          <label class="field field-wide"><span><input name="auto" type="checkbox" checked> Auto Tune theo RAM, số dòng, số đặc trưng và model family</span><small>Bỏ chọn để dùng các tham số thủ công bên dưới. Model vẫn được lưu thành experiment riêng, không tự chuyển sang serving.</small></label>
+          <div class="form-grid" data-auto-params>
           <label class="field"><span>Epochs</span><input name="epochs" type="number" min="1" max="100000" value="100" required></label>
           <label class="field"><span>Learning rate</span><input name="learning_rate" type="number" min="0.000001" max="10" step="any" value="0.2" required></label>
           <label class="field"><span>Batch size</span><input name="batch_size" type="number" min="1" max="1000000" value="64" required></label>
           <label class="field"><span>Random seed</span><input name="seed" type="number" min="0" value="42" required></label>
+          </div>
           <label class="field field-wide"><span>Registry name (optional)</span><input name="model_name" maxlength="64" pattern="[A-Za-z0-9_-]+" placeholder="hana-experiment-01"><small>Nhập tên để tự đăng ký phiên bản sau khi train; không tự kích hoạt serving.</small></label>
           <div class="workflow-actions"><button class="btn btn-primary" type="submit" id="workflow-run-btn">Chạy toàn bộ quy trình <span aria-hidden="true">→</span></button><span class="muted">Tự động chạy train → test → lưu báo cáo. API hiện chưa stream tiến độ từng epoch.</span></div>
         </form>
@@ -1533,6 +1583,11 @@
     const dc = Object.assign({ epochs: 30, image_size: 16, hidden_size: 32, learning_rate: 0.01, batch_size: 16, seed: 42 }, defaults.classifier || {});
     const dv = Object.assign({ epochs: 25, image_size: 16, hidden_size: 48, latent_dim: 6, learning_rate: 0.01, beta: 0.02, batch_size: 16, seed: 42 }, defaults.vae || {});
     const dg = Object.assign({ samples_per_class: 2, scale: 4, seed: 42 }, defaults.generate || {});
+    const classifierAuto = data.auto_previews?.classifier?.selected || dc;
+    const vaeAuto = data.auto_previews?.vae?.selected || dv;
+    const hardware = data.hardware || {};
+    const datasetAuto = data.auto_previews?.dataset?.selected || dd;
+    const generateAuto = data.auto_previews?.generate?.selected || dg;
 
     const previewItems = [];
     const seenPerClass = {};
@@ -1633,18 +1688,15 @@
         <h2>Train &amp; tạo ảnh từ đầu</h2>
         <p>Tạo dataset PNG tổng hợp, huấn luyện classifier MLP và VAE nhỏ trên ảnh xám, rồi sinh ảnh mẫu thật dưới dạng PNG. Toàn bộ trọng số được khởi tạo và huấn luyện trong Rust; không gọi API AI bên ngoài.</p>
       </div>
+      <section class="panel auto-tune-overview"><div class="panel-head"><h3>Auto Tune đang bật · tự cấu hình theo máy và dataset</h3><span class="tag tag-good">Mặc định tự động</span></div><div class="image-metrics"><div><small>CPU logic</small><strong>${fmtInt(hardware.logical_cores)}</strong></div><div><small>Ngân sách RAM</small><strong>${fmtInt(hardware.memory_budget_mb)} MB</strong></div><div><small>Dataset</small><strong>${fmtInt(data.dataset?.image_count)} ảnh / ${fmtInt(data.dataset?.class_count)} class</strong></div><div><small>Backend</small><strong>${esc(hardware.accelerator || "CPU").toUpperCase()} · ${esc(hardware.training_parallelism || "unknown")}</strong></div></div><p class="panel-note">Hana tự chọn epochs, kích thước ảnh, hidden units, batch size, learning rate và các tham số phù hợp. Chỉ cần nhấn nút huấn luyện. Không cần nhập thông số. Cấu hình được lưu cùng báo cáo để kiểm tra lại.</p></section>
       <div class="notice notice-warn"><strong>Giới hạn đã biết</strong><ul class="image-limits">${limitations}</ul></div>
 
       <section class="panel">
         <div class="panel-head"><h3>1 · Dataset ảnh (tổng hợp + tải lên)</h3><span class="meta">PNG · JPEG · BMP · circle / square / cross hoặc class tùy chọn</span></div>
+        <div class="auto-config-preview"><strong>Thông số dataset do Hana tự tính</strong><span>${datasetAuto.per_class} ảnh/class · ${datasetAuto.image_size}px · seed ${datasetAuto.seed}</span><small>Tự cân đối theo RAM và giới hạn CPU của máy đang chạy Hana.</small></div>
         <form id="image-dataset-form" class="stack-form">
-          <div class="form-grid">
-            <label class="field"><span>Số ảnh mỗi class</span><input name="per_class" type="number" min="2" max="2000" value="${esc(dd.per_class)}" required></label>
-            <label class="field"><span>Kích thước ảnh nguồn (px)</span><input name="image_size" type="number" min="16" max="64" value="${esc(dd.image_size)}" required></label>
-            <label class="field"><span>Seed</span><input name="seed" type="number" min="0" value="${esc(dd.seed)}" required></label>
-            <label class="field"><span>Classes (phân tách bằng dấu phẩy)</span><input name="classes" value="${esc((dd.classes || []).join(","))}" required></label>
-          </div>
-          <button class="btn btn-primary" type="submit">Tạo dataset PNG tổng hợp</button>
+          <label class="field"><span>Classes cần tạo (phân tách bằng dấu phẩy)</span><input name="classes" value="${esc((dd.classes || []).join(","))}" required></label>
+          <input type="hidden" name="auto" value="true"><button class="btn btn-primary" type="submit">Tự cấu hình và tạo dataset PNG</button>
         </form>
         ${datasetBlock}
         ${uploadsBlock}
@@ -1653,16 +1705,9 @@
       <section class="panel image-section">
         <div class="panel-head"><h3>2 · Image classifier · MLP từ đầu</h3><span class="meta">softmax · mini-batch Adam · validation split</span></div>
         ${classifierBlock}
+        <div class="auto-config-preview"><strong>Cấu hình Hana dự kiến</strong><span>${classifierAuto.epochs} epochs · ${classifierAuto.image_size}px · hidden ${classifierAuto.hidden_size} · batch ${classifierAuto.batch_size} · LR ${classifierAuto.learning_rate}</span><small>Tự tính lại ngay khi dataset hoặc phần cứng thay đổi.</small></div>
         <form id="image-classifier-form" class="stack-form image-form">
-          <div class="form-grid">
-            <label class="field"><span>Epochs</span><input name="epochs" type="number" min="1" max="1000" value="${esc(dc.epochs)}" required></label>
-            <label class="field"><span>Kích thước ảnh xám (px)</span><input name="image_size" type="number" min="8" max="64" value="${esc(dc.image_size)}" required></label>
-            <label class="field"><span>Hidden units</span><input name="hidden_size" type="number" min="1" max="512" value="${esc(dc.hidden_size)}" required></label>
-            <label class="field"><span>Learning rate</span><input name="learning_rate" type="number" min="0.000001" max="1" step="any" value="${esc(dc.learning_rate)}" required></label>
-            <label class="field"><span>Batch size</span><input name="batch_size" type="number" min="1" max="4096" value="${esc(dc.batch_size)}" required></label>
-            <label class="field"><span>Seed</span><input name="seed" type="number" min="0" value="${esc(dc.seed)}" required></label>
-          </div>
-          <button class="btn btn-primary" type="submit">Huấn luyện image classifier</button>
+          <input type="hidden" name="auto" value="true"><button class="btn btn-primary" type="submit" ${data.job?.running ? "disabled" : ""}>Tự động cấu hình và huấn luyện classifier</button>
         </form>
         <form id="image-predict-upload-form" class="stack-form image-form">
           <div class="form-grid">
@@ -1678,31 +1723,18 @@
       <section class="panel image-section">
         <div class="panel-head"><h3>3 · Image VAE · sinh ảnh từ đầu</h3><span class="meta">encoder/decoder MLP · ELBO · latent N(0, I)</span></div>
         ${generatorBlock}
+        <div class="auto-config-preview"><strong>Cấu hình Hana dự kiến</strong><span>${vaeAuto.epochs} epochs · ${vaeAuto.image_size}px · hidden ${vaeAuto.hidden_size} · latent ${vaeAuto.latent_dim} · batch ${vaeAuto.batch_size} · LR ${vaeAuto.learning_rate} · β ${vaeAuto.beta}</span><small>Tự cân đối theo quy mô dữ liệu và ngân sách RAM.</small></div>
         <form id="image-vae-form" class="stack-form image-form">
-          <div class="form-grid">
-            <label class="field"><span>Epochs</span><input name="epochs" type="number" min="1" max="2000" value="${esc(dv.epochs)}" required></label>
-            <label class="field"><span>Kích thước ảnh xám (px)</span><input name="image_size" type="number" min="8" max="64" value="${esc(dv.image_size)}" required></label>
-            <label class="field"><span>Hidden units</span><input name="hidden_size" type="number" min="1" max="256" value="${esc(dv.hidden_size)}" required></label>
-            <label class="field"><span>Latent dim</span><input name="latent_dim" type="number" min="1" max="64" value="${esc(dv.latent_dim)}" required></label>
-            <label class="field"><span>Learning rate</span><input name="learning_rate" type="number" min="0.000001" max="0.1" step="any" value="${esc(dv.learning_rate)}" required></label>
-            <label class="field"><span>Beta (KL weight)</span><input name="beta" type="number" min="0" max="10" step="0.001" value="${esc(dv.beta)}" required></label>
-            <label class="field"><span>Batch size</span><input name="batch_size" type="number" min="1" max="4096" value="${esc(dv.batch_size)}" required></label>
-            <label class="field"><span>Seed</span><input name="seed" type="number" min="0" value="${esc(dv.seed)}" required></label>
-          </div>
-          <button class="btn btn-primary" type="submit">Huấn luyện VAE ảnh</button>
+          <input type="hidden" name="auto" value="true"><button class="btn btn-primary" type="submit" ${data.job?.running ? "disabled" : ""}>Tự động cấu hình và huấn luyện VAE</button>
         </form>
       </section>
 
       <section class="panel image-section">
         <div class="panel-head"><h3>4 · Sinh ảnh PNG từ VAE</h3><span class="meta">latent ~ N(0, I) · nearest-neighbor upscale</span></div>
+        <div class="auto-config-preview"><strong>Thông số sinh ảnh do Hana tự tính</strong><span>${generateAuto.samples_per_class} mẫu/class · scale ${generateAuto.scale} · seed ${generateAuto.seed}</span><small>Giữ mức sinh mẫu phù hợp với bộ nhớ và VAE hiện có.</small></div>
         <form id="image-generate-form" class="stack-form">
-          <div class="form-grid">
-            <label class="field"><span>Số mẫu mỗi class</span><input name="samples_per_class" type="number" min="1" max="64" value="${esc(dg.samples_per_class)}" required></label>
-            <label class="field"><span>Scale phóng ảnh</span><input name="scale" type="number" min="1" max="8" value="${esc(dg.scale)}" required></label>
-            <label class="field"><span>Seed</span><input name="seed" type="number" min="0" value="${esc(dg.seed)}" required></label>
-            <label class="field"><span>Classes (để trống = mọi class)</span><input name="classes" placeholder="circle,square"></label>
-          </div>
-          <button class="btn btn-primary" type="submit">Sinh ảnh PNG</button>
+          <label class="field"><span>Chỉ sinh một số class (để trống = tất cả)</span><input name="classes" placeholder="circle,square"></label>
+          <input type="hidden" name="auto" value="true"><button class="btn btn-primary" type="submit">Tự cấu hình và sinh ảnh PNG</button>
         </form>
         ${generatedBlock}
       </section>
@@ -1768,6 +1800,12 @@
         const [models, specs] = await Promise.all([api("/api/models"), api("/api/model-specs")]);
         return { models, specs };
       }
+      case "monitor": {
+        const [hardware, trainingStatus, training, language, images, experiments, nodes, assets] = await Promise.all([
+          api("/api/system/hardware"), api("/api/training/status"), api("/api/training"), api("/api/language"), api("/api/images"), api("/api/experiments"), api("/api/cluster/nodes"), api("/api/data/assets"),
+        ]);
+        return { hardware, trainingStatus, training: { ...training, status: trainingStatus }, language, images, nodes, assets, reports: experiments.reports || [] };
+      }
       case "datasets":
         return Promise.all([api("/api/datasets"), api("/api/data/assets")]).then(([datasets, assets]) => ({...datasets, assets}));
       case "corpus":
@@ -1805,10 +1843,10 @@
       case "workflow":
         return api("/api/datasets");
       case "chat": {
-        const [training, evaluation, experiments] = await Promise.all([
-          api("/api/training"), api("/api/evaluation"), api("/api/experiments"),
+        const [training, evaluation, experiments, language] = await Promise.all([
+          api("/api/training"), api("/api/evaluation"), api("/api/experiments"), api("/api/language"),
         ]);
-        return { training, evaluation, experiments };
+        return { training, evaluation, experiments, language };
       }
       default:
         throw new Error(`Unknown view: ${view}`);
@@ -1819,7 +1857,7 @@
     refreshBtn.classList.toggle("is-busy", busy);
     refreshBtn.disabled = busy;
     const label = refreshBtn.querySelector("span");
-    if (label) label.textContent = busy ? "Refreshing…" : "Refresh";
+    if (label) label.textContent = busy ? "Đang tải…" : "Làm mới";
   }
 
   function showBanner(html) {
@@ -1843,11 +1881,58 @@
     </div>`;
   }
 
+  function renderTrainingMonitor(data) {
+    const hw = data.hardware?.hardware || data.hardware || {};
+    const train = data.training || {};
+    const image = data.images || {};
+    const language = data.language || {};
+    const active = [];
+    if (train.status?.running) active.push("Tabular ML");
+    if (image.job?.running) active.push("Image Lab");
+    if (language.bigram_training || language.transformer_training || language.instruction_training || language.conversation_pipeline?.training_in_progress) active.push("Language / Transformer");
+    const classifier = image.classifier?.metadata;
+    const vae = image.vae?.metadata;
+    const latestTabular = train.train || train.training || null;
+    const latestTransformer = language.latest_transformer?.metadata || language.latest_transformer || null;
+    const autoWorkloads = (data.hardware?.auto?.workloads || []).map((name) => `<span class="monitor-chip">${esc(modelName(name))}</span>`).join("");
+    const stat = (label, value, hint = "") => `<div class="monitor-stat"><small>${esc(label)}</small><strong>${esc(value)}</strong>${hint ? `<span>${esc(hint)}</span>` : ""}</div>`;
+    const gpuRows = (hw.gpu_devices || []).map((gpu) => `<article class="monitor-job"><strong>${esc(gpu.name)}</strong><p>${esc(String(gpu.vendor || "unknown").toUpperCase())} · ${gpu.memory_total_mb == null ? "VRAM không đọc được" : `${fmtInt(gpu.memory_total_mb)} MB VRAM`}</p><small>Nguồn phát hiện: ${esc(gpu.detection_source || "system")}</small></article>`).join("");
+    const hardwareDetail = `<section class="panel"><div class="panel-head"><h3>Hardware Profiler · máy đang chạy Hana</h3><span class="tag ${hw.gpu_backend_supported ? "tag-good" : "tag-warn"}">${hw.gpu_backend_supported ? "GPU backend khả dụng" : "Backend train CPU"}</span></div><div class="monitor-stats">${stat("CPU host", hw.cpu_model || "Không đọc được", `${fmtInt(hw.host_logical_cores)} luồng host`)}${stat("CPU hiệu lực", `${fmtFloat(hw.cpu_limit_cores ?? hw.logical_cores, 2)} core`, hw.containerized ? "Đã áp dụng cgroup quota" : "Theo máy host")}${stat("RAM khả dụng", hw.available_memory_mb == null ? "—" : `${fmtInt(hw.available_memory_mb)} MB`)}${stat("Ngân sách Auto Tune", `${fmtInt(hw.memory_budget_mb)} MB`, "Giới hạn an toàn")}${stat("GPU phát hiện", fmtInt((hw.gpu_devices || []).length), hw.gpu_memory_total_mb == null ? "VRAM chưa đọc được" : `${fmtInt(hw.gpu_memory_total_mb)} MB VRAM tối đa`)}</div><div class="monitor-job-grid">${gpuRows || `<article class="monitor-job"><strong>Không phát hiện GPU</strong><p>Auto Tune vẫn tự tính cấu hình phù hợp CPU/RAM.</p></article>`}</div><p class="panel-note">${hw.gpu_available ? "GPU phần cứng đã được phát hiện nhưng backend train GPU chưa được tích hợp; mọi tác vụ vẫn chạy CPU." : "Không có GPU được phát hiện."} ${esc(hw.training_parallelism || "single_threaded")}. Profile được tính lại trên từng máy/instance và có xét giới hạn container.</p></section>`;
+    const nodeData = data.nodes || {};
+    const nodeRows = (nodeData.nodes || []).map((node) => {
+      const nodeHw = node.hardware || {};
+      const online = node.connection_state === "online";
+      return `<article class="monitor-job"><div class="monitor-job-head"><strong>${esc(node.name || node.node_id)}</strong><span class="tag ${online ? "tag-good" : "tag-warn"}">${online ? esc(node.status || "online") : "Offline"}</span></div><p>${esc(node.node_id)} · ${esc(nodeHw.os || "OS?")} / ${esc(nodeHw.arch || "arch?")}</p><div class="monitor-chip-list"><span class="monitor-chip">CPU ${fmtInt(nodeHw.logical_cores)} core</span><span class="monitor-chip">RAM ${nodeHw.available_memory_mb == null ? "—" : `${fmtInt(nodeHw.available_memory_mb)} MB`}</span><span class="monitor-chip">GPU ${fmtInt((nodeHw.gpu_devices || []).length)}</span><span class="monitor-chip">${nodeHw.gpu_backend_supported ? "GPU backend" : "CPU backend"}</span></div><small>Heartbeat ${fmtInt(node.heartbeat_age_seconds)} giây trước · Agent ${esc(node.agent_version || "?")} · Protocol ${fmtInt(node.protocol_version)}</small>${node.current_job_id ? `<small>Job: ${esc(node.current_job_id)}</small>` : ""}</article>`;
+    }).join("");
+    const nodePanel = `<section class="panel"><div class="panel-head"><h3>Node Fleet · các máy đã đăng ký</h3><span class="tag ${nodeData.online_count ? "tag-good" : "tag-warn"}">${fmtInt(nodeData.online_count)} online / ${fmtInt(nodeData.node_count)} tổng</span></div><div class="monitor-job-grid">${nodeRows || `<article class="monitor-job"><strong>Chưa có worker node</strong><p>Registry đã sẵn sàng nhận đăng ký có xác thực. Cần cấu hình HANA_NODE_TOKEN và cài Node Agent tương thích trên máy worker.</p></article>`}</div><p class="panel-note">Heartbeat timeout: ${fmtInt(nodeData.heartbeat_timeout_seconds)} giây · Protocol ${fmtInt(nodeData.protocol_version)} · ${nodeData.registration_enabled ? "Đã bật xác thực đăng ký node" : "Chưa cấu hình HANA_NODE_TOKEN"}. ${nodeData.dispatch_enabled ? "Job dispatch đã bật." : "Chưa phân phối job từ xa: hiện chỉ quản lý node và xem trước tài nguyên, chưa có worker execution/lease/artifact transport."}</p></section>`;
+    const previewDetail = (data.hardware?.auto?.image_previews || []).filter((item) => item.selected).map((item) => `<article class="monitor-job"><strong>${esc(modelName(item.workload))}</strong><p>${esc(Object.entries(item.selected).map(([key, value]) => `${key}: ${value}`).join(" · "))}</p></article>`).join("");
+    const jobCard = (name, running, description) => `<article class="monitor-job"><div class="monitor-job-head"><strong>${esc(name)}</strong><span class="tag ${running ? "tag-warn" : "tag-good"}">${running ? "Đang chạy" : "Không chạy"}</span></div><p>${esc(description)}</p></article>`;
+    const rawAssets = data.assets?.assets || [];
+    const rawAssetRows = rawAssets.slice(-12).reverse().map((asset) => ({cells:cells([asset.source_filename || asset.asset_id, asset.modality, asset.status || "stored_unprocessed", fmtInt(asset.size_bytes)])}));
+    const assetQueuePanel = `<section class="panel"><div class="panel-head"><h3>Dữ liệu đang chờ pipeline chuyên biệt</h3><span class="meta">${fmtInt(rawAssets.length)} tệp</span></div><p class="panel-note">Tệp được tiếp nhận nhưng chưa có bộ giải mã/huấn luyện tương ứng sẽ ở trạng thái chờ. Hana không tự gán nhãn hoặc tuyên bố đã train khi chưa xử lý được dữ liệu.</p>${rawAssetRows.length ? table([{label:"Tệp"},{label:"Loại"},{label:"Trạng thái"},{label:"Bytes",num:true}], rawAssetRows) : emptyState("Chưa có dữ liệu chờ", "Tệp mới sẽ xuất hiện tại đây sau khi tiếp nhận.")}</section>`;
+    const lastFailure = state.lastAutomationError;
+    const failurePanel = lastFailure ? `<section class="panel"><div class="panel-head"><h3>Lần xử lý cần chú ý</h3><span class="tag tag-warn">${esc(lastFailure.stage || "failed")}</span></div><p>${esc(lastFailure.message || "Tác vụ chưa hoàn tất.")}</p><small>${esc(lastFailure.dataset_id || "")} · ${esc(lastFailure.at || "")}</small><p class="panel-note">Hana không tự lặp vô hạn. Lỗi dữ liệu cần sửa ở nguồn; lỗi tạm thời chỉ được thử lại trong giới hạn an toàn.</p></section>` : "";
+    const trainingJobs = Array.isArray(train.status?.jobs) ? train.status.jobs : [];
+    const trainingJobRows = trainingJobs.slice(0, 8).map((job) => ({cells:cells([
+      {html:`<strong>${esc(job.dataset_id || "Dataset")}</strong><small class="muted mono">${esc(job.request_id || "")}</small>`},
+      {html:`<span class="tag ${job.status === "succeeded" ? "tag-good" : job.status === "failed" ? "tag-warn" : "tag-accent"}">${esc(job.status || "unknown")}</span>`},
+      esc(job.stage || "—"), fmtInt(job.attempt_count), fmtInt(job.retry_count),
+      esc(job.failure_classification || "—"), fmtTimeShort(job.updated_at),
+    ])}));
+    const trainingHistoryPanel = `<section class="panel"><div class="panel-head"><h3>Lịch sử job huấn luyện</h3><span class="meta">${fmtInt(trainingJobs.length)} bản ghi gần nhất</span></div>${trainingJobRows.length ? table([{label:"Dataset"},{label:"Trạng thái"},{label:"Giai đoạn"},{label:"Lần chạy",num:true},{label:"Retry",num:true},{label:"Phân loại lỗi"},{label:"Cập nhật"}],trainingJobRows) : emptyState("Chưa có job được lưu","Job tabular mới sẽ ghi trạng thái bền vững vào workspace.")}<p class="panel-note">${train.status?.recovery_policy?.automatic_retry ? "Retry tự động được bật theo policy." : "Không tự retry lỗi training chưa phân loại. Retry count hiện tại bằng 0; checkpoint resume chưa được hỗ trợ bởi trainer tabular."}</p></section>`;
+    return `<section class="monitor-shell"><div class="section-intro"><span class="smart-input-kicker">HANA · MODEL OPERATIONS</span><h2>Hana tự xử lý · bạn chỉ cần theo dõi</h2><p>Theo dõi tập trung tài nguyên, tác vụ, worker và kết quả. Auto Tune chọn cấu hình theo phần cứng và dữ liệu; checkpoint đang phục vụ không bị thay thế tự động.</p></div>${hardwareDetail}${nodePanel}${failurePanel}
+      <section class="panel monitor-active"><div class="panel-head"><h3>Trạng thái xử lý</h3><span class="tag ${active.length ? "tag-warn" : "tag-good"}">${active.length ? `${active.length} tác vụ đang chạy` : "Không có tác vụ chạy"}</span></div><div class="monitor-job-grid">${jobCard("Tabular ML", !!train.status?.running, train.status?.message || "Huấn luyện dữ liệu bảng")}${jobCard("Image Classifier & VAE", !!image.job?.running, "Xử lý ảnh theo pipeline hiện có")}${jobCard("Language / Transformer", !!(language.bigram_training || language.transformer_training || language.instruction_training), "Huấn luyện ngôn ngữ theo corpus đã chuẩn bị")}</div></section>
+      ${trainingHistoryPanel}
+      <section class="panel"><div class="panel-head"><h3>Kết quả gần nhất đã ghi nhận</h3><span class="meta">Không suy diễn khi thiếu báo cáo</span></div><div class="monitor-job-grid"><article class="monitor-job"><strong>Image Classifier</strong><p>${classifier ? `Val accuracy ${fmtPct(classifier.best_val_accuracy)} · best epoch ${dash(classifier.best_epoch)}` : "Chưa có checkpoint classifier."}</p><small>${esc(image.classifier?.auto_config?.workload ? "Có Auto Tune report" : "Chưa có Auto Tune report")}</small></article><article class="monitor-job"><strong>Image VAE</strong><p>${vae ? `Val reconstruction MSE ${fmtFloat(vae.final_val_mse, 5)} · epochs ${dash(vae.epochs_run)}` : "Chưa có checkpoint VAE."}</p><small>${esc(image.vae?.auto_config?.workload ? "Có Auto Tune report" : "Chưa có Auto Tune report")}</small></article><article class="monitor-job"><strong>Tabular ML</strong><p>${latestTabular ? `Validation accuracy ${fmtPct(latestTabular.val_accuracy)} · best epoch ${dash(latestTabular.best_epoch)}` : "Chưa có báo cáo train tabular."}</p></article><article class="monitor-job"><strong>Transformer</strong><p>${latestTransformer ? `Checkpoint: ${dash(latestTransformer.model_id || latestTransformer.checkpoint || "đã có")}` : "Chưa có checkpoint Transformer."}</p></article></div></section>
+      ${assetQueuePanel}<section class="panel"><div class="panel-head"><h3>Phạm vi tự động hóa</h3><span class="tag tag-good">Hardware-aware Auto Tune</span></div><div class="monitor-chip-list">${autoWorkloads || "Auto Tune đang tải cấu hình."}</div><div class="monitor-job-grid">${previewDetail || "<p class='panel-note'>Chưa có bản xem trước thông số.</p>"}</div><p class="panel-note">Auto Tune hiện là heuristic có giới hạn, không phải tối ưu toàn cục. Định dạng chưa có adapter sẽ được lưu chờ xử lý, không tạo metrics giả hoặc tự train sai mô hình.</p></section></section>`;
+  }
+
   function renderCurrent(data) {
     switch (state.view) {
       case "overview": return renderOverview(data);
       case "input": return renderInputData(data);
       case "builder": return renderBuilder(data);
+      case "monitor": return renderTrainingMonitor(data);
       case "datasets": return renderDatasets(data);
       case "corpus": return renderCorpus(data);
       case "knowledge": return renderKnowledge(data);
@@ -1862,6 +1947,16 @@
       case "chat": return renderChat(data);
       default: return "";
     }
+  }
+
+  function syncAutoParameterVisibility(root = mainEl) {
+    root.querySelectorAll("form").forEach((form) => {
+      const auto = form.querySelector('input[name="auto"]');
+      if (!auto) return;
+      form.querySelectorAll("[data-auto-params]").forEach((group) => {
+        group.hidden = auto.checked;
+      });
+    });
   }
 
   async function loadView(view, { silent = false } = {}) {
@@ -1889,7 +1984,8 @@
         }
       }
       mainEl.innerHTML = renderCurrent(data);
-      if (view === "language") refreshInstructionConversations();
+      syncAutoParameterVisibility(mainEl);
+      if (view === "language" || view === "chat") refreshInstructionConversations();
       if (view === "images") hydrateImagePreviews();
       showBanner("");
       const now = new Date();
@@ -1911,6 +2007,7 @@
   }
 
   function switchView(view) {
+    if (!PRIMARY_VIEWS.has(view)) view = "input";
     if (!VIEW_META[view]) return;
     state.view = view;
     const meta = VIEW_META[view];
@@ -1924,6 +2021,13 @@
       else btn.removeAttribute("aria-current");
     });
     if (location.hash !== `#${view}`) history.replaceState(null, "", `#${view}`);
+    clearInterval(state.monitorPollTimer);
+    state.monitorPollTimer = null;
+    if (view === "monitor") {
+      state.monitorPollTimer = setInterval(() => {
+        if (!document.hidden && !refreshBtn.disabled) loadView("monitor", { silent: true });
+      }, MONITOR_REFRESH_MS);
+    }
     loadView(view);
     mainEl.focus({ preventScroll: true });
   }
@@ -2128,13 +2232,11 @@
       button.textContent = "Đang huấn luyện Transformer…";
       try {
         const result = await api("/api/language/transformer/train", {method:"POST",body:{
-          export_id: state.corpusExport.export_id,
-          epochs: 10, learning_rate: 0.001, d_model: 32, n_heads: 4,
-          n_layers: 1, max_seq_len: 64, ff_hidden_size: 128, max_vocab: 4000, seed: 42
+          export_id: state.corpusExport.export_id, auto: true
         }});
         state.corpusExport.pretrained_model_id = result.model_id;
         const test = result.test_evaluation;
-        toast(`Đã pretrain ${result.model_id}. Test loss: ${fmtFloat(test && test.loss, 4)} · perplexity: ${fmtFloat(test && test.perplexity, 3)}.`, false);
+        toast(`Đã pretrain ${result.model_id}. Test loss: ${fmtFloat(test && test.loss, 4)} · perplexity: ${fmtFloat(test && test.perplexity, 3)}. ${autoConfigSummary(result.auto_config)}`, false);
         mainEl.innerHTML = renderCorpus(state.lastData || {});
       } catch (err) { toast(err.message || "Không thể huấn luyện từ corpus export.", true); }
       finally { button.disabled = false; button.textContent = "Huấn luyện Transformer từ đầu"; }
@@ -2144,11 +2246,11 @@
       button.disabled = true;
       button.textContent = "Đang instruction fine-tuning…";
       try {
-        const body = {export_id:state.corpusExport.export_id,epochs:3,learning_rate:0.0003,seed:42};
+        const body = {export_id:state.corpusExport.export_id,auto:true};
         if (state.corpusExport.pretrained_model_id) body.base_model_id = state.corpusExport.pretrained_model_id;
         const result = await api("/api/language/transformer/chat/train-from-export", {method:"POST",body});
         const test = result.test_evaluation;
-        toast(`Đã tạo candidate ${result.model_id}; chưa được đưa vào Chat. Test loss: ${fmtFloat(test && test.loss, 4)} · perplexity: ${fmtFloat(test && test.perplexity, 3)}. Kiểm tra lịch sử SFT để duyệt thủ công.`, false);
+        toast(`Đã tạo candidate ${result.model_id}; chưa được đưa vào Chat. Test loss: ${fmtFloat(test && test.loss, 4)} · perplexity: ${fmtFloat(test && test.perplexity, 3)}. ${autoConfigSummary(result.auto_config)} Kiểm tra lịch sử SFT để duyệt thủ công.`, false);
       } catch (err) { toast(err.message || "Không thể instruction fine-tuning từ SFT export.", true); }
       finally { button.disabled = false; button.textContent = "Instruction fine-tuning từ checkpoint"; }
     } else if (action === "promote-instruction-candidate") {
@@ -2425,6 +2527,10 @@
   }
 
   document.addEventListener("change", (event) => {
+    if (event.target.matches('input[name="auto"]')) {
+      const form = event.target.closest("form");
+      if (form) syncAutoParameterVisibility(form);
+    }
     if (event.target.matches("#smart-input-files")) {
       if (event.target.files.length) $("#smart-input-text").value = "";
       smartRefreshPreview();
@@ -2466,9 +2572,7 @@
       event.preventDefault();
       const values = new FormData(imageDatasetForm);
       const body = {
-        per_class: Number(values.get("per_class")),
-        image_size: Number(values.get("image_size")),
-        seed: Number(values.get("seed")),
+        auto: true,
         classes: String(values.get("classes") || "").split(",").map((item) => item.trim()).filter(Boolean),
       };
       await runImageAction(imageDatasetForm, "Đang tạo dataset…", async () => {
@@ -2483,15 +2587,7 @@
     const imageClassifierForm = event.target.closest("#image-classifier-form");
     if (imageClassifierForm) {
       event.preventDefault();
-      const values = new FormData(imageClassifierForm);
-      const body = {
-        epochs: Number(values.get("epochs")),
-        image_size: Number(values.get("image_size")),
-        hidden_size: Number(values.get("hidden_size")),
-        learning_rate: Number(values.get("learning_rate")),
-        batch_size: Number(values.get("batch_size")),
-        seed: Number(values.get("seed")),
-      };
+      const body = { auto: true };
       await runImageAction(imageClassifierForm, "Đang huấn luyện classifier…", async () => {
         const result = await api("/api/images/classifier/train", { method: "POST", body });
         state.imagePrediction = null;
@@ -2505,17 +2601,7 @@
     const imageVaeForm = event.target.closest("#image-vae-form");
     if (imageVaeForm) {
       event.preventDefault();
-      const values = new FormData(imageVaeForm);
-      const body = {
-        epochs: Number(values.get("epochs")),
-        image_size: Number(values.get("image_size")),
-        hidden_size: Number(values.get("hidden_size")),
-        latent_dim: Number(values.get("latent_dim")),
-        learning_rate: Number(values.get("learning_rate")),
-        beta: Number(values.get("beta")),
-        batch_size: Number(values.get("batch_size")),
-        seed: Number(values.get("seed")),
-      };
+      const body = { auto: true };
       await runImageAction(imageVaeForm, "Đang huấn luyện VAE…", async () => {
         const result = await api("/api/images/vae/train", { method: "POST", body });
         await refreshImageLab();
@@ -2529,11 +2615,7 @@
     if (imageGenerateForm) {
       event.preventDefault();
       const values = new FormData(imageGenerateForm);
-      const body = {
-        samples_per_class: Number(values.get("samples_per_class")),
-        scale: Number(values.get("scale")),
-        seed: Number(values.get("seed")),
-      };
+      const body = { auto: true };
       const classes = String(values.get("classes") || "").split(",").map((item) => item.trim()).filter(Boolean);
       if (classes.length) body.classes = classes;
       await runImageAction(imageGenerateForm, "Đang sinh ảnh…", async () => {
@@ -2789,6 +2871,7 @@
       const corpus = $("#language-corpus").value.trim();
       if (!corpus) { toast("Hãy nhập corpus văn bản trước khi huấn luyện.", true); return; }
       const values = new FormData(languageTrainForm);
+      const auto = values.get("auto") === "on";
       const documents = corpus.split(/\n\s*\n/).map((text) => text.trim()).filter(Boolean);
       if (documents.length < 2) { toast("Cần ít nhất 2 tài liệu; hãy ngăn cách chúng bằng một dòng trống để Hana giữ riêng validation.", true); return; }
       const button = languageTrainForm.querySelector("button[type=submit]");
@@ -2797,16 +2880,19 @@
       try {
         const result = await api("/api/language/train", { method: "POST", body: {
           documents,
-          epochs: Number(values.get("epochs")),
-          learning_rate: Number(values.get("learning_rate")),
-          hidden_size: Number(values.get("hidden_size")),
-          max_vocab: Number(values.get("max_vocab")),
-          seed: Number(values.get("seed")),
+          auto,
+          ...(!auto ? {
+            epochs: Number(values.get("epochs")),
+            learning_rate: Number(values.get("learning_rate")),
+            hidden_size: Number(values.get("hidden_size")),
+            max_vocab: Number(values.get("max_vocab")),
+            seed: Number(values.get("seed")),
+          } : {}),
         } });
         const first = result.report.history[0]?.mean_loss;
         const last = result.report.history[result.report.history.length - 1]?.mean_loss;
         const validation = result.report.history[result.report.history.length - 1]?.validation_loss;
-        toast(`Đã huấn luyện ${result.model_id}. Train loss ${fmtFloat(first, 4)} → ${fmtFloat(last, 4)} · validation loss ${fmtFloat(validation, 4)}.`);
+        toast(`Đã huấn luyện ${result.model_id}. Train loss ${fmtFloat(first, 4)} → ${fmtFloat(last, 4)} · validation loss ${fmtFloat(validation, 4)}. ${autoConfigSummary(result.auto_config)}`);
         await loadView("language");
       } catch (err) {
         toast(err.message || "Language model training failed", true);
@@ -2825,15 +2911,16 @@
       const documents = corpus.split(/\n\s*\n/).map((text) => text.trim()).filter(Boolean);
       if (documents.length < 2) { toast("Cần ít nhất 2 tài liệu; hãy ngăn cách chúng bằng một dòng trống.", true); return; }
       const values = new FormData(transformerTrainForm);
-      const body = Object.fromEntries(["epochs", "learning_rate", "d_model", "n_heads", "n_layers", "max_seq_len", "ff_hidden_size", "max_vocab", "seed"].map((key) => [key, Number(values.get(key))]));
-      if (body.d_model % body.n_heads !== 0) { toast("d_model phải chia hết cho số attention heads.", true); return; }
+      const auto = values.get("auto") === "on";
+      const body = auto ? {auto:true} : Object.fromEntries(["epochs", "learning_rate", "d_model", "n_heads", "n_layers", "max_seq_len", "ff_hidden_size", "max_vocab", "seed"].map((key) => [key, Number(values.get(key))]));
+      if (!auto && body.d_model % body.n_heads !== 0) { toast("d_model phải chia hết cho số attention heads.", true); return; }
       const button = transformerTrainForm.querySelector("button[type=submit]");
       button.disabled = true;
       button.querySelector("span").textContent = "Đang train Transformer · backprop + AdamW…";
       try {
         const result = await api("/api/language/transformer/train", { method: "POST", body: { ...body, documents } });
         const last = result.report.history[result.report.history.length - 1];
-        toast(`Đã train Transformer ${result.model_id}. Validation loss: ${fmtFloat(last?.validation_loss, 4)} · ${fmtInt(result.report.parameter_count)} tham số.`);
+        toast(`Đã train Transformer ${result.model_id}. Validation loss: ${fmtFloat(last?.validation_loss, 4)} · ${fmtInt(result.report.parameter_count)} tham số. ${autoConfigSummary(result.auto_config)}`);
         await loadView("language");
       } catch (err) {
         toast(err.message || "Transformer training failed", true);
@@ -2886,8 +2973,9 @@
         if (invalid >= 0) { toast(`Bản ghi ${invalid + 1} cần instruction và response dạng chuỗi; input là tùy chọn.`, true); return; }
       }
       const values = new FormData(instructionTrainForm);
-      const body = Object.fromEntries(["epochs", "learning_rate", "d_model", "n_heads", "n_layers", "max_seq_len", "ff_hidden_size", "max_vocab", "seed"].map((key) => [key, Number(values.get(key))]));
-      if (body.d_model % body.n_heads !== 0) { toast("d_model phải chia hết cho số attention heads.", true); return; }
+      const auto = values.get("auto") === "on";
+      const body = auto ? {auto:true} : Object.fromEntries(["epochs", "learning_rate", "d_model", "n_heads", "n_layers", "max_seq_len", "ff_hidden_size", "max_vocab", "seed"].map((key) => [key, Number(values.get(key))]));
+      if (!auto && body.d_model % body.n_heads !== 0) { toast("d_model phải chia hết cho số attention heads.", true); return; }
       const splitId = $("#instruction-split-select").value || null;
       if (splitId) {
         const selectedSplit = availableSplits.find((split) => split.split_id === splitId) || state.instructionSplitManifest;
@@ -2899,7 +2987,7 @@
       try {
         const result = await api("/api/language/transformer/chat/train", { method: "POST", body: { ...body, ...(datasetId ? { dataset_id: datasetId, ...(splitId ? {split_id:splitId} : {}) } : { records }) } });
         const last = result.report.history[result.report.history.length - 1];
-        toast(`Đã tạo instruction model ${result.model_id}. Assistant targets: ${fmtInt(result.report.training_examples)} · validation loss: ${fmtFloat(last?.validation_loss, 4)}.`);
+        toast(`Đã tạo instruction model ${result.model_id}. Assistant targets: ${fmtInt(result.report.training_examples)} · validation loss: ${fmtFloat(last?.validation_loss, 4)}. ${autoConfigSummary(result.auto_config)}`);
         await loadView("language");
       } catch (err) {
         toast(err.message || "Instruction training failed", true);
@@ -3010,6 +3098,7 @@
       if (state.workflowBusy) return;
       const values = new FormData(workflowForm);
       const datasetId = String(values.get("dataset_id") || "");
+      const workflowRequestId = `ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const dataset = (state.lastData && state.lastData.uploaded_datasets || []).find((item) => item.dataset_id === datasetId);
       if (!dataset) { toast("Dataset không còn tồn tại. Hãy tải lại danh sách.", true); return; }
       const button = $("#workflow-run-btn");
@@ -3027,17 +3116,21 @@
           method: "POST",
           body: {
             dataset_id: datasetId,
+            request_id: workflowRequestId,
             model_kind: String(values.get("model_kind")),
             model_name: String(values.get("model_name") || "").trim() || null,
-            epochs: Number(values.get("epochs")),
-            learning_rate: Number(values.get("learning_rate")),
-            batch_size: Number(values.get("batch_size")),
-            seed: Number(values.get("seed")),
+            auto: values.get("auto") === "on",
+            ...(values.get("auto") === "on" ? {} : {
+              epochs: Number(values.get("epochs")),
+              learning_rate: Number(values.get("learning_rate")),
+              batch_size: Number(values.get("batch_size")),
+              seed: Number(values.get("seed")),
+            }),
           },
         });
         state.trainingResult = trained;
         writeSessionJson("hana.trainingResult", trained);
-        appendChatMessage("assistant", "Huấn luyện đã hoàn tất. Đây là các chỉ số validation và checkpoint vừa tạo.", "training", trained);
+        appendChatMessage("assistant", `Huấn luyện đã hoàn tất. ${autoConfigSummary(trained.auto_config)} Đây là các chỉ số validation và checkpoint vừa tạo.`, "training", trained);
         workflowStep = 3;
         setWorkflowProgress(3, "running", "Đã lưu checkpoint riêng. Đang đánh giá trên tập test độc lập.");
         button.textContent = "Bước 3/4 · Đang đánh giá…";
@@ -3087,6 +3180,7 @@
           const kind = smartModality(files[0]);
           if (kind === "csv") {
             const file = files[0];
+            const trainingRequestId = `ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
             if (file.size > 10 * 1024 * 1024) throw new Error("CSV vượt giới hạn 10 MiB.");
             const info = smartCsvInfo(await file.text());
             if (!info.valid) throw new Error(info.reason);
@@ -3098,7 +3192,34 @@
             state.uploadedDataset = result; state.trainingResult = null;
             writeSessionJson("hana.uploadedDataset", result); removeSessionValue("hana.trainingResult");
             $("#smart-input-result").hidden = false;
-            $("#smart-input-result").innerHTML = `<strong>CSV đã được kiểm tra và chuẩn bị thành công.</strong><p>${fmtInt(info.rows)} dòng · ${info.n_features} đặc trưng · ${info.n_classes} lớp. Dataset mới: <code>${esc(result.version || result.dataset_id)}</code>.</p><p>Mở mục Datasets để xem chi tiết. Tệp gốc và checkpoint cũ không bị ghi đè.</p>`;
+            $("#smart-input-result").innerHTML = `<strong>Dữ liệu đã được chuẩn bị · Hana bắt đầu huấn luyện tự động.</strong><p>${fmtInt(info.rows)} dòng · ${info.n_features} đặc trưng · ${info.n_classes} lớp. Dataset: <code>${esc(result.version || result.dataset_id)}</code>.</p><p>Cấu hình được chọn theo phần cứng; checkpoint đang phục vụ không bị ghi đè.</p>${qualityAssessmentSummary(result.quality_assessment)}${dataRepairSummary(result.data_repair)}`;
+            switchView("monitor");
+            try {
+              let trained;
+              for (let attempt = 0; attempt < 2; attempt += 1) {
+                try {
+                  trained = await api("/api/training/run", { method: "POST", body: { dataset_id: result.dataset_id, request_id: trainingRequestId, auto: true } });
+                  break;
+                } catch (trainError) {
+                  if (attempt === 0 && [429, 503].includes(trainError.status)) {
+                    toast("Máy chủ đang bận tạm thời. Hana sẽ thử lại một lần sau 2 giây.");
+                    await new Promise((resolve) => setTimeout(resolve, 2000));
+                    continue;
+                  }
+                  throw trainError;
+                }
+              }
+              state.lastAutomationError = null;
+              removeSessionValue("hana.lastAutomationError");
+              state.trainingResult = { report: trained.report || null, checkpoint: trained.checkpoint || trained.report?.checkpoint || null, evaluation: null };
+              writeSessionJson("hana.trainingResult", state.trainingResult);
+              toast(`Hana đã hoàn tất huấn luyện dataset ${result.dataset_id}.`);
+            } catch (trainError) {
+              state.lastAutomationError = { stage: "training_failed", dataset_id: result.dataset_id, message: trainError.message || "Không thể hoàn tất training.", at: new Date().toLocaleString() };
+              writeSessionJson("hana.lastAutomationError", state.lastAutomationError);
+              toast(`Huấn luyện chưa hoàn tất: ${trainError.message}. Xem nguyên nhân tại trang theo dõi.`, true);
+            }
+            await loadView("monitor", { silent: true });
           } else {
             for (const file of files) await uploadAsset(file, kind);
             $("#smart-input-result").hidden = false;
@@ -3116,7 +3237,7 @@
             if (!response.ok) throw new Error(result && result.detail || `CSV upload failed (${response.status})`);
             state.uploadedDataset = result; writeSessionJson("hana.uploadedDataset", result); removeSessionValue("hana.trainingResult");
             $("#smart-input-result").hidden = false;
-            $("#smart-input-result").innerHTML = `<strong>Nội dung CSV đã được chuẩn bị thành công.</strong><p>${info.rows} dòng · ${info.n_features} đặc trưng · ${info.n_classes} lớp. Mở mục Datasets để xem chi tiết.</p>`;
+            $("#smart-input-result").innerHTML = `<strong>Nội dung CSV đã được chuẩn bị thành công.</strong><p>${info.rows} dòng · ${info.n_features} đặc trưng · ${info.n_classes} lớp.</p>${qualityAssessmentSummary(result.quality_assessment)}${dataRepairSummary(result.data_repair)}`;
           } else {
             const extension = /^\s*[\[{]/.test(pasted) ? "json" : "txt";
             await uploadAsset(new File([pasted], `pasted-content.${extension}`, { type: "text/plain" }), "text");
@@ -3243,16 +3364,20 @@
       state.trainingBusy = true;
       startTrainingStatusPolling();
       try {
+        const auto = trainForm.querySelector('input[name="auto"]').checked;
         const result = await api("/api/training/run", {
           method: "POST",
           body: {
             dataset_id: state.uploadedDataset.dataset_id,
             model_kind: trainForm.querySelector("#dataset-model").value,
             model_name: trainForm.querySelector("#dataset-model-name").value.trim() || null,
-            epochs: Number(trainForm.querySelector('[name="epochs"]').value),
-            learning_rate: Number(trainForm.querySelector('[name="learning_rate"]').value),
-            batch_size: Number(trainForm.querySelector('[name="batch_size"]').value),
-            seed: Number(trainForm.querySelector('[name="seed"]').value),
+            auto,
+            ...(!auto ? {
+              epochs: Number(trainForm.querySelector('[name="epochs"]').value),
+              learning_rate: Number(trainForm.querySelector('[name="learning_rate"]').value),
+              batch_size: Number(trainForm.querySelector('[name="batch_size"]').value),
+              seed: Number(trainForm.querySelector('[name="seed"]').value),
+            } : {}),
           },
         });
         state.trainingResult = result;
@@ -3303,17 +3428,6 @@
     loadView(state.view);
   });
 
-  autoInput.addEventListener("change", () => {
-    state.autoRefresh = autoInput.checked;
-    clearInterval(state.timer);
-    state.timer = null;
-    if (state.autoRefresh) {
-      state.timer = setInterval(() => {
-        if (!document.hidden) loadView(state.view, { silent: true });
-      }, REFRESH_MS);
-    }
-  });
-
   window.addEventListener("hashchange", () => {
     const view = location.hash.replace(/^#/, "");
     if (VIEW_META[view] && view !== state.view) switchView(view);
@@ -3322,7 +3436,8 @@
   // Boot
   keyInput.value = state.apiKey;
   const initial = location.hash.replace(/^#/, "");
-  const startView = VIEW_META[initial] ? initial : "overview";
+  const startView = PRIMARY_VIEWS.has(initial) ? initial : "input";
+  if (location.hash !== `#${startView}`) history.replaceState(null, "", `#${startView}`);
   state.view = startView;
   const meta = VIEW_META[startView];
   titleEl.textContent = meta.title;
@@ -3333,5 +3448,10 @@
     btn.classList.toggle("is-active", active);
     if (active) btn.setAttribute("aria-current", "page");
   });
+  if (startView === "monitor") {
+    state.monitorPollTimer = setInterval(() => {
+      if (!document.hidden && !refreshBtn.disabled) loadView("monitor", { silent: true });
+    }, MONITOR_REFRESH_MS);
+  }
   loadView(startView);
 })();

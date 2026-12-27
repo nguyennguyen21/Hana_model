@@ -35,26 +35,55 @@ Response `/predict` gồm `predictions` (nhãn dự đoán) và `probabilities` 
 
 ## Nhập dữ liệu và huấn luyện từ Dashboard
 
-Mở mục **Input data** trong dashboard để tải lên một file CSV có nhãn (tối đa 10 MiB). Hiện tại luồng
-này chỉ hỗ trợ **phân loại dữ liệu bảng số**, với header bắt buộc `f0,f1,...,target`; `target` phải là
-số nguyên từ `0` đến `n_classes - 1`. Người dùng nhập số đặc trưng, số lớp và tỷ lệ validation/test.
-Hana kiểm tra dữ liệu, tạo split phân tầng và báo cáo chất lượng trước khi cho phép chạy huấn luyện.
+Dashboard hiện chỉ còn ba bề mặt: **Dữ liệu đầu vào**, **Theo dõi huấn luyện** và **Hana Chat**. Đưa CSV có
+nhãn vào trang Input để Hana kiểm tra, chuẩn bị dataset và tự khởi chạy tabular training với `auto: true`.
+Header CSV hiện phải theo schema `f0,f1,...,target`; `target` là số nguyên từ `0` đến `n_classes - 1`.
+Không cần tự chọn model hoặc hyperparameter cho luồng CSV tự động.
 
 - `POST /api/datasets/upload?filename=...&n_features=...&n_classes=...&val_size=...&test_size=...`
   nhận raw CSV body, giới hạn 10 MiB và chuẩn bị dataset.
-- `POST /api/training/run` với JSON `{ "dataset_id": "...", "model_kind": "softmax_regression" }`
-  huấn luyện trên workspace đã chuẩn bị.
+- `POST /api/training/run` với JSON `{ "dataset_id": "...", "auto": true }` được gọi tự động sau khi
+  dataset CSV chuẩn bị thành công; Auto Tune chọn tham số theo hardware profile và kích thước dữ liệu.
 - Mỗi lần upload dùng `data/workspaces/<dataset_id>/processed`, checkpoint riêng dưới
   `models/experiments/<dataset_id>/` và metrics riêng dưới `reports/experiments/<dataset_id>/`.
   Luồng này không ghi đè `data/processed`, `models/checkpoints/best.json` hoặc checkpoint đang phục vụ.
 - Huấn luyện hoàn tất **không tự động thay model đang phục vụ**; đăng ký/activate là thao tác riêng.
 - API chỉ cho chạy **một training job tại một thời điểm** để tránh các job ghi đè checkpoint/metrics của nhau.
 
-CSV phải dùng các cột tên chính xác `f0..fN-1` và `target`, mọi feature phải là số. Trang này không hỗ
-trợ upload ảnh/audio/video, text, dữ liệu chưa gán nhãn hoặc tự suy luận cột nhãn. Ảnh có luồng riêng ở
-**Image Lab** (tải ảnh theo class vào dataset và dự đoán ảnh tải lên), không dùng cho pipeline phân loại
-bảng. Các tham số training (epochs, learning rate, batch size, seed và model defaults) lấy từ
-`configs/train.json`.
+CSV phải dùng các cột tên chính xác `f0..fN-1` và `target`, mọi feature phải là số. API raw asset kiểm tra
+đuôi tệp, chữ ký định dạng cơ bản (magic bytes), UTF-8 và cú pháp JSON/JSONL trước khi lưu; metadata kèm
+SHA-256 và trạng thái `recognized_and_staged`/`awaiting_decoder`. Ảnh, text/JSONL, audio và video vẫn được
+lưu raw để chờ pipeline chuyên biệt; kiểm tra chữ ký không đồng nghĩa đã giải mã hoặc sẵn sàng huấn luyện.
+Không tự động giải mã/huấn luyện những modality này chỉ vì tệp đã upload. Corpus hội thoại còn yêu cầu kiểm duyệt, xác minh license, privacy,
+factuality, safety và provenance trước khi export/SFT. Các trang chuyên biệt cũ vẫn được giữ trong code/backend,
+nhưng không còn xuất hiện trong điều hướng chính.
+
+Quy trình CSV lưu `quality_report.json` (thống kê trước xử lý) và `quality_assessment.json` trong workspace.
+Assessment gắn mã phát hiện cho dữ liệu thiếu, dòng trùng, feature hằng, ngoại lệ IQR và mất cân bằng lớp;
+đưa ra khuyến nghị nhưng không tự xóa duplicate, không tự tạo nhãn và không tự cân bằng lớp. Các thao tác
+được cấu hình như drop/impute feature hoặc clip IQR được ghi vào `automatic_repairs_performed`. Cảnh báo
+không nhất thiết chặn huấn luyện; người dùng cần xem xét các finding có `requires_human_review=true`.
+
+Tự động retry chỉ áp dụng một lần cho phản hồi HTTP 429/503 (lỗi tạm thời có thể xác định). Lỗi dữ liệu,
+HTTP 4xx khác và lỗi không rõ trạng thái không được gửi lại mù quáng vì API training hiện chưa có idempotency
+key/job lease. Nguyên nhân lỗi gần nhất được hiển thị ở Training Monitor.
+
+### Auto Tune và cấu hình thủ công
+
+- `GET /api/system/hardware` trả `machine_scope=backend_host` (máy chạy Hana API), OS/architecture, CPU model, host/effective logical cores, CPU quota,
+  tổng/khả dụng RAM, memory budget, trạng thái container/cgroup, GPU inventory/VRAM và khả năng backend.
+  RAM/CPU quota được đọc lại mỗi request; GPU inventory được cache đến khi restart backend. Collector dùng Windows CIM + nvidia-smi, Linux `/proc` + cgroup + DRM sysfs + nvidia-smi, macOS sysctl/vm_stat
+  + system_profiler. GPU inventory chỉ là phát hiện phần cứng; `gpu_backend_supported=false` cho build CPU hiện tại.
+- Gửi `"auto": true` tới `/api/training/run`, `/api/language/train`,
+  `/api/language/transformer/train`, `/api/language/transformer/chat/train` hoặc
+  `/api/language/transformer/chat/train-from-export` để chọn preset theo hardware và dataset.
+- Các trường cấu hình được gửi kèm vẫn ghi đè giá trị auto; response trả `auto_config` gồm `computed`,
+  `selected`, `overrides`, `rationale`, `hardware` và `limitations`.
+- Với SFT từ verified export, auto chỉ chọn epochs/learning rate/seed; kiến trúc, tokenizer và base
+  checkpoint luôn giữ nguyên theo checkpoint pretraining đã xác minh.
+- Auto Tune là heuristic theo phần cứng/giới hạn container và kích thước dữ liệu. Backend hiện chạy CPU đơn luồng;
+  phát hiện GPU không đồng nghĩa đã tích hợp CUDA/GPU training. Chưa có benchmark hiệu năng; không diễn giải số core
+  thành mức tăng tốc đa luồng.
 
 ## Huấn luyện Transformer hội thoại từ đầu
 
@@ -117,8 +146,10 @@ Image Lab (`GET /api/images`) trả về manifest dataset, metadata/report class
 nhất, defaults, limitations và `dataset.uploads` (ảnh người dùng đã thêm vào dataset). Các endpoint đều
 nằm trong middleware xác thực (`x-api-key` hoặc `Authorization: Bearer`); thiếu khóa trả `401`.
 
-- `POST /api/images/dataset` — body JSON `{ "classes"?: ["circle","square","cross"], "per_class"?: 24,
-  "image_size"?: 32, "seed"?: 42 }`; tạo PNG tổng hợp dưới `data/raw/images/shapes/<class>/` kèm `manifest.json`.
+- `POST /api/images/dataset` — body JSON `{ "classes"?: ["circle","square","cross"], "auto"?: true,
+  "per_class"?: 24, "image_size"?: 32, "seed"?: 42 }`; mặc định tự chọn số ảnh/class, kích thước ảnh và seed theo
+  hardware profile; giá trị gửi tường minh được ghi vào `auto_config.overrides`. Lưu report
+  `reports/images/shapes-dataset-auto.json` và PNG tổng hợp dưới `data/raw/images/shapes/<class>/`.
 - `POST /api/images/dataset/upload?class=<class>&filename=<name>` — body là bytes ảnh PNG/JPEG/BMP
   (tối đa 16 MiB/request). `class` khớp `[a-z0-9_-]{1,32}`; `filename` chỉ là tên tệp (không chứa `/`, `\`),
   extension phải là `.png/.jpg/.jpeg/.bmp`. Ảnh được preflight + decode pixel có giới hạn rồi lưu thành
@@ -126,10 +157,10 @@ nằm trong middleware xác thực (`x-api-key` hoặc `Authorization: Bearer`);
   Class cần ít nhất 2 ảnh để chia train/validation; sau khi thêm phải train lại classifier/VAE.
   Ảnh/định dạng/class/tên tệp sai trả `400`, thiếu auth `401`, đang có job ảnh khác trả `409`.
 - `GET /api/images/dataset/file?path=<class>/<file>` — xem trước ảnh dataset (PNG/JPEG/BMP, tối đa 16 MiB).
-- `POST /api/images/classifier/train` — body JSON `{ "data_dir"?: "...", "epochs"?: 30, "image_size"?: 16,
+- `POST /api/images/classifier/train` — body JSON `{ "data_dir"?: "...", "auto"?: true, "epochs"?: 30, "image_size"?: 16,
   "hidden_size"?: 32, "learning_rate"?: 0.01, "batch_size"?: 16, "l2"?: 0.0001, "val_fraction"?: 0.2,
-  "seed"?: 42 }`; lưu checkpoint `models/image/shapes-classifier.json` và report
-  `reports/images/shapes-classifier.json`.
+  "seed"?: 42 }`; mặc định tự tính hyperparameter theo phần cứng + dataset; trường gửi tường minh là override.
+  Lưu checkpoint `models/image/shapes-classifier.json` và report `reports/images/shapes-classifier.json`.
 - `POST /api/images/classifier/predict` — body `{ "image": "<workspace-relative path>", "top_k"?: 8 }`.
 - `POST /api/images/classifier/predict-upload?filename=<name>&top_k=<k>` — body là bytes ảnh PNG/JPEG/BMP
   (tối đa 16 MiB/request). Ảnh hợp lệ được lưu tại `data/raw/images/uploads/<stem>_<sha256[:12]>.<ext>`
@@ -137,11 +168,12 @@ nằm trong middleware xác thực (`x-api-key` hoặc `Authorization: Bearer`);
   `confidence`, `probabilities` (đã sort và truncate theo `top_k`), `path`, `uploaded_path`,
   `source_filename`, `width`, `height`, `bytes`, `sha256`. Chưa có checkpoint trả `404`; ảnh/định dạng/
   `top_k`/tên tệp sai trả `400`.
-- `POST /api/images/vae/train` — body JSON `{ "data_dir"?: "...", "epochs"?: 25, "image_size"?: 16,
+- `POST /api/images/vae/train` — body JSON `{ "data_dir"?: "...", "auto"?: true, "epochs"?: 25, "image_size"?: 16,
   "hidden_size"?: 48, "latent_dim"?: 6, "learning_rate"?: 0.01, "beta"?: 0.02, "batch_size"?: 16,
-  "val_fraction"?: 0.2, "seed"?: 42 }`; lưu `models/image/shapes-vae.json` + `reports/images/shapes-vae.json`.
-- `POST /api/images/vae/generate` — body JSON `{ "samples_per_class"?: 2, "scale"?: 4, "seed"?: 42,
-  "classes"?: ["circle"] }`; xóa các file `*.png` cũ trong `reports/images/generated/` rồi sinh PNG mới
+  "val_fraction"?: 0.2, "seed"?: 42 }`; mặc định tự tính hyperparameter theo phần cứng + dataset; lưu
+  `models/image/shapes-vae.json` + `reports/images/shapes-vae.json`.
+- `POST /api/images/vae/generate` — body JSON `{ "auto"?: true, "samples_per_class"?: 2, "scale"?: 4, "seed"?: 42,
+  "classes"?: ["circle"] }`; mặc định tự chọn số mẫu/scale/seed; xóa các file `*.png` cũ trong `reports/images/generated/` rồi sinh PNG mới
   kèm `manifest.json`; response là manifest (items gồm file, sha256, kích thước, mean intensity...).
 - `GET /api/images/generated/{file}` — tải PNG đã sinh (chỉ chấp nhận tên `*.png` an toàn).
 
@@ -155,6 +187,69 @@ Chạy test API (dùng checkpoint giả lập, không cần train):
 ```powershell
 cargo test -p hana-api
 ```
+
+## Training Control Center và multi-node
+
+### Auto Tune và trang giám sát tập trung
+
+`POST /api/images/classifier/train`, `/api/images/vae/train`, `/api/images/dataset` và `/api/images/vae/generate`
+nhận `auto: true` (mặc định bật). Khi không gửi
+hyperparameter, API tự quét số class/ảnh trong dataset và tính epochs, image size, hidden/latent size, learning rate,
+batch size cùng regularization theo hardware profile. Trường được gửi tường minh vẫn được ưu tiên và ghi nhận trong
+`auto_config.overrides`. Auto Tune report được lưu ở `reports/images/shapes-classifier-auto.json` và
+`reports/images/shapes-vae-auto.json`, `reports/images/shapes-dataset-auto.json` và
+`reports/images/generated-auto.json`; `GET /api/images` trả cấu hình đã lưu cùng preview mới tính và trạng thái job.
+
+Giao diện `Training Control Center` gom CPU/RAM, trạng thái train tabular/image/language, kết quả/checkpoint gần nhất
+và lối tắt tới các trang huấn luyện. Đây là bảng giám sát trạng thái/báo cáo, chưa phải telemetry tài nguyên tiến trình
+theo thời gian thực hoặc stream loss từng epoch cho tất cả model. Backend hiện CPU đơn luồng, chưa có CUDA/GPU.
+
+### Node Registry và xem trước Scheduler
+
+Training Control Center có thêm khu vực `Node Fleet`. Server lưu node đã đăng ký tại
+`data/cluster/nodes.json`, hiển thị hardware profile, trạng thái, heartbeat và tự đánh dấu offline khi quá
+30 giây không nhận heartbeat. Các API hiện có:
+
+- `GET /api/cluster/nodes`: danh sách node và trạng thái kết nối.
+- `POST /api/cluster/nodes/register`: đăng ký/cập nhật node.
+- `POST /api/cluster/nodes/{node_id}/heartbeat`: cập nhật heartbeat, trạng thái và hardware profile.
+- `DELETE /api/cluster/nodes/{node_id}`: gỡ node khỏi registry.
+- `POST /api/cluster/scheduler/preview`: xem trước node phù hợp theo CPU/RAM/GPU backend.
+
+Đặt `HANA_API_KEY` để bảo vệ các API quản trị và `HANA_NODE_TOKEN` để bật đăng ký/heartbeat; request node
+phải gửi `x-hana-node-token` (đồng thời gửi `x-api-key` nếu server bật API key). Không gửi token qua HTTP
+không mã hóa trên mạng công cộng: hiện Axum server chưa tự cung cấp TLS, vì vậy cần đặt sau HTTPS reverse
+proxy hoặc kênh VPN/TLS đã được quản trị. Không ghi token vào source code hoặc report.
+
+Thao tác `DELETE /api/cluster/nodes/{node_id}` luôn yêu cầu `HANA_API_KEY` được cấu hình và API key hợp lệ;
+nếu chưa cấu hình khóa quản trị, endpoint trả `503` thay vì cho phép gỡ node ẩn danh.
+
+**Giới hạn hiện tại:** Node Registry và heartbeat API đã có, Scheduler mới chỉ là `preview_only` và luôn
+trả `dispatch_enabled: false`. Chưa có Node Agent cài trên máy worker, job queue/lease, remote execution,
+dataset/checkpoint transfer, retry/cancel hoặc phân phối training giữa các máy. Không gửi training job
+hoặc dữ liệu sang node khác ở trạng thái này. GPU inventory của node không đồng nghĩa GPU training backend
+được hỗ trợ.
+
+### Cài và chạy Node Agent (chỉ đăng ký phần cứng/heartbeat)
+
+Trên mỗi máy worker, lấy cùng phiên bản source/build của Hana và cấu hình biến môi trường sau. `HANA_NODE_ID`
+phải duy nhất cho từng máy; `HANA_NODE_TOKEN` phải khớp token trên server; nếu server bật `HANA_API_KEY`
+thì agent cũng phải có cùng API key.
+
+```powershell
+$env:HANA_SERVER_URL = "https://hana-server.example.com"
+$env:HANA_NODE_ID = "worker-laptop-01"
+$env:HANA_NODE_NAME = "Laptop Worker 01"
+$env:HANA_NODE_TOKEN = "<shared-node-token>"
+$env:HANA_API_KEY = "<server-api-key>"
+$env:HANA_AGENT_INTERVAL_SECONDS = "10"
+cargo run -p hana-api --bin hana-node-agent
+```
+
+Agent dùng hardware profiler của chính máy worker, đăng ký một lần và gửi heartbeat/resource profile định kỳ.
+Có thể dừng bằng `Ctrl+C`. `HANA_AGENT_INTERVAL_SECONDS` được giới hạn trong khoảng 5–25 giây. HTTP chỉ được
+chấp nhận cho `localhost`/loopback để thử nghiệm; địa chỉ server từ xa bắt buộc HTTPS với chứng chỉ hợp lệ.
+Agent hiện không nhận hoặc thực thi training job, không đọc/gửi dataset, model hay checkpoint.
 
 ## Docker
 
@@ -174,3 +269,34 @@ lập được.
 
 Bản mẫu này chưa có xác thực, rate limit, logging, monitoring, versioning model hay rollback.
 Bổ sung các phần đó (hoặc đặt sau API gateway) trước khi phục vụ người dùng thật.
+### Row-level data repair audit
+
+Tabular preprocessing writes `data_repair_report.json` with record/cell findings, a
+canonicalized row SHA-256 provenance hash, issue code, recommendation and repair
+status. CSV `source_line` is one-based and accounts for the header row; JSON and
+Parquet reports retain the one-based data-record index without claiming a physical
+source line. The upload API returns only the first 100 diagnostics plus counts.
+
+The original upload is never rewritten. `cleaned_dataset.csv` is a separate
+projected/cleaned artifact, and `repair_manifest.json` records source and cleaned
+SHA-256 hashes, selected policies and source-record index mapping. Missing labels,
+invalid labels and possible duplicates require review; labels are never imputed,
+duplicates are never automatically removed, and outliers are only clipped when the
+configured outlier policy explicitly selects `clip`. The complete report and
+manifest remain in the dataset workspace.
+
+### Tabular training job history and idempotency
+
+`POST /api/training/run` accepts an optional `request_id` (8–96 safe ASCII
+characters). The UI sends the same ID for its bounded request attempt. Job records
+are persisted under `data/training/jobs/`; repeating a successful request ID returns
+the recorded result instead of training twice. A running or failed ID cannot be
+reused; an intentional new attempt must use a new ID. The Monitor reads the latest
+20 records and displays status, stage, attempt/retry counts and failure class.
+
+Tabular training is currently synchronous and does not expose a safe checkpoint
+resume contract. Therefore the API records `retry_count: 0`, does not retry model
+execution errors automatically, and reports `resume_supported: false`. Runtime
+errors from the training function are classified as unclassified execution failures;
+worker join failures are recorded separately. This is durable request/job history,
+not yet a persistent background queue or crash-safe training resume system.
