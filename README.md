@@ -35,7 +35,7 @@ Hana/
 ├── notebooks/
 │   └── README.md               # khám phá, thử nghiệm (không phải runtime)
 ├── src/
-│   ├── main.rs                 # CLI: dataset, preprocess, train, evaluate, predict, inspect-images
+│   ├── main.rs                 # CLI: dataset, preprocess, train, evaluate, predict, inspect-images, image-* (Image Lab)
 │   ├── lib.rs
 │   ├── config.rs               # đọc + kiểm tra config
 │   ├── data/
@@ -58,12 +58,20 @@ Hana/
 │   │   └── predict.rs          # dự đoán từ CSV bằng checkpoint
 │   ├── image/
 │   │   ├── mod.rs
+│   │   ├── decode.rs           # decoder pixel PNG/JPEG/BMP có giới hạn byte/kích thước/số pixel
+│   │   ├── synthetic.rs        # sinh dataset PNG tổng hợp circle/square/cross + manifest.json
+│   │   ├── dataset.rs          # nạp thư mục <class>/*.png|jpg|jpeg|bmp, ảnh xám resize, chia train/val
+│   │   ├── optim.rs            # Adam + RNG có seed cho MLP/VAE viết từ đầu
+│   │   ├── classifier.rs       # MLP 1 lớp ẩn phân loại ảnh xám, checkpoint/report JSON
+│   │   ├── vae.rs              # class-conditional VAE nhỏ (MLP encoder/decoder), checkpoint/report
+│   │   ├── generate.rs         # sinh PNG từ latent N(0, I), phóng nearest-neighbor, manifest
 │   │   └── inspect.rs          # preflight chữ ký, kích thước, giới hạn và SHA-256; chưa decode pixel
 │   └── utils/
 │       ├── mod.rs
 │       └── io.rs
 ├── tests/
-│   └── pipeline.rs             # test validate, split, scale, train, checkpoint, inference
+│   ├── pipeline.rs             # test validate, split, scale, train, checkpoint, inference
+│   └── image.rs                # test decode giới hạn, classifier, checkpoint reload, VAE sinh PNG
 ├── models/
 │   ├── README.md
 │   └── checkpoints/            # (sinh ra) best.json
@@ -98,9 +106,11 @@ data/raw/<loại dữ liệu>/<ngôn ngữ>/<chủ đề>/<tên-file>
 - **Ngôn ngữ (5 mặc định):** `vi` (tiếng Việt), `en` (tiếng Anh), `multi` (nhiều ngôn ngữ),
   `none` (không gắn ngôn ngữ: ảnh không chữ, dữ liệu bảng…), `und` (chưa xác định).
   Ngôn ngữ khác dùng mã ISO 639-1 viết thường, ví dụ `ja`, `ko`, `fr`.
-- **Chủ đề (8 mặc định):** `general` (tổng hợp), `news` (thời sự), `education` (giáo dục),
-  `technology` (công nghệ), `business` (kinh doanh), `entertainment` (giải trí),
-  `health` (sức khỏe), `other` (khác).
+- **Chủ đề (12 mặc định):** `general` (tổng hợp), `news` (thời sự), `education` (giáo dục),
+  `technology` (công nghệ), `science_engineering` (khoa học và kỹ thuật),
+  `mathematics` (toán học), `business` (kinh doanh), `law_society` (pháp luật và xã hội),
+  `health` (sức khỏe), `communication_creativity` (giao tiếp và sáng tạo),
+  `entertainment` (giải trí), `other` (khác).
 
 Cả 7 × 5 × 8 = 280 thư mục lá đã được tạo sẵn. Ví dụ:
 
@@ -169,6 +179,38 @@ cargo build --release
 .\target\release\hana.exe preprocess --config configs/train.json
 ```
 
+### Image Lab — dataset ảnh, classifier và VAE từ đầu
+
+Hana có pipeline ảnh nhỏ viết hoàn toàn bằng Rust (decode pixel PNG/JPEG/BMP có giới hạn, ảnh xám
+8–64 px, không dùng pretrained weights). Dataset mặc định là ảnh hình học tổng hợp; có thể thêm ảnh
+người dùng qua API/dashboard (PNG/JPEG/BMP, tối đa 16 MiB mỗi ảnh khi upload).
+
+```powershell
+# 1. Tạo dataset PNG tổng hợp: data/raw/images/shapes/<class>/<index>.png + manifest.json
+cargo run --release -- image-make-dataset --out data/raw/images/shapes --classes circle,square,cross --per-class 40 --image-size 32 --seed 42
+
+# 2. Huấn luyện classifier MLP một lớp ẩn trên ảnh xám 16x16 (mặc định 30 epoch)
+cargo run --release -- image-train --data-dir data/raw/images/shapes --checkpoint models/image/shapes-classifier.json --report reports/images/shapes-classifier.json --epochs 30 --image-size 16 --hidden-size 32 --learning-rate 0.01 --batch-size 16 --l2 0.0001 --val-fraction 0.2 --seed 42
+
+# 3. Dự đoán một ảnh bất kỳ (PNG/JPEG/BMP)
+cargo run --release -- image-predict --checkpoint models/image/shapes-classifier.json --image data/raw/images/shapes/circle/0000.png --top-k 3
+
+# 4. Huấn luyện class-conditional VAE nhỏ (latent mặc định 6, beta 0.02, 25 epoch)
+cargo run --release -- image-vae-train --data-dir data/raw/images/shapes --checkpoint models/image/shapes-vae.json --report reports/images/shapes-vae.json --epochs 25 --image-size 16 --hidden-size 48 --latent-dim 6 --learning-rate 0.01 --beta 0.02 --batch-size 16 --val-fraction 0.2 --seed 42
+
+# 5. Sinh ảnh PNG (mặc định 2 mẫu/class, phóng nearest-neighbor x4) + manifest
+cargo run --release -- image-generate --checkpoint models/image/shapes-vae.json --out-dir reports/images/generated --samples-per-class 2 --scale 4 --seed 42
+```
+
+Dashboard **Image Lab** và API `/api/images*` cho phép tạo dataset tổng hợp, **tải ảnh của bạn lên
+dataset theo class** (`POST /api/images/dataset/upload`) rồi huấn luyện lại, và **dự đoán ảnh tải lên**
+(`POST /api/images/classifier/predict-upload`) mà không cần đặt ảnh vào thư mục dataset. Ảnh tải lên
+được kiểm tra preflight + decode pixel có giới hạn trước khi lưu; ảnh dùng để dự đoán nằm riêng tại
+`data/raw/images/uploads/`, ảnh thêm vào dataset nằm tại `data/raw/images/shapes/<class>/` và được ghi
+vào `uploads.json`. Đây là model nhỏ thử nghiệm: ảnh sinh ra ở độ phân giải thấp, thường mờ/đơn giản,
+không phải text-to-image hay photo generator; chưa có dataset ảnh thực tế và chưa chứng minh khả năng
+tổng quát hóa ngoài ảnh tổng hợp.
+
 ## 4. Thay bằng dữ liệu và model thật
 
 **Dữ liệu bảng có nhãn:** có thể dùng mục **Input data** trong Dashboard để tải CSV tối đa 10 MiB,
@@ -191,6 +233,16 @@ lưu bản gốc + bản chuẩn hóa + metadata SHA-256 theo từng `dataset_id
 được chọn trực tiếp trong Instruction SFT. Kho nằm tại `data/language/instruction/`, tách khỏi
 `data/processed` của pipeline phân loại.
 
+Đường SFT dùng JSONL/dataset nhập trực tiếp chỉ dành cho thử nghiệm: checkpoint được đánh dấu
+`experimental_unverified_direct_sft`, không cập nhật production `latest.json` và không thể được Hana
+Chat chính thức nạp. SFT từ corpus export đã xác minh cũng chỉ tạo candidate `candidate_pending_approval`;
+candidate không được Chat sử dụng cho đến khi người kiểm duyệt xem held-out test evaluation, chạy một
+conversation benchmark test đủ sáu nhóm, chấm mọi case và gọi API promotion với `benchmark_run_id`.
+Promotion kiểm tra SHA-256 của candidate, benchmark run/test set, nguồn đáp án, rubric, human ratings,
+export manifest và base pretraining provenance. Test set chỉ cho phép một lần chạy thành công; benchmark
+được gắn vào approval audit và không cho sửa rating sau promotion. Chỉ candidate qua cả hai lớp kiểm tra
+mới được ghi vào production `latest.json`.
+
 Dataset Manager hội thoại còn cung cấp quality summary (độ dài instruction/response, response ngắn,
 ký tự điều khiển), API xem trước/tìm kiếm có phân trang và kiểm tra lại SHA-256 trước khi hiển thị.
 Các lần Instruction SFT thành công được ghi vào `data/language/instruction/training_history.jsonl`,
@@ -198,9 +250,12 @@ liên kết model/checkpoint với `dataset_id`, normalized SHA-256, cấu hình
 tạo dataset con khi sửa từng record, lưu `parent_dataset_id` và không ghi đè bản gốc. Training Split
 Manager lưu manifest train/validation có seed, gom các câu có instruction/input giống nhau vào cùng
 một partition và kiểm tra hash trước khi SFT dùng split. Training Experiment Manager so sánh loss,
-cấu hình, dataset/split hash và checkpoint hash. Hana Evaluation Center lưu bộ câu hỏi test riêng,
-chạy generation bằng checkpoint đã chọn và cho phép người dùng chấm 1–5/ghi nhận xét. Exact match chỉ
-là so khớp chuỗi, không đại diện cho hiểu ngữ nghĩa. Các cảnh báo chất lượng không tự động xóa dữ liệu.
+cấu hình, dataset/split hash và checkpoint hash. Hana Evaluation Center phân biệt validation/test,
+phân loại sáu nhóm hội thoại, kiến thức, suy luận, lập trình, RAG/citation và multi-turn/memory; mỗi case
+có thể lưu nguồn đáp án và rubric. Validation được chạy lại để phát triển; test set bị khóa sau một lần
+chạy thành công. Exact match chỉ là so khớp chuỗi, không đại diện cho hiểu ngữ nghĩa; grounding hiện tại
+vẫn dựa trên retrieval/citation/heuristic và cần người đánh giá nội dung. Các cảnh báo chất lượng không
+tự động xóa dữ liệu.
 
 Dữ liệu ảnh/audio/video vẫn cần decoder/loader và mô hình riêng; nhận diện/lưu tệp không đồng nghĩa đã
 huấn luyện được các modality đó.
@@ -215,15 +270,18 @@ Cấu trúc thư mục và quy trình đánh giá giữ nguyên.
 - Không sửa tay `data/raw/`; muốn tái tạo thì chạy lại pipeline.
 - Fit scaler/preprocessing **chỉ trên train** rồi áp dụng cho val/test (đã làm trong bản mẫu).
 - Không dùng test set để chọn hyperparameter/checkpoint; chỉ dùng val set.
+- Chỉ chạy test benchmark sau khi đã chốt candidate; mỗi test set chỉ được chạy thành công một lần. Nếu cần đánh giá lại, tạo phiên bản test mới và ghi nhận lý do thay đổi.
 - Không commit dữ liệu thật, checkpoint, báo cáo sinh ra; không để lộ dữ liệu nhạy cảm/PII.
 - Logic quan trọng nằm trong `src/` và có test; notebook chỉ để khám phá.
 - Mỗi lần đổi dữ liệu/model/hyperparameter: ghi một dòng vào `docs/experiments.md`.
 
-**Image preflight hiện tại:** `inspect-images` nhận diện chữ ký PNG/JPEG/GIF/BMP/WebP/TIFF, đọc kích thước
-khi header hỗ trợ, áp dụng giới hạn tệp/kích thước/số pixel/ước lượng bộ nhớ RGBA8 và tính SHA-256 theo
-luồng cho ảnh qua kiểm tra. Batch có giới hạn số tệp và cô lập lỗi từng đường dẫn. Đây chỉ là bước kiểm tra
-đầu vào: chưa giải mã pixel, chưa đọc/áp dụng EXIF, chưa đánh giá chất lượng ảnh, chưa tạo preview và chưa
-thực hiện augmentation hoặc huấn luyện ảnh. `Accepted` không đồng nghĩa ảnh đã được decoder xác thực đầy đủ.
+**Image preflight và decode hiện tại:** `inspect-images` nhận diện chữ ký PNG/JPEG/GIF/BMP/WebP/TIFF,
+đọc kích thước khi header hỗ trợ, áp dụng giới hạn tệp/kích thước/số pixel/ước lượng bộ nhớ RGBA8 và tính
+SHA-256 theo luồng cho ảnh qua kiểm tra. Batch có giới hạn số tệp và cô lập lỗi từng đường dẫn. Bước
+`inspect-images` chỉ là preflight: chưa giải mã pixel, chưa đọc/áp dụng EXIF, chưa đánh giá chất lượng
+ảnh và chưa tạo preview. Image Lab (`src/image/decode.rs`) giải mã pixel có giới hạn cho PNG/JPEG/BMP
+sau preflight; GIF/WebP/TIFF mới chỉ được nhận diện header. Chưa có EXIF, đánh giá chất lượng ảnh hay
+augmentation; `Accepted` của preflight không đồng nghĩa ảnh đã được decoder xác thực đầy đủ.
 
 ## 5. Triển khai
 
@@ -233,9 +291,10 @@ xác suất.
 
 ## 6. Giới hạn và trạng thái kiểm chứng
 
-- Đã chạy `cargo test --workspace --no-fail-fast --jobs 1` trên workspace hiện tại: **51 unit tests + 4 pipeline tests + 15 API tests = 70/70 đạt**. API test mở rộng bao gồm tạo dataset con, giữ nguyên bản gốc, duyệt record, tạo và dùng split manifest, ghi experiment/checkpoint hash, tạo evaluation set, chạy đánh giá và lưu điểm người dùng.
-- Đã chạy `cargo check --workspace`, `cargo fmt --all -- --check` và `node --check deployment/assets/app.js` thành công.
-- Đã chạy smoke test CLI `inspect-images` với PNG mẫu và xuất JSON thành công. Image preflight **chưa phải decoder pixel**; chưa có EXIF, quality analysis, preview hay image training.
-- Dashboard có nhập/huấn luyện dữ liệu bảng CSV có nhãn và Language Model Lab cho bigram/Transformer text, kho Dataset hội thoại JSONL có phiên bản và chatbox gọi checkpoint instruction. Chưa có corpus hội thoại thực tế được cung cấp; chất lượng trả lời chưa được xác nhận. Chưa có mô hình huấn luyện ảnh, âm thanh, video và dữ liệu đa phương thức.
+- Lần chạy `cargo test --workspace` gần nhất trên workspace hiện tại: **61 unit tests + 3 image integration tests + 4 pipeline tests + 4 corpus unit tests + 28 API tests = 100/100 đạt** (số test API có thể tăng khi có thêm test song song). API test bao gồm kiểm tra schema/provenance corpus, bằng chứng license theo từng tài liệu, source bất biến, export, chia nhóm dữ liệu, readiness, SFT thử nghiệm bị cách ly khỏi Hana Chat và SFT production theo provenance; luồng ảnh kiểm tra tạo dataset/classifier/VAE/sinh ảnh, upload ảnh vào dataset, chặn upload sai loại/class/tên tệp, dự đoán ảnh tải lên và classifier dùng ảnh upload sau khi train lại.
+- Đã chạy `cargo check --workspace`, `cargo fmt --all -- --check`, `node --check deployment/assets/app.js`, kiểm tra cú pháp các PowerShell collector, parse JSON Schema/registry/VOER queue và `git diff --check` thành công.
+- Đã chạy smoke test trình duyệt thật trên dashboard Image Lab: tạo dataset tổng hợp, tải một và nhiều ảnh PNG lên class mới, huấn luyện classifier, dự đoán ảnh mẫu vừa tải lên và dự đoán ảnh tải lên qua biểu mẫu (preview ảnh, xác suất, không lỗi console). Lượt smoke này đã phát hiện và sửa hai lỗi chặn biểu mẫu: `pattern` HTML không hợp lệ dưới cờ regex `v` của trình duyệt và `step` của learning rate khiến giá trị mặc định `0.01` bị coi là không hợp lệ.
+- Đã chạy smoke test CLI `inspect-images` với PNG mẫu và xuất JSON thành công, cùng smoke test API thật (server `hana-api`, `HANA_ROOT` tạm): token dataset/classifier, upload ảnh PNG vào class mới, xem trước ảnh upload, dự đoán ảnh tải lên, train lại classifier có class upload, upload thiếu khóa trả `401`, ảnh giả trả `400`. Image Lab hiện có bounded pixel decoder (PNG/JPEG/BMP), classifier MLP và VAE thử nghiệm; test dùng ảnh hình học tổng hợp, chưa chứng minh khả năng tổng quát hóa trên ảnh thực tế. Ảnh upload chỉ nhận PNG/JPEG/BMP tối đa 16 MiB, chưa kiểm duyệt nội dung, chưa tự xóa; GIF/WebP/TIFF chưa decode được. EXIF, đánh giá chất lượng ảnh và xử lý audio/video chưa hoàn thiện.
+- Dashboard có nhập/huấn luyện dữ liệu bảng CSV có nhãn, Image Lab thử nghiệm và Language Model Lab cho bigram/Transformer text, kho Dataset hội thoại JSONL có phiên bản. Chưa có corpus hội thoại thực tế được duyệt; chưa có instruction checkpoint production, chất lượng trả lời tiếng Việt chưa được xác nhận. Audio/video và dữ liệu đa phương thức chưa hoàn thiện.
 - API có xác thực tùy chọn qua `HANA_API_KEY`, access log và request metrics cơ bản; chưa có rate limiting. Docker image chưa được build xác minh trong lượt này.
 - Các model hiện hỗ trợ là những mô hình phân loại tabular trong `src/models/`; không nên coi đây là nền tảng deep learning đa phương thức hoàn chỉnh. Dữ liệu mẫu vẫn là dữ liệu tổng hợp; chưa có categorical encoder hoặc probability calibration.

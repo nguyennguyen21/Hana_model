@@ -10,6 +10,7 @@ use hana::models::softmax_regression::SoftmaxRegression;
 use hana_api::{build_router, AppState};
 use ndarray::{array, Array2};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 fn softmax_checkpoint(weights: Vec<f64>, bias: [f64; 3], val_accuracy: f64) -> Checkpoint {
@@ -75,7 +76,7 @@ async fn send(app: &Router, request: Request<Body>) -> Response {
 }
 
 async fn send_transformer_training(app: &Router, uri: &str, body: &str) -> Response {
-    for _ in 0..250 {
+    for _ in 0..2500 {
         let response = send(app, json_request("POST", uri, body)).await;
         if response.status() != StatusCode::CONFLICT {
             return response;
@@ -104,6 +105,25 @@ async fn send_with_headers(
         .unwrap_or_else(Body::empty);
     app.clone()
         .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn send_raw_upload(
+    app: &Router,
+    uri: &str,
+    bytes: Vec<u8>,
+    api_key: Option<&str>,
+) -> Response {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/octet-stream");
+    if let Some(key) = api_key {
+        builder = builder.header("x-api-key", key);
+    }
+    app.clone()
+        .oneshot(builder.body(Body::from(bytes)).unwrap())
         .await
         .unwrap()
 }
@@ -787,7 +807,7 @@ async fn dashboard_api_and_static_assets_serve_workspace_data() {
     assert!(js.contains("text/event-stream"));
     assert!(js.contains("streamInstructionMessage"));
     assert!(js.contains("/api/language/memories"));
-    assert!(js.contains("Assistant-only loss"));
+    assert!(js.contains("Experimental · isolated"));
     assert!(js.contains("causal multi-head self-attention"));
     assert!(js.contains("Hana Results Chat"));
 
@@ -977,8 +997,7 @@ async fn transformer_trains_from_random_initialization_saves_checkpoint_and_gene
 }
 
 #[tokio::test]
-async fn instruction_model_trains_assistant_only_saves_separate_checkpoint_and_answers_chat_request(
-) {
+async fn instruction_model_direct_sft_is_isolated_from_production_chat() {
     let temp = tempfile::tempdir().unwrap();
     let app = build_router(demo_state(false).with_root(temp.path()));
     let body = json!({
@@ -1011,6 +1030,11 @@ async fn instruction_model_trains_assistant_only_saves_separate_checkpoint_and_a
     assert_eq!(trained["trained_from_scratch"], true);
     assert_eq!(trained["loss_scope"], "assistant_response_tokens_only");
     assert_eq!(
+        trained["training_mode"],
+        "experimental_unverified_direct_sft"
+    );
+    assert_eq!(trained["promoted_to_production"], false);
+    assert_eq!(
         trained["report"]["task_type"],
         "assistant_only_instruction_finetuning"
     );
@@ -1021,6 +1045,10 @@ async fn instruction_model_trains_assistant_only_saves_separate_checkpoint_and_a
         .join("models/language/chat")
         .join(format!("{model_id}.json"));
     assert!(checkpoint_path.is_file());
+    assert!(!temp
+        .path()
+        .join("models/language/chat/latest.json")
+        .exists());
     assert!(!temp.path().join("models/checkpoints/best.json").exists());
     assert!(!temp
         .path()
@@ -1038,14 +1066,95 @@ async fn instruction_model_trains_assistant_only_saves_separate_checkpoint_and_a
         ),
     )
     .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let blocked = json_body(response).await;
+    assert!(blocked["detail"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("experimental"));
+
+    let knowledge = json!({"title":"Hana local knowledge","publisher":"Hana project",
+        "source_url":"https://example.org/hana-knowledge","license":"CC-BY-4.0",
+        "license_url":"https://creativecommons.org/licenses/by/4.0/",
+        "content":"Hana là trợ lý tiếng Việt. Xin chào Hana là lời chào dùng để bắt đầu cuộc trò chuyện với Hana."});
+    let response = send(
+        &app,
+        json_request("POST", "/api/language/knowledge", &knowledge.to_string()),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let generated = json_body(response).await;
-    assert_eq!(generated["model_id"], model_id);
-    assert_eq!(
-        generated["task_type"],
-        "assistant_only_instruction_finetuning"
+    let knowledge = json_body(response).await;
+    let document_id = knowledge["document_id"].as_str().unwrap();
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/knowledge/{document_id}/review"),
+            &json!({"approved":true,"reviewer":"teacher"}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let retrieval = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/knowledge/search",
+            &json!({"query":"Xin chào Hana","top_k":4}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(retrieval.status(), StatusCode::OK);
+    assert_eq!(json_body(retrieval).await["count"], 1);
+
+    let grounded_set = json!({
+        "name":"Grounded citation evaluation",
+        "cases":[
+            {"instruction":"Dựa trên tài liệu đã duyệt, Hana là gì?","expected_response":"Hana là trợ lý tiếng Việt.","expected_source_urls":["https://example.org/hana-knowledge"],"required_terms":["trợ lý tiếng Việt"],"require_citation":true},
+            {"instruction":"Hãy chào người dùng bằng tiếng Việt.","expected_response":"Xin chào!"}
+        ]
+    });
+    let created_eval = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/evaluation-sets",
+            &grounded_set.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created_eval.status(), StatusCode::OK);
+    let created_eval = json_body(created_eval).await;
+    assert_eq!(created_eval["grounded_case_count"], 1);
+    let grounded_run = send(
+        &app,
+        json_request(
+            "POST",
+            &format!(
+                "/api/language/evaluation-sets/{}/run",
+                created_eval["evaluation_set_id"].as_str().unwrap()
+            ),
+            &json!({"model_id":model_id,"use_rag":true,"max_new_tokens":8,"temperature":0.7,"seed":12}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(grounded_run.status(), StatusCode::OK);
+    let grounded_run = json_body(grounded_run).await;
+    assert_eq!(grounded_run["citation_required_cases"], 1);
+    assert_eq!(grounded_run["citation_retrieval_hit_count"], 1);
+    assert_eq!(grounded_run["grounding_scored_cases"], 1);
+    assert!(
+        grounded_run["results"][0]["retrieved_citations"]
+            .as_array()
+            .unwrap()
+            .len()
+            > 0
     );
-    assert!(generated["assistant_response"].as_str().is_some());
+    assert!(grounded_run["grounding_scope"]
+        .as_str()
+        .unwrap()
+        .contains("does not verify semantic entailment"));
 
     let created = send(
         &app,
@@ -1068,20 +1177,7 @@ async fn instruction_model_trains_assistant_only_saves_separate_checkpoint_and_a
         ),
     )
     .await;
-    assert_eq!(first_turn.status(), StatusCode::OK);
-    assert_eq!(
-        first_turn.headers().get("content-type").unwrap(),
-        "text/event-stream"
-    );
-    let first_turn = String::from_utf8(
-        to_bytes(first_turn.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(first_turn.contains("event: done"));
-    assert!(first_turn.contains("\"clarification_required\":true"));
+    assert_eq!(first_turn.status(), StatusCode::CONFLICT);
 
     let second_turn = send(
         &app,
@@ -1092,15 +1188,7 @@ async fn instruction_model_trains_assistant_only_saves_separate_checkpoint_and_a
         ),
     )
     .await;
-    assert_eq!(second_turn.status(), StatusCode::OK);
-    let second_turn = String::from_utf8(
-        to_bytes(second_turn.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(second_turn.contains("event: done"));
+    assert_eq!(second_turn.status(), StatusCode::CONFLICT);
     for index in 0..4 {
         let turn = send(
             &app,
@@ -1111,15 +1199,7 @@ async fn instruction_model_trains_assistant_only_saves_separate_checkpoint_and_a
             ),
         )
         .await;
-        assert_eq!(turn.status(), StatusCode::OK);
-        let turn = String::from_utf8(
-            to_bytes(turn.into_body(), usize::MAX)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(turn.contains("event: done"));
+        assert_eq!(turn.status(), StatusCode::CONFLICT);
     }
     let saved = send(
         &app,
@@ -1128,14 +1208,16 @@ async fn instruction_model_trains_assistant_only_saves_separate_checkpoint_and_a
     .await;
     assert_eq!(saved.status(), StatusCode::OK);
     let saved = json_body(saved).await;
-    assert_eq!(saved["messages"].as_array().unwrap().len(), 12);
-    assert!(!saved["summary"].as_str().unwrap().is_empty());
-    assert!(saved["summarized_message_count"].as_u64().unwrap() > 0);
+    assert!(saved["messages"].as_array().unwrap().is_empty());
 
     let response = send(&app, get_request("/api/language")).await;
     assert_eq!(response.status(), StatusCode::OK);
     let status = json_body(response).await;
-    assert_eq!(status["latest_instruction"]["model_id"], model_id);
+    assert_eq!(status["latest_instruction"], Value::Null);
+    assert_eq!(
+        status["conversation_pipeline"]["latest_instruction_available"],
+        false
+    );
 }
 
 #[tokio::test]
@@ -1305,9 +1387,9 @@ async fn instruction_dataset_upload_deduplicates_versions_and_trains_by_dataset_
         split["validation_count"]
     );
 
-    let eval_body = json!({"name":"Vietnamese held-out smoke evaluation","cases":[
-        {"instruction":"Chào Hana","expected_response":"Xin chào bạn"},
-        {"instruction":"Bạn tên gì?","expected_response":"Tôi là Hana"}
+    let eval_body = json!({"name":"Vietnamese held-out smoke evaluation","partition":"test","cases":[
+        {"category":"conversation","instruction":"Chào Hana","expected_response":"Xin chào bạn","source_reference":"authored://conversation-case-1","scoring_rubric":"Đúng ngữ cảnh, tiếng Việt tự nhiên."},
+        {"category":"multi_turn_memory","instruction":"Bạn tên gì?","input":"Lượt trước người dùng đã giới thiệu tên trợ lý là Hana.","expected_response":"Tôi là Hana","source_reference":"authored://multi-turn-case-1"}
     ]});
     let response = send(
         &app,
@@ -1321,6 +1403,10 @@ async fn instruction_dataset_upload_deduplicates_versions_and_trains_by_dataset_
     assert_eq!(response.status(), StatusCode::OK);
     let evaluation_set = json_body(response).await;
     assert_eq!(evaluation_set["training_eligible"], false);
+    assert_eq!(evaluation_set["partition"], "test");
+    assert_eq!(evaluation_set["benchmark_version"], 1);
+    assert_eq!(evaluation_set["category_counts"]["conversation"], 1);
+    assert_eq!(evaluation_set["category_counts"]["multi_turn_memory"], 1);
     let evaluation_set_id = evaluation_set["evaluation_set_id"].as_str().unwrap();
     let run_body = json!({"model_id":split_trained["model_id"],"max_new_tokens":8,"temperature":0.7,"seed":44});
     let response = send(
@@ -1335,7 +1421,27 @@ async fn instruction_dataset_upload_deduplicates_versions_and_trains_by_dataset_
     assert_eq!(response.status(), StatusCode::OK);
     let evaluation_run = json_body(response).await;
     assert_eq!(evaluation_run["case_count"], 2);
+    assert_eq!(evaluation_run["partition"], "test");
+    assert_eq!(evaluation_run["test_set_consumed"], true);
+    assert_eq!(
+        evaluation_run["category_summary"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        evaluation_run["results"][0]["source_reference"],
+        "authored://conversation-case-1"
+    );
     let run_id = evaluation_run["run_id"].as_str().unwrap();
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/evaluation-sets/{evaluation_set_id}/run"),
+            &run_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
     let rating_body = json!({"case_index":0,"human_rating":4,"review_note":"Phản hồi có liên quan, cần xem độ chính xác."});
     let response = send(
         &app,
@@ -1523,4 +1629,1670 @@ async fn chat_conversations_and_explicit_memories_are_persisted_independently() 
         .join("data/language/conversations")
         .join(format!("{id}.json"))
         .exists());
+}
+
+#[tokio::test]
+async fn chat_without_instruction_checkpoint_does_not_persist_a_ghost_user_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(temp.path()));
+
+    let created = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/conversations",
+            r#"{"title":"Kiểm tra checkpoint thiếu"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let conversation = json_body(created).await;
+    let id = conversation["conversation_id"].as_str().unwrap();
+
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/conversations/{id}/messages"),
+            r#"{"message":"Xin chào Hana"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let checkpoint_dir = temp.path().join("models/language/chat");
+    fs::create_dir_all(&checkpoint_dir).unwrap();
+    fs::write(
+        checkpoint_dir.join("broken-checkpoint.json"),
+        b"{not valid json",
+    )
+    .unwrap();
+    let malformed = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/conversations/{id}/messages"),
+            r#"{"message":"Thử checkpoint lỗi","model_id":"broken-checkpoint"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(malformed.status(), StatusCode::CONFLICT);
+
+    let detail = send(
+        &app,
+        get_request(&format!("/api/language/conversations/{id}")),
+    )
+    .await;
+    assert_eq!(detail.status(), StatusCode::OK);
+    assert!(json_body(detail).await["messages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn conversation_pipeline_readiness_reports_corpus_blockers_without_training() {
+    let temp = tempfile::tempdir().unwrap();
+    let corpus_id = "hana-corpus-readiness-fixture";
+    let corpus_dir = temp.path().join("data/language/corpus").join(corpus_id);
+    fs::create_dir_all(&corpus_dir).unwrap();
+    let source = b"fixture corpus source\n";
+    fs::write(corpus_dir.join("source.jsonl"), source).unwrap();
+    let manifest = json!({
+        "corpus_id": corpus_id,
+        "source_sha256": format!("{:x}", Sha256::digest(source)),
+        "created_at": 123,
+        "records": [{
+            "sample_id": "fixture-pending-001",
+            "review": {
+                "status": "pending",
+                "license_evidence_url": null,
+                "factuality_checked": false,
+                "safety_checked": false
+            },
+            "source_license_verified": false,
+            "privacy_checked": false,
+            "split_group": "fixture-group",
+            "task_type": "pretraining_text",
+            "text": "Nội dung fixture chỉ dùng để kiểm tra trạng thái pipeline."
+        }]
+    });
+    fs::write(
+        corpus_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let app = build_router(demo_state(false).with_root(temp.path()));
+    let response = send(&app, get_request("/api/language")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let status = json_body(response).await;
+    let pipeline = &status["conversation_pipeline"];
+    assert_eq!(pipeline["chat_ready"], false);
+    assert_eq!(pipeline["latest_transformer_available"], false);
+    assert_eq!(pipeline["latest_instruction_available"], false);
+    assert_eq!(pipeline["corpora"][0]["corpus_id"], corpus_id);
+    assert_eq!(pipeline["corpora"][0]["integrity_verified"], true);
+    assert_eq!(pipeline["corpora"][0]["record_count"], 1);
+    assert_eq!(pipeline["corpora"][0]["approved_count"], 0);
+    assert_eq!(pipeline["corpora"][0]["pending_count"], 1);
+    assert_eq!(pipeline["corpora"][0]["license_unverified_count"], 1);
+    assert_eq!(pipeline["corpora"][0]["pretraining_split_complete"], false);
+    assert!(!temp.path().join("models/language/chat").exists());
+}
+
+#[tokio::test]
+async fn provenance_corpus_upload_validates_draft_2020_12_and_keeps_source_immutable() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(temp.path()));
+    let record = json!({
+        "sample_id":"vi-tech-001", "language":"vi", "domain":"technology",
+        "task_type":"explanation", "difficulty":"basic", "tags":["rust"],
+        "source":{"title":"Rust Book","publisher":"Rust Project","url":"https://doc.rust-lang.org/book/",
+            "license":"CC-BY-4.0","license_url":"https://creativecommons.org/licenses/by/4.0/",
+            "accessed_at":"2026-12-26","content_sha256":"a".repeat(64)},
+        "review":{"status":"pending","reviewer":"reviewer-1","reviewed_at":null,
+            "factuality_checked":true,"safety_checked":true},
+        "privacy_checked":true,"split_group":"rust-book-ch1",
+        "instruction":"Giải thích Rust ownership","input":"","response":"Ownership quản lý quyền sở hữu giá trị."
+    });
+    let body = format!("{}\n", record);
+    let upload = Request::builder()
+        .method("POST")
+        .uri("/api/language/corpus?filename=rust.jsonl")
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from(body.clone()))
+        .unwrap();
+    let response = send(&app, upload).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let created = json_body(response).await;
+    assert_eq!(created["record_count"], 1);
+    assert_eq!(created["status"], "pending_review");
+    let corpus_id = created["corpus_id"].as_str().unwrap();
+    let source_path = temp
+        .path()
+        .join("data/language/corpus")
+        .join(corpus_id)
+        .join("source.jsonl");
+    let original = fs::read(&source_path).unwrap();
+    assert_eq!(original, body.as_bytes());
+
+    let export = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/corpus/{corpus_id}/export"),
+            "{\"seed\":42}",
+        ),
+    )
+    .await;
+    assert_eq!(export.status(), StatusCode::CONFLICT);
+    let review_without_evidence = json!({"sample_id":"vi-tech-001","status":"approved","reviewer":"teacher","notes":"checked","source_license_verified":true,"privacy_checked":true,"factuality_checked":true,"safety_checked":true}).to_string();
+    let review = json!({"sample_id":"vi-tech-001","status":"approved","reviewer":"teacher","notes":"checked","source_license_verified":true,"license_evidence_url":"https://example.org/license","privacy_checked":true,"factuality_checked":true,"safety_checked":true}).to_string();
+    let incomplete_review =
+        json!({"sample_id":"vi-tech-001","status":"approved","reviewer":"teacher"}).to_string();
+    let incomplete = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/corpus/{corpus_id}/review"),
+            &incomplete_review,
+        ),
+    )
+    .await;
+    assert_eq!(incomplete.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let missing_evidence = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/corpus/{corpus_id}/review"),
+            &review_without_evidence,
+        ),
+    )
+    .await;
+    assert_eq!(missing_evidence.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/corpus/{corpus_id}/review"),
+            &review,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(fs::read(&source_path).unwrap(), original);
+
+    let export = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/corpus/{corpus_id}/export"),
+            "{\"seed\":42}",
+        ),
+    )
+    .await;
+    assert_eq!(export.status(), StatusCode::OK);
+    let exported = json_body(export).await;
+    assert_eq!(exported["export"]["total_examples"], 1);
+    let export_path = PathBuf::from(exported["path"].as_str().unwrap());
+    assert!(export_path.join("train.jsonl").is_file());
+    assert!(export_path.join("validation.jsonl").is_file());
+    assert!(export_path.join("test.jsonl").is_file());
+    assert!(export_path.join("sidecar.jsonl").is_file());
+    let sidecar = fs::read_to_string(export_path.join("sidecar.jsonl")).unwrap();
+    assert!(sidecar.contains("https://example.org/license"));
+
+    let detail = send(
+        &app,
+        get_request(&format!("/api/language/corpus/{corpus_id}")),
+    )
+    .await;
+    assert_eq!(detail.status(), StatusCode::OK);
+    let detail = json_body(detail).await;
+    assert_eq!(detail["records"][0]["sample_id"], "vi-tech-001");
+    assert_eq!(
+        detail["records"][0]["review"]["license_evidence_url"],
+        "https://example.org/license"
+    );
+    assert_eq!(detail["review_events"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["review_events"][0]["sample_id"], "vi-tech-001");
+    assert_eq!(detail["review_events"][0]["status"], "approved");
+    assert_eq!(detail["review_events"][0]["reviewer"], "teacher");
+    assert_eq!(detail["review_events"][0]["notes"], "checked");
+    assert_eq!(detail["review_events"][0]["source_license_verified"], true);
+    assert_eq!(detail["review_events"][0]["privacy_checked"], true);
+    assert_eq!(detail["review_events"][0]["factuality_checked"], true);
+    assert_eq!(detail["review_events"][0]["safety_checked"], true);
+    assert_eq!(
+        detail["review_events"][0]["license_evidence_url"],
+        "https://example.org/license"
+    );
+    let quality = send(
+        &app,
+        get_request(&format!("/api/language/corpus/{corpus_id}/quality")),
+    )
+    .await;
+    assert_eq!(quality.status(), StatusCode::OK);
+    let quality = json_body(quality).await;
+    assert_eq!(quality["domain_counts"]["technology"], 1);
+    assert_eq!(quality["source_counts"]["Rust Project"], 1);
+    assert_eq!(quality["license_counts"]["CC-BY-4.0"], 1);
+    assert_eq!(quality["review_status_counts"]["approved"], 1);
+    assert_eq!(quality["license_verified_count"], 1);
+    assert_eq!(quality["license_evidence_missing_count"], 0);
+    assert_eq!(quality["split"]["seed"], 42);
+    assert_eq!(quality["split"]["distinct_groups"], 1);
+    assert_eq!(quality["split"]["leakage_group_count"], 0);
+    assert_eq!(quality["export_readiness"]["ready"], false);
+    assert!(quality["pii_heuristic_note"]
+        .as_str()
+        .unwrap()
+        .contains("do not prove"));
+
+    let invalid = json!({"sample_id":"x","language":"vi"}).to_string();
+    let response = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/language/corpus?filename=invalid.jsonl")
+            .header("content-type", "application/x-ndjson")
+            .body(Body::from(invalid))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    // The corpus root also contains the separate `exports` directory; count
+    // corpus manifests rather than every directory entry.
+    assert_eq!(
+        fs::read_dir(temp.path().join("data/language/corpus"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().join("manifest.json").is_file())
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn corpus_sft_export_keeps_dialogue_turns_and_related_records_in_one_split() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(temp.path()));
+    let make_record = |sample_id: &str, topic: &str| {
+        json!({
+            "sample_id":sample_id, "language":"vi", "domain":"technology",
+            "task_type":"multi_turn_dialogue", "difficulty":"basic", "tags":["dialogue"],
+            "source":{"title":"Hana documentation","publisher":"Hana project","url":"https://example.org/hana",
+                "license":"CC-BY-4.0","license_url":"https://creativecommons.org/licenses/by/4.0/",
+                "accessed_at":"2026-12-26","content_sha256":"b".repeat(64)},
+            "review":{"status":"pending","reviewer":"reviewer-1","reviewed_at":null,
+                "factuality_checked":true,"safety_checked":true},
+            "privacy_checked":true,"split_group":"same-origin-section",
+            "messages":[
+                {"role":"user","content":format!("Giải thích {topic} là gì?")},
+                {"role":"assistant","content":format!("{topic} là một khái niệm kỹ thuật.")},
+                {"role":"user","content":format!("Cho ví dụ về {topic}.")},
+                {"role":"assistant","content":format!("Ví dụ minh họa cho {topic}.")}
+            ]
+        })
+    };
+    let records = [
+        make_record("vi-dialogue-001", "Rust ownership"),
+        make_record("vi-dialogue-002", "Rust borrowing"),
+    ];
+    let body = records
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let upload = Request::builder()
+        .method("POST")
+        .uri("/api/language/corpus?filename=dialogues.jsonl")
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from(body))
+        .unwrap();
+    let response = send(&app, upload).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let corpus_id = json_body(response).await["corpus_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for sample_id in ["vi-dialogue-001", "vi-dialogue-002"] {
+        let review = json!({"sample_id":sample_id,"status":"approved","reviewer":"teacher","source_license_verified":true,"license_evidence_url":"https://example.org/license","privacy_checked":true,"factuality_checked":true,"safety_checked":true});
+        let response = send(
+            &app,
+            json_request(
+                "POST",
+                &format!("/api/language/corpus/{corpus_id}/review"),
+                &review.to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/corpus/{corpus_id}/export"),
+            "{\"seed\":42}",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let exported = json_body(response).await;
+    assert_eq!(exported["export"]["total_examples"], 4);
+    let export_dir = PathBuf::from(exported["path"].as_str().unwrap());
+    let sidecar = fs::read_to_string(export_dir.join("sidecar.jsonl")).unwrap();
+    let rows = sidecar
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 4);
+    let splits = rows
+        .iter()
+        .map(|row| row["split"].as_str().unwrap())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        splits.len(),
+        1,
+        "records with the same split_group must never cross splits"
+    );
+    let split = *splits.iter().next().unwrap();
+    let sft = fs::read_to_string(export_dir.join(format!("{split}.jsonl"))).unwrap();
+    let examples = sft
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(examples.len(), 4);
+    assert!(examples.iter().all(|example| example["response"]
+        .as_str()
+        .unwrap()
+        .starts_with("Ví dụ")
+        || example["response"]
+            .as_str()
+            .unwrap()
+            .contains("là một khái niệm")));
+    assert!(examples.iter().all(|example| example.get("role").is_none()));
+}
+
+#[tokio::test]
+async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_for_updates() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(temp.path()));
+    let mut groups: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for index in 0..10_000usize {
+        let group = format!("approved-source-group-{index}");
+        let digest = format!("{:x}", Sha256::digest(format!("42:{group}").as_bytes()));
+        let bucket = u32::from_str_radix(&digest[..8], 16).unwrap() % 100;
+        let split_index = if bucket < 80 {
+            0
+        } else if bucket < 90 {
+            1
+        } else {
+            2
+        };
+        if groups[split_index].len() < 3 {
+            groups[split_index].push(group);
+        }
+        if groups.iter().all(|values| values.len() == 3) {
+            break;
+        }
+    }
+    assert!(groups.iter().all(|values| values.len() == 3));
+
+    let mut records = Vec::new();
+    for (split_index, split_groups) in groups.iter().enumerate() {
+        for (group_index, group) in split_groups.iter().enumerate() {
+            let sequence = split_index * 3 + group_index;
+            let common = json!({
+                "language":"vi", "domain":"education", "difficulty":"basic",
+                "tags":["integration-test"],
+                "source":{"title":format!("Test document {sequence}"),"publisher":"Hana test fixture",
+                    "url":format!("https://example.org/open/{sequence}"),"license":"CC-BY-4.0",
+                    "license_url":"https://creativecommons.org/licenses/by/4.0/","accessed_at":"2026-12-27",
+                    "content_sha256":"c".repeat(64)},
+                "review":{"status":"pending","reviewer":"pending","reviewed_at":null,
+                    "factuality_checked":true,"safety_checked":true},
+                "privacy_checked":true,"split_group":group
+            });
+            let mut text_record = common.clone();
+            text_record["sample_id"] = json!(format!("vi-test-text-{sequence:02}"));
+            text_record["task_type"] = json!("pretraining_text");
+            text_record["text"] = json!(format!(
+                "Tài liệu tiếng Việt số {sequence} trình bày kiến thức nền tảng về giáo dục, phương pháp học tập, tư duy phản biện và cách kiểm chứng thông tin. Nội dung này được dùng để kiểm tra pipeline tiền huấn luyện từ các tài liệu có nguồn."
+            ));
+            records.push(text_record);
+
+            let mut sft_record = common;
+            sft_record["sample_id"] = json!(format!("vi-test-sft-{sequence:02}"));
+            sft_record["task_type"] = json!("explanation");
+            sft_record["instruction"] = json!(format!("Giải thích chủ đề học tập số {sequence}"));
+            sft_record["input"] = json!("");
+            sft_record["response"] = json!(format!(
+                "Chủ đề {sequence} cần được giải thích bằng khái niệm rõ ràng, ví dụ phù hợp và nguồn có thể kiểm tra."
+            ));
+            records.push(sft_record);
+        }
+    }
+    let body = records
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let uploaded = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/language/corpus?filename=approved-training-fixture.jsonl")
+            .header("content-type", "application/x-ndjson")
+            .body(Body::from(body))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(uploaded.status(), StatusCode::OK);
+    let corpus_id = json_body(uploaded).await["corpus_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for record in &records {
+        let review = json!({
+            "sample_id":record["sample_id"],"status":"approved","reviewer":"integration-test",
+            "notes":"Fixture has verified open license, no PII and reviewed content.",
+            "source_license_verified":true,"license_evidence_url":"https://example.org/license",
+            "privacy_checked":true,"factuality_checked":true,"safety_checked":true
+        });
+        let response = send(
+            &app,
+            json_request(
+                "POST",
+                &format!("/api/language/corpus/{corpus_id}/review"),
+                &review.to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let export_response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/corpus/{corpus_id}/export"),
+            "{\"seed\":42}",
+        ),
+    )
+    .await;
+    assert_eq!(export_response.status(), StatusCode::OK);
+    let export = json_body(export_response).await["export"].clone();
+    assert_eq!(export["pretraining_counts"]["train"], 3);
+    assert_eq!(export["pretraining_counts"]["validation"], 3);
+    assert_eq!(export["pretraining_counts"]["test"], 3);
+    assert_eq!(export["counts"]["train"], 3);
+    assert_eq!(export["counts"]["validation"], 3);
+    assert_eq!(export["counts"]["test"], 3);
+
+    let pretrain_body = json!({
+        "export_id":export["export_id"],"epochs":1,"learning_rate":0.001,
+        "d_model":4,"n_heads":1,"n_layers":1,"max_seq_len":16,
+        "ff_hidden_size":8,"max_vocab":137,"seed":42
+    });
+    let pretrain = send_transformer_training(
+        &app,
+        "/api/language/transformer/train",
+        &pretrain_body.to_string(),
+    )
+    .await;
+    let pretrain_status = pretrain.status();
+    let pretrain = json_body(pretrain).await;
+    assert_eq!(
+        pretrain_status,
+        StatusCode::OK,
+        "pretraining response: {pretrain}"
+    );
+    assert_eq!(pretrain["trained_from_scratch"], true);
+    assert_eq!(
+        pretrain["training_provenance"]["export_id"],
+        export["export_id"]
+    );
+    assert_eq!(pretrain["test_evaluation"]["partition"], "test");
+    assert_eq!(
+        pretrain["test_evaluation"]["used_for_gradient_updates"],
+        false
+    );
+    assert!(pretrain["test_evaluation"]["loss"]
+        .as_f64()
+        .unwrap()
+        .is_finite());
+    let checkpoint_path = PathBuf::from(pretrain["checkpoint"].as_str().unwrap());
+    assert!(checkpoint_path.is_file());
+    assert!(checkpoint_path.starts_with(temp.path().join("models/language/transformer")));
+
+    let sft_body = json!({"export_id":export["export_id"],"base_model_id":pretrain["model_id"],"epochs":1,"learning_rate":0.0003,"seed":42});
+    let sft = send_transformer_training(
+        &app,
+        "/api/language/transformer/chat/train-from-export",
+        &sft_body.to_string(),
+    )
+    .await;
+    assert_eq!(sft.status(), StatusCode::OK);
+    let sft = json_body(sft).await;
+    assert_eq!(sft["initialized_from_pretrained"], true);
+    assert_eq!(sft["trained_from_scratch"], false);
+    assert_eq!(sft["base_model_id"], pretrain["model_id"]);
+    assert_eq!(sft["test_evaluation"]["partition"], "test");
+    assert_eq!(sft["test_evaluation"]["used_for_gradient_updates"], false);
+    assert_eq!(sft["promotion_status"], "candidate_pending_approval");
+    assert!(PathBuf::from(sft["checkpoint"].as_str().unwrap()).is_file());
+
+    let language_status = send(&app, get_request("/api/language")).await;
+    assert_eq!(language_status.status(), StatusCode::OK);
+    let language_status = json_body(language_status).await;
+    assert_eq!(
+        language_status["conversation_pipeline"]["latest_instruction_available"],
+        false
+    );
+    let candidate_generation = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/transformer/chat/generate",
+            &json!({"model_id":sft["model_id"],"message":"Chào Hana","max_new_tokens":4,"temperature":0.7,"seed":7}).to_string(),
+        ),
+    ).await;
+    assert_eq!(candidate_generation.status(), StatusCode::CONFLICT);
+    let benchmark_categories = [
+        "conversation",
+        "general_knowledge",
+        "reasoning",
+        "coding",
+        "rag_citations",
+        "multi_turn_memory",
+    ];
+    let benchmark_cases = benchmark_categories
+        .iter()
+        .enumerate()
+        .map(|(index, category)| {
+            json!({
+                "category": category,
+                "instruction": format!("Câu hỏi đánh giá {category} số {index}"),
+                "input": if *category == "multi_turn_memory" { "Lịch sử: người dùng đã nói tên trợ lý là Hana." } else { "" },
+                "expected_response": format!("Đáp án tham chiếu {index}"),
+                "source_reference": format!("authored://release-benchmark/{index}"),
+                "scoring_rubric": "Người đánh giá kiểm tra tính đúng, đủ, rõ ràng và phù hợp ngữ cảnh."
+            })
+        })
+        .collect::<Vec<_>>();
+    let benchmark_set = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/evaluation-sets",
+            &json!({"name":"Six-domain release benchmark fixture","partition":"test","cases":benchmark_cases}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(benchmark_set.status(), StatusCode::OK);
+    let benchmark_set = json_body(benchmark_set).await;
+    let benchmark_set_id = benchmark_set["evaluation_set_id"].as_str().unwrap();
+    let benchmark_run = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/evaluation-sets/{benchmark_set_id}/run"),
+            &json!({"model_id":sft["model_id"],"max_new_tokens":4,"temperature":0.7,"seed":73,"use_rag":false}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(benchmark_run.status(), StatusCode::OK);
+    let benchmark_run = json_body(benchmark_run).await;
+    assert_eq!(benchmark_run["partition"], "test");
+    assert_eq!(benchmark_run["used_for_gradient_updates"], false);
+    assert_eq!(benchmark_run["category_summary"].as_array().unwrap().len(), 6);
+    let benchmark_run_id = benchmark_run["run_id"].as_str().unwrap().to_string();
+    for case_index in 0..6 {
+        let rating = send(
+            &app,
+            json_request(
+                "POST",
+                &format!("/api/language/evaluation-runs/{benchmark_run_id}/ratings"),
+                &json!({"case_index":case_index,"human_rating":4,"review_note":"Đã đọc câu trả lời và đối chiếu rubric."}).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(rating.status(), StatusCode::OK);
+    }
+    let missing_benchmark_approval = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/transformer/chat/candidates/{}/promote", sft["model_id"].as_str().unwrap()),
+            &json!({"approve":true,"reviewer":"integration-test-reviewer"}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(missing_benchmark_approval.status(), StatusCode::CONFLICT);
+    let status_without_benchmark = json_body(send(&app, get_request("/api/language")).await).await;
+    assert_eq!(status_without_benchmark["conversation_pipeline"]["latest_instruction_available"], false);
+    let candidate_checkpoint = PathBuf::from(sft["checkpoint"].as_str().unwrap());
+    let candidate_bytes = fs::read(&candidate_checkpoint).unwrap();
+    let mut tampered_bytes = candidate_bytes.clone();
+    tampered_bytes.push(b' ');
+    fs::write(&candidate_checkpoint, tampered_bytes).unwrap();
+    let tampered_promotion = send(
+        &app,
+        json_request(
+            "POST",
+            &format!(
+                "/api/language/transformer/chat/candidates/{}/promote",
+                sft["model_id"].as_str().unwrap()
+            ),
+            &json!({"approve":true,"reviewer":"integration-test-reviewer","benchmark_run_id":benchmark_run_id}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(tampered_promotion.status(), StatusCode::CONFLICT);
+    fs::write(&candidate_checkpoint, candidate_bytes).unwrap();
+    let rejected_approval = send(
+        &app,
+        json_request(
+            "POST",
+            &format!(
+                "/api/language/transformer/chat/candidates/{}/promote",
+                sft["model_id"].as_str().unwrap()
+            ),
+            &json!({"approve":false,"reviewer":"integration-test-reviewer"}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(rejected_approval.status(), StatusCode::BAD_REQUEST);
+    let promotion = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/transformer/chat/candidates/{}/promote", sft["model_id"].as_str().unwrap()),
+            &json!({"approve":true,"reviewer":"integration-test-reviewer","benchmark_run_id":benchmark_run_id,"notes":"Verified held-out evaluation, six-domain conversation benchmark and provenance."}).to_string(),
+        ),
+    ).await;
+    assert_eq!(promotion.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(promotion).await["status"],
+        "promoted_to_production"
+    );
+    let candidate_report: Value = serde_json::from_slice(
+        &fs::read(temp.path().join("reports/language/chat").join(format!("{}.json", sft["model_id"].as_str().unwrap()))).unwrap(),
+    ).unwrap();
+    assert_eq!(candidate_report["conversation_benchmark"]["run_id"], benchmark_run_id);
+    let locked_rating = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/evaluation-runs/{benchmark_run_id}/ratings"),
+            &json!({"case_index":0,"human_rating":5,"review_note":"Không được sửa sau promotion."}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(locked_rating.status(), StatusCode::CONFLICT);
+    let history = send(&app, get_request("/api/language/training-history")).await;
+    assert_eq!(history.status(), StatusCode::OK);
+    let history = json_body(history).await;
+    assert!(history["runs"].as_array().unwrap().iter().any(|run| {
+        run["model_id"] == sft["model_id"]
+            && run["status"] == "promoted_to_production"
+            && run["promotion_approval"]["approved"] == true
+    }));
+
+    let language_status = send(&app, get_request("/api/language")).await;
+    assert_eq!(language_status.status(), StatusCode::OK);
+    let language_status = json_body(language_status).await;
+    assert_eq!(
+        language_status["conversation_pipeline"]["latest_instruction_available"],
+        true
+    );
+    let production_generation = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/transformer/chat/generate",
+            &json!({
+                "model_id": sft["model_id"],
+                "message": "Chào Hana",
+                "max_new_tokens": 4,
+                "temperature": 0.7,
+                "seed": 7
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(production_generation.status(), StatusCode::OK);
+
+    let second_export = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/corpus/{corpus_id}/export"),
+            "{\"seed\":43}",
+        ),
+    )
+    .await;
+    assert_eq!(second_export.status(), StatusCode::OK);
+    let second_export = json_body(second_export).await["export"].clone();
+    let mismatched_sft = json!({
+        "export_id":second_export["export_id"],
+        "base_model_id":pretrain["model_id"],
+        "epochs":1,
+        "learning_rate":0.0003,
+        "seed":42
+    });
+    let mismatch = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/transformer/chat/train-from-export",
+            &mismatched_sft.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(mismatch.status(), StatusCode::CONFLICT);
+
+    let derived = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/corpus/{corpus_id}/derive-sft"),
+            "{}",
+        ),
+    )
+    .await;
+    assert_eq!(derived.status(), StatusCode::OK);
+    let derived = json_body(derived).await;
+    assert_eq!(derived["record_count"], 9);
+    assert_eq!(derived["approved_count"], 0);
+    assert_eq!(derived["pending_count"], 9);
+    assert_eq!(derived["unverified_license_count"], 9);
+    let derived_detail = send(
+        &app,
+        get_request(&format!(
+            "/api/language/corpus/{}",
+            derived["corpus_id"].as_str().unwrap()
+        )),
+    )
+    .await;
+    assert_eq!(derived_detail.status(), StatusCode::OK);
+    let derived_detail = json_body(derived_detail).await;
+    assert_eq!(derived_detail["parent_corpus_id"], corpus_id);
+    assert_eq!(derived_detail["records"][0]["review"]["status"], "pending");
+    assert_eq!(
+        derived_detail["records"][0]["source_license_verified"],
+        false
+    );
+    assert_eq!(derived_detail["records"][0]["task_type"], "contextual_qa");
+    assert!(
+        derived_detail["records"][0]["response"]
+            .as_str()
+            .unwrap()
+            .len()
+            >= 40
+    );
+}
+
+#[tokio::test]
+async fn collected_vietnamese_wikipedia_seed_passes_corpus_schema_and_stays_pending() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../data/raw/text/vi/wikipedia_vi_candidates.jsonl");
+    let contents = std::fs::read_to_string(&path).expect("collected candidate corpus exists");
+    let temp = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(temp.path()));
+    let response = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/language/corpus?filename=wikipedia_vi_candidates.jsonl")
+            .header("content-type", "application/x-ndjson")
+            .body(Body::from(contents))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["record_count"], 44);
+    assert_eq!(body["approved_count"], 0);
+    assert_eq!(body["pending_count"], 44);
+    assert_eq!(body["status"], "pending_review");
+    assert_eq!(body["domain_counts"].as_object().unwrap().len(), 11);
+    assert_eq!(body["task_counts"]["pretraining_text"], 44);
+    assert_eq!(body["unverified_license_count"], 44);
+    let corpus_id = body["corpus_id"].as_str().unwrap();
+    let quality = send(
+        &app,
+        get_request(&format!("/api/language/corpus/{corpus_id}/quality")),
+    )
+    .await;
+    assert_eq!(quality.status(), StatusCode::OK);
+    let quality = json_body(quality).await;
+    assert_eq!(quality["record_count"], 44);
+    assert_eq!(quality["review_status_counts"]["pending"], 44);
+    assert_eq!(quality["review_status_counts"]["approved"], 0);
+    assert_eq!(quality["review_status_counts"]["needs_revision"], 0);
+    assert_eq!(quality["review_status_counts"]["rejected"], 0);
+    assert_eq!(quality["license_unverified_count"], 44);
+    assert_eq!(quality["license_evidence_missing_count"], 44);
+    assert_eq!(quality["split"]["approved_exportable_records"], 0);
+    assert_eq!(quality["split"]["ready"], false);
+    assert_eq!(quality["export_readiness"]["ready"], false);
+    assert!(!quality["export_readiness"]["blocking_reasons"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn knowledge_base_bm25_search_requires_approval_and_verifies_source_hash() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(temp.path()));
+    let upload = json!({
+        "title":"Tài liệu Rust ownership",
+        "publisher":"Rust Project",
+        "source_url":"https://doc.rust-lang.org/book/ch04-00-understanding-ownership.html",
+        "license":"CC-BY-4.0",
+        "license_url":"https://creativecommons.org/licenses/by/4.0/",
+        "content":"Rust ownership là hệ thống quản lý quyền sở hữu bộ nhớ. Mỗi giá trị có một owner. Borrowing cho phép mượn tham chiếu mà không chuyển quyền sở hữu."
+    });
+    let mut unlicensed = upload.clone();
+    unlicensed["license"] = json!("ALL-RIGHTS-RESERVED");
+    let response = send(
+        &app,
+        json_request("POST", "/api/language/knowledge", &unlicensed.to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let response = send(
+        &app,
+        json_request("POST", "/api/language/knowledge", &upload.to_string()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let document = json_body(response).await;
+    assert_eq!(document["status"], "pending_review");
+    let document_id = document["document_id"].as_str().unwrap().to_owned();
+
+    let search_body = json!({"query":"Rust ownership quyền sở hữu bộ nhớ","top_k":3});
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/knowledge/search",
+            &search_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await["count"],
+        0,
+        "pending sources must not be retrievable"
+    );
+
+    let review =
+        json!({"approved":true,"reviewer":"teacher","notes":"Đã kiểm tra nguồn và quyền sử dụng."});
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/knowledge/{document_id}/review"),
+            &review.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/knowledge/search",
+            &search_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let results = json_body(response).await;
+    assert_eq!(results["retrieval"], "BM25");
+    assert_eq!(results["count"], 1);
+    assert_eq!(results["results"][0]["title"], "Tài liệu Rust ownership");
+    assert!(results["results"][0]["citation_id"]
+        .as_str()
+        .unwrap()
+        .starts_with(&document_id));
+    assert!(results["results"][0]["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("quyền sở hữu"));
+
+    let source_path = temp
+        .path()
+        .join("data/language/knowledge")
+        .join(&document_id)
+        .join("source.txt");
+    fs::write(&source_path, "tampered source").unwrap();
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/knowledge/search",
+            &search_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await["count"],
+        0,
+        "tampered source must be excluded from retrieval"
+    );
+    fs::write(&source_path, upload["content"].as_str().unwrap()).unwrap();
+    let chunks_path = source_path.with_file_name("chunks.jsonl");
+    fs::write(
+        &chunks_path,
+        "{\"chunk_index\":0,\"text\":\"forged content\"}\n",
+    )
+    .unwrap();
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/knowledge/search",
+            &search_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await["count"],
+        0,
+        "tampered derived chunks must be excluded from retrieval"
+    );
+}
+
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+fn image_state(root: &Path) -> AppState {
+    AppState::from_checkpoint(root.join("models/checkpoints/best.json"), None)
+        .with_root(root)
+        .with_registry_dir(root.join("models/registry"))
+        .with_api_key(Some("image-secret".to_string()))
+}
+
+#[tokio::test]
+async fn image_lab_requires_auth_and_reports_missing_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(image_state(dir.path()));
+
+    let response = send(&app, get_request("/api/images")).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let key = [("x-api-key", "image-secret")];
+    let response = send_with_headers(&app, "GET", "/api/images", None, &key).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["dataset"]["exists"], false);
+    assert_eq!(body["classifier"]["checkpoint_exists"], false);
+    assert_eq!(body["vae"]["checkpoint_exists"], false);
+    assert_eq!(body["generated"], Value::Null);
+    assert!(!body["limitations"].as_array().unwrap().is_empty());
+    assert_eq!(
+        body["supported_decode_formats"],
+        json!(["png", "jpeg", "bmp"])
+    );
+
+    // Missing dataset / checkpoint errors are explicit 404s, not fake results.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/train",
+        Some(r#"{"epochs":2}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/vae/train",
+        Some(r#"{"epochs":2}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/predict",
+        Some(r#"{"image":"data/raw/images/shapes/circle/0000.png"}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/vae/generate",
+        Some(r#"{"samples_per_class":1}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn image_lab_end_to_end_dataset_train_predict_train_vae_generate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = build_router(image_state(root));
+    let key = [("x-api-key", "image-secret")];
+
+    // 1. Synthetic PNG dataset.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/dataset",
+        Some(r#"{"per_class":10,"image_size":24,"seed":42}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["total_images"], 30);
+    assert_eq!(body["classes"], json!(["circle", "square", "cross"]));
+    assert!(root
+        .join("data/raw/images/shapes/circle/0000.png")
+        .is_file());
+    assert!(root.join("data/raw/images/shapes/manifest.json").is_file());
+
+    // Invalid config and traversal attempts are rejected with 400.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/dataset",
+        Some(r#"{"classes":["circle"],"per_class":0}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/train",
+        Some(r#"{"data_dir":"../outside"}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Preview one dataset image with the API key.
+    let response = send_with_headers(
+        &app,
+        "GET",
+        "/api/images/dataset/file?path=circle/0000.png",
+        None,
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        "image/png"
+    );
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&bytes[..8], &PNG_SIGNATURE);
+    for bad in ["../models/x.png", "..%2F..%2FCargo.toml", "manifest.json"] {
+        let response = send_with_headers(
+            &app,
+            "GET",
+            &format!("/api/images/dataset/file?path={bad}"),
+            None,
+            &key,
+        )
+        .await;
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+            ),
+            "preview path {bad} produced {}",
+            response.status()
+        );
+    }
+    let response = send_with_headers(
+        &app,
+        "GET",
+        "/api/images/dataset/file?path=circle/missing.png",
+        None,
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // 3. Train the image classifier.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/train",
+        Some(r#"{"epochs":30,"image_size":16,"hidden_size":24,"batch_size":10,"seed":42}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(
+        body["metadata"]["classes"],
+        json!(["circle", "cross", "square"])
+    );
+    assert_eq!(body["metadata"]["epochs_run"], 30);
+    assert!(
+        body["metadata"]["best_val_accuracy"].as_f64().unwrap() >= 0.8,
+        "classifier accuracy too low: {body}"
+    );
+    assert_eq!(body["history"].as_array().unwrap().len(), 30);
+    assert!(root.join("models/image/shapes-classifier.json").is_file());
+    assert!(root.join("reports/images/shapes-classifier.json").is_file());
+
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/train",
+        Some(r#"{"epochs":0}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Predict a dataset image.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/predict",
+        Some(r#"{"image":"data/raw/images/shapes/circle/0000.png","top_k":3}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["predicted_class"], "circle");
+    let probabilities = body["probabilities"].as_array().unwrap();
+    assert_eq!(probabilities.len(), 3);
+    assert_eq!(probabilities[0]["class"], "circle");
+    let total: f64 = probabilities
+        .iter()
+        .map(|item| item["probability"].as_f64().unwrap())
+        .sum();
+    assert!((total - 1.0).abs() < 1e-4, "probabilities must sum to 1");
+    assert!(
+        (probabilities[0]["probability"].as_f64().unwrap() - body["confidence"].as_f64().unwrap())
+            .abs()
+            < 1e-9
+    );
+
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/predict",
+        Some(r#"{"image":"../Cargo.toml"}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/predict",
+        Some(r#"{"image":"data/raw/images/shapes/circle/nope.png"}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // 5. Train the tiny class-conditional VAE.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/vae/train",
+        Some(r#"{"epochs":20,"image_size":16,"hidden_size":32,"latent_dim":4,"batch_size":10,"seed":42}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(
+        body["metadata"]["classes"],
+        json!(["circle", "cross", "square"])
+    );
+    assert_eq!(body["metadata"]["epochs_run"], 20);
+    assert_eq!(body["history"].as_array().unwrap().len(), 20);
+    assert!(body["metadata"]["final_val_mse"].as_f64().unwrap() < 0.12);
+    assert!(root.join("models/image/shapes-vae.json").is_file());
+    assert!(root.join("reports/images/shapes-vae.json").is_file());
+
+    // 6. Generate samples and fetch one PNG back through the protected route.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/vae/generate",
+        Some(r#"{"samples_per_class":1,"scale":2,"seed":7}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let manifest = json_body(response).await;
+    assert_eq!(manifest["items"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        (manifest["width"].as_u64(), manifest["height"].as_u64()),
+        (Some(32), Some(32))
+    );
+    let first = &manifest["items"][0];
+    let file = first["file"].as_str().unwrap().to_string();
+    let response = send_with_headers(
+        &app,
+        "GET",
+        &format!("/api/images/generated/{file}"),
+        None,
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        "image/png"
+    );
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&bytes[..8], &PNG_SIGNATURE);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        first["sha256"].as_str().unwrap()
+    );
+
+    // Unauthenticated fetch is refused; bad names and unknown classes fail cleanly.
+    let response = send(&app, get_request(&format!("/api/images/generated/{file}"))).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response =
+        send_with_headers(&app, "GET", "/api/images/generated/notes.txt", None, &key).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response =
+        send_with_headers(&app, "GET", "/api/images/generated/missing.png", None, &key).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/vae/generate",
+        Some(r#"{"samples_per_class":1,"classes":["triangle"]}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/vae/generate",
+        Some(r#"{"samples_per_class":1,"scale":0}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Status endpoint now reflects all stored artifacts.
+    let response = send_with_headers(&app, "GET", "/api/images", None, &key).await;
+    let status = json_body(response).await;
+    assert_eq!(status["dataset"]["exists"], true);
+    assert_eq!(status["classifier"]["checkpoint_exists"], true);
+    assert_eq!(status["vae"]["checkpoint_exists"], true);
+    assert!(status["generated"]["items"].as_array().unwrap().len() == 3);
+}
+
+#[tokio::test]
+async fn register_model_without_checkpoint_uses_currently_served_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let initial = softmax_checkpoint(vec![0.0; 12], [20.0, 0.0, 0.0], 0.6);
+    let replacement = softmax_checkpoint(vec![0.0; 12], [0.0, 20.0, 0.0], 0.9);
+    replacement.save(&root.join("replacement.json")).unwrap();
+
+    let state = AppState::from_checkpoint(root.join("models/checkpoints/best.json"), Some(initial))
+        .with_root(root)
+        .with_registry_dir(root.join("models/registry"));
+    let app = build_router(state);
+
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            "/models",
+            r#"{"name":"alpha","checkpoint":"replacement.json","serve":true}"#,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = send(
+        &app,
+        json_request("POST", "/models", r#"{"name":"copy","serve":false}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["registered"]["version"], 1);
+    let copied = Checkpoint::load(&root.join("models/registry/copy/v1.json")).unwrap();
+    assert_eq!(
+        copied.metadata.val_accuracy, 0.9,
+        "default copy must register the currently served checkpoint, not the stale default path"
+    );
+}
+
+#[tokio::test]
+async fn image_lab_uploaded_images_feed_training_and_prediction() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = build_router(image_state(root));
+    let key = [("x-api-key", "image-secret")];
+
+    // Base synthetic dataset: two classes, 4 images each at 16 px.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/dataset",
+        Some(r#"{"classes":["circle","square"],"per_class":4,"image_size":16,"seed":7}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let circle_bytes = fs::read(root.join("data/raw/images/shapes/circle/0000.png")).unwrap();
+    let circle_alt = fs::read(root.join("data/raw/images/shapes/circle/0001.png")).unwrap();
+    let square_bytes = fs::read(root.join("data/raw/images/shapes/square/0000.png")).unwrap();
+
+    // Prediction upload before training is an explicit 404.
+    let response = send_raw_upload(
+        &app,
+        "/api/images/classifier/predict-upload?filename=probe.png",
+        circle_bytes.clone(),
+        Some("image-secret"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Unauthenticated upload is refused.
+    let response = send_raw_upload(
+        &app,
+        "/api/images/dataset/upload?class=ring&filename=ring.png",
+        circle_bytes.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Upload two images under a new class; they must appear in status and training.
+    let response = send_raw_upload(
+        &app,
+        "/api/images/dataset/upload?class=ring&filename=ring%20one.PNG",
+        circle_bytes.clone(),
+        Some("image-secret"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let uploaded = json_body(response).await;
+    assert_eq!(uploaded["class"], "ring");
+    assert_eq!(
+        (uploaded["width"].as_u64(), uploaded["height"].as_u64()),
+        (Some(16), Some(16))
+    );
+    let first_path = uploaded["path"].as_str().unwrap().to_string();
+    assert!(
+        first_path.starts_with("ring/ring_one_"),
+        "unexpected path: {first_path}"
+    );
+    assert!(first_path.ends_with(".png"));
+    assert_eq!(
+        uploaded["sha256"],
+        format!("{:x}", Sha256::digest(&circle_bytes))
+    );
+    assert!(root
+        .join("data/raw/images/shapes")
+        .join(&first_path)
+        .is_file());
+
+    let response = send_raw_upload(
+        &app,
+        "/api/images/dataset/upload?class=ring&filename=ring-two.png",
+        square_bytes.clone(),
+        Some("image-secret"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let uploaded_second = json_body(response).await;
+    assert_eq!(uploaded_second["dataset_uploads"], 2);
+    assert!(root.join("data/raw/images/shapes/uploads.json").is_file());
+
+    // Preview the uploaded dataset image through the existing protected route.
+    let response = send_with_headers(
+        &app,
+        "GET",
+        &format!("/api/images/dataset/file?path={first_path}"),
+        None,
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_TYPE],
+        "image/png"
+    );
+
+    // Invalid uploads are rejected without writing dataset entries.
+    for (uri, bytes) in [
+        (
+            "/api/images/dataset/upload?class=../evil&filename=x.png",
+            circle_bytes.clone(),
+        ),
+        (
+            "/api/images/dataset/upload?class=Ring&filename=x.png",
+            circle_bytes.clone(),
+        ),
+        (
+            "/api/images/dataset/upload?class=ring&filename=../x.png",
+            circle_bytes.clone(),
+        ),
+        (
+            "/api/images/dataset/upload?class=ring&filename=notes.txt",
+            circle_bytes.clone(),
+        ),
+        (
+            "/api/images/dataset/upload?class=ring&filename=fake.png",
+            b"not an image".to_vec(),
+        ),
+        (
+            "/api/images/dataset/upload?class=ring&filename=empty.png",
+            Vec::new(),
+        ),
+        (
+            "/api/images/dataset/upload?class=ring&filename=anim.gif",
+            b"GIF89a\x01\x00\x01\x00".to_vec(),
+        ),
+    ] {
+        let response = send_raw_upload(&app, uri, bytes, Some("image-secret")).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "uri {uri} should be rejected"
+        );
+    }
+    let status = json_body(send_with_headers(&app, "GET", "/api/images", None, &key).await).await;
+    assert_eq!(status["dataset"]["uploaded_count"], 2);
+    assert_eq!(status["dataset"]["uploads"].as_array().unwrap().len(), 2);
+    assert_eq!(status["dataset"]["max_upload_bytes"], 16 * 1024 * 1024);
+
+    // Train the classifier: the uploaded "ring" class must be included.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/train",
+        Some(r#"{"epochs":16,"image_size":16,"hidden_size":24,"batch_size":8,"seed":7}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let trained = json_body(response).await;
+    assert_eq!(
+        trained["metadata"]["classes"],
+        json!(["circle", "ring", "square"])
+    );
+    assert_eq!(trained["dataset"]["class_counts"]["ring"], 2);
+
+    // Classify an uploaded probe image without writing into the dataset folder.
+    for uri in [
+        "/api/images/classifier/predict-upload?filename=../probe.png",
+        "/api/images/classifier/predict-upload?filename=probe.gif",
+        "/api/images/classifier/predict-upload?filename=probe.png&top_k=0",
+        "/api/images/classifier/predict-upload?filename=probe.png&top_k=257",
+    ] {
+        let response = send_raw_upload(&app, uri, circle_bytes.clone(), Some("image-secret")).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "uri {uri} should be rejected"
+        );
+    }
+    let response = send_raw_upload(
+        &app,
+        "/api/images/classifier/predict-upload?filename=probe.png",
+        b"not an image".to_vec(),
+        Some("image-secret"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let response = send_raw_upload(
+        &app,
+        "/api/images/classifier/predict-upload?filename=My%20Probe.PNG&top_k=3",
+        circle_alt.clone(),
+        Some("image-secret"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let prediction = json_body(response).await;
+    assert_eq!(prediction["source_filename"], "My Probe.PNG");
+    assert_eq!(
+        (prediction["width"].as_u64(), prediction["height"].as_u64()),
+        (Some(16), Some(16))
+    );
+    let stored_path = prediction["path"].as_str().unwrap().to_string();
+    assert!(
+        stored_path.starts_with("data/raw/images/uploads/my_probe_"),
+        "unexpected stored path: {stored_path}"
+    );
+    assert!(root.join(&stored_path).is_file());
+    assert_eq!(stored_path, prediction["uploaded_path"].as_str().unwrap());
+    let probs = prediction["probabilities"].as_array().unwrap();
+    assert_eq!(probs.len(), 3);
+    for pair in probs.windows(2) {
+        assert!(
+            pair[0]["probability"].as_f64().unwrap() >= pair[1]["probability"].as_f64().unwrap(),
+            "probabilities must be sorted descending"
+        );
+    }
+    let total: f64 = probs
+        .iter()
+        .map(|item| item["probability"].as_f64().unwrap())
+        .sum();
+    assert!((total - 1.0).abs() < 1e-4);
+    assert!(
+        (prediction["confidence"].as_f64().unwrap() - probs[0]["probability"].as_f64().unwrap())
+            .abs()
+            < 1e-9
+    );
+    let predicted = prediction["predicted_class"].as_str().unwrap();
+    assert!(["circle", "ring", "square"].contains(&predicted));
+
+    // top_k truncates the returned probabilities after sorting.
+    let response = send_raw_upload(
+        &app,
+        "/api/images/classifier/predict-upload?filename=My%20Probe.PNG&top_k=1",
+        circle_alt.clone(),
+        Some("image-secret"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let top_one = json_body(response).await;
+    let one_prob = top_one["probabilities"].as_array().unwrap();
+    assert_eq!(one_prob.len(), 1);
+    assert_eq!(one_prob[0]["class"], predicted);
+    assert!(
+        (top_one["confidence"].as_f64().unwrap() - one_prob[0]["probability"].as_f64().unwrap())
+            .abs()
+            < 1e-9
+    );
+
+    // The default predict endpoint still accepts workspace-relative paths.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/predict",
+        Some(&format!(r#"{{"image":"{stored_path}","top_k":2}}"#)),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let from_path = json_body(response).await;
+    assert_eq!(from_path["predicted_class"], prediction["predicted_class"]);
+}
+
+#[tokio::test]
+async fn evaluation_set_schema_tracks_six_benchmark_domains_and_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(dir.path()));
+    let categories = [
+        "conversation",
+        "general_knowledge",
+        "reasoning",
+        "coding",
+        "rag_citations",
+        "multi_turn_memory",
+    ];
+    let cases = categories
+        .iter()
+        .enumerate()
+        .map(|(index, category)| {
+            json!({
+                "category": category,
+                "instruction": format!("Câu hỏi benchmark {index}"),
+                "expected_response": format!("Đáp án tham chiếu {index}"),
+                "source_reference": format!("authored://benchmark/{index}"),
+                "scoring_rubric": "Đánh giá độ chính xác và tính đầy đủ."
+            })
+        })
+        .collect::<Vec<_>>();
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/evaluation-sets",
+            &json!({"name":"Hana benchmark schema test","partition":"test","cases":cases})
+                .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let metadata = json_body(response).await;
+    assert_eq!(metadata["partition"], "test");
+    assert_eq!(metadata["benchmark_version"], 1);
+    assert_eq!(metadata["case_count"], 6);
+    assert_eq!(metadata["training_eligible"], false);
+    for category in categories {
+        assert_eq!(metadata["category_counts"][category], 1);
+    }
 }

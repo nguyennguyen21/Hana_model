@@ -50,9 +50,11 @@ Hana kiểm tra dữ liệu, tạo split phân tầng và báo cáo chất lư�
 - Huấn luyện hoàn tất **không tự động thay model đang phục vụ**; đăng ký/activate là thao tác riêng.
 - API chỉ cho chạy **một training job tại một thời điểm** để tránh các job ghi đè checkpoint/metrics của nhau.
 
-CSV phải dùng các cột tên chính xác `f0..fN-1` và `target`, mọi feature phải là số. Không hỗ trợ
-upload ảnh/audio/video, text, dữ liệu chưa gán nhãn hoặc tự suy luận cột nhãn trong trang này. Các
-tham số training (epochs, learning rate, batch size, seed và model defaults) lấy từ `configs/train.json`.
+CSV phải dùng các cột tên chính xác `f0..fN-1` và `target`, mọi feature phải là số. Trang này không hỗ
+trợ upload ảnh/audio/video, text, dữ liệu chưa gán nhãn hoặc tự suy luận cột nhãn. Ảnh có luồng riêng ở
+**Image Lab** (tải ảnh theo class vào dataset và dự đoán ảnh tải lên), không dùng cho pipeline phân loại
+bảng. Các tham số training (epochs, learning rate, batch size, seed và model defaults) lấy từ
+`configs/train.json`.
 
 ## Huấn luyện Transformer hội thoại từ đầu
 
@@ -68,6 +70,25 @@ Transformer text. Chatbox dùng `POST /api/language/transformer/chat/generate` v
 nhưng chất lượng trả lời phụ thuộc dữ liệu thật; hiện chưa có corpus hội thoại đã được cung cấp để xác nhận
 Hana trả lời tiếng Việt tốt.
 
+`GET /api/language` trả thêm `conversation_pipeline`: trạng thái SHA-256 của từng corpus, số bản ghi
+approved/pending, các cổng license/evidence/privacy/factuality/safety, số lượng train/validation/test
+đủ điều kiện và tình trạng Transformer/SFT checkpoint. Đây là báo cáo readiness chỉ đọc, không tự duyệt
+dữ liệu và không thay thế bước xác minh trong API export/training.
+
+Luồng production cần dùng `POST /api/language/transformer/train` với `export_id` của corpus đã duyệt,
+sau đó `POST /api/language/transformer/chat/train-from-export` với đúng export và base checkpoint có
+provenance trùng khớp. Endpoint này chỉ tạo candidate trong trạng thái `candidate_pending_approval`;
+không tự cập nhật `models/language/chat/latest.json` và candidate bị từ chối ở API Hana Chat production.
+Người kiểm duyệt phải xem held-out test evaluation, xác nhận `used_for_gradient_updates=false`, chạy một
+conversation benchmark `test` đủ sáu nhóm, chấm từng case 1–5 và gọi
+`POST /api/language/transformer/chat/candidates/{model_id}/promote` với `approve: true`, reviewer và
+`benchmark_run_id`. API promotion kiểm tra checkpoint/run/set SHA-256, partition test, test-set lock,
+đủ sáu nhóm, nguồn đáp án, rubric và human ratings cùng export manifest/base checkpoint/pretraining task
+trước khi ghi approval audit và cập nhật `latest.json`. Benchmark run được gắn vào candidate report và
+không cho sửa rating sau promotion. Endpoint `POST /api/language/transformer/chat/train`
+cùng dataset JSONL nhập trực tiếp vẫn chỉ là SFT thử nghiệm, gắn `experimental_unverified_direct_sft`
+và không đủ điều kiện promote.
+
 ### Kho Dataset hội thoại
 
 - `POST /api/language/datasets/upload?filename=<name>.jsonl` nhận JSONL UTF-8 (tối đa 5 MiB).
@@ -82,13 +103,52 @@ Hana trả lời tiếng Việt tốt.
 - `POST /api/language/datasets/{dataset_id}/records/{index}` nhận `{ "record": {"instruction":"...", "input":"...", "response":"..."}, "approved": true }`; thao tác tạo dataset con mới, tăng `version_number`, lưu `parent_dataset_id`, tính hash mới và giữ nguyên cả thư mục cha lẫn `source.jsonl`. `reviewed_indices` ghi nhận các dòng được người dùng duyệt.
 - `POST /api/language/datasets/{dataset_id}/splits` nhận `{ "validation_fraction": 0.2, "seed": 42 }`, tạo manifest bất biến dưới `splits/<split_id>.json`. Nhóm theo instruction + input đã chuẩn hóa để các câu hỏi trùng không rơi vào hai tập khác nhau. `GET .../splits` liệt kê manifest. Gửi thêm `split_id` khi gọi chat/train để pipeline dùng đúng index đã lưu; API kiểm tra dataset hash và manifest SHA-256 trước khi train.
 - `GET /api/language/experiments` và `GET /api/language/experiments/compare?run_ids=id1,id2` trả loss cuối, config, dataset/split hash và checkpoint SHA-256 để so sánh. Loss vẫn chỉ là chẩn đoán quá trình tối ưu.
-- `POST /api/language/evaluation-sets` nhận `{ "name": "...", "cases": [{"instruction":"...", "input":"...", "expected_response":"..."}] }` (2–500 cases). Bộ kiểm thử được lưu riêng trong `data/language/evaluation/sets/` và đánh dấu `training_eligible: false`; không có đường dẫn để SFT lấy dữ liệu từ đây.
-- `POST /api/language/evaluation-sets/{evaluation_set_id}/run` sinh câu trả lời bằng một instruction checkpoint và lưu run/checkpoint hash; exact-match là so khớp chuỗi chuẩn hóa, không phải điểm hiểu ngữ nghĩa. Người dùng chấm từng câu 1–5 và ghi nhận xét qua `POST /api/language/evaluation-runs/{run_id}/ratings`.
-- `GET /api/language/evaluation-sets` và `GET /api/language/evaluation-runs` liệt kê test sets và kết quả. Dashboard có editor từng dòng, duyệt, split manifest, so sánh experiment và đánh giá thủ công.
+- `POST /api/language/evaluation-sets` nhận `{ "name": "...", "partition": "validation|test", "cases": [...] }` (2–500 cases). Mỗi case có `category` thuộc `conversation`, `general_knowledge`, `reasoning`, `coding`, `rag_citations`, `multi_turn_memory`; thêm `source_reference` và `scoring_rubric` để truy vết đáp án chuẩn. Partition mặc định là `validation`. Metadata ghi `benchmark_version`, category counts, SHA-256 và `training_eligible: false`; SFT không đọc evaluation sets.
+- `POST /api/language/evaluation-sets/{evaluation_set_id}/run` sinh câu trả lời bằng checkpoint đã chọn và lưu checkpoint hash, partition, category summary cùng từng kết quả. Validation có thể chạy lại để phát triển; test partition được khóa bằng thao tác tạo file độc quyền và chỉ cho phép một lần chạy thành công. Nếu tiến trình dừng bất thường trong lúc test, marker được giữ lại theo hướng fail-closed; người quản trị cần kiểm tra thủ công trước khi tạo phiên bản test mới. Exact-match là so khớp chuỗi chuẩn hóa, không phải điểm hiểu ngữ nghĩa. Người dùng chấm từng câu 1–5 và ghi nhận xét qua `POST /api/language/evaluation-runs/{run_id}/ratings`.
+- `GET /api/language/evaluation-sets` và `GET /api/language/evaluation-runs` liệt kê các partition và kết quả. Dashboard hiển thị nhóm benchmark, nguồn đáp án, rubric, category summary và đánh giá thủ công. Với `multi_turn_memory`, trường `input` chứa transcript/context hội thoại trước đó; hệ thống chưa tự động chứng minh khả năng ghi nhớ dài hạn.
 - Cũng có thể tiếp tục gửi `records` trực tiếp như trước. Không được gửi đồng thời `records` và `dataset_id`.
 - Dataset hội thoại không dùng chung thư mục `data/processed` và không ghi đè checkpoint phân loại `models/checkpoints/best.json`.
 
-Lưu ý: hiện chưa có nhập nhiều file trong một thao tác, undo/merge nhánh dataset hoặc split test tự động trong Training Split Manager. Split manifest hiện là train/validation; bộ test độc lập được quản lý riêng trong Evaluation Center. Khi không chọn manifest, SFT vẫn dùng split mặc định theo record như trước.
+Lưu ý: hiện chưa có nhập nhiều file trong một thao tác, undo/merge nhánh dataset hoặc split test tự động trong Training Split Manager. Split manifest hiện là train/validation; validation/test benchmark được tạo thành các evaluation set riêng. Người dùng phải giữ test cases kín và chỉ tạo test run sau khi chốt candidate; hệ thống khóa mỗi test set sau lần chạy thành công nhưng không tự xác minh chất lượng nguồn tham chiếu hay ngăn người dùng tạo một test set mới từ cùng nội dung.
+
+## Image Lab API
+
+Image Lab (`GET /api/images`) trả về manifest dataset, metadata/report classifier & VAE, ảnh sinh gần
+nhất, defaults, limitations và `dataset.uploads` (ảnh người dùng đã thêm vào dataset). Các endpoint đều
+nằm trong middleware xác thực (`x-api-key` hoặc `Authorization: Bearer`); thiếu khóa trả `401`.
+
+- `POST /api/images/dataset` — body JSON `{ "classes"?: ["circle","square","cross"], "per_class"?: 24,
+  "image_size"?: 32, "seed"?: 42 }`; tạo PNG tổng hợp dưới `data/raw/images/shapes/<class>/` kèm `manifest.json`.
+- `POST /api/images/dataset/upload?class=<class>&filename=<name>` — body là bytes ảnh PNG/JPEG/BMP
+  (tối đa 16 MiB/request). `class` khớp `[a-z0-9_-]{1,32}`; `filename` chỉ là tên tệp (không chứa `/`, `\`),
+  extension phải là `.png/.jpg/.jpeg/.bmp`. Ảnh được preflight + decode pixel có giới hạn rồi lưu thành
+  `<stem>_<sha256[:12]>.<ext>` trong thư mục class; metadata ghi vào `data/raw/images/shapes/uploads.json`.
+  Class cần ít nhất 2 ảnh để chia train/validation; sau khi thêm phải train lại classifier/VAE.
+  Ảnh/định dạng/class/tên tệp sai trả `400`, thiếu auth `401`, đang có job ảnh khác trả `409`.
+- `GET /api/images/dataset/file?path=<class>/<file>` — xem trước ảnh dataset (PNG/JPEG/BMP, tối đa 16 MiB).
+- `POST /api/images/classifier/train` — body JSON `{ "data_dir"?: "...", "epochs"?: 30, "image_size"?: 16,
+  "hidden_size"?: 32, "learning_rate"?: 0.01, "batch_size"?: 16, "l2"?: 0.0001, "val_fraction"?: 0.2,
+  "seed"?: 42 }`; lưu checkpoint `models/image/shapes-classifier.json` và report
+  `reports/images/shapes-classifier.json`.
+- `POST /api/images/classifier/predict` — body `{ "image": "<workspace-relative path>", "top_k"?: 8 }`.
+- `POST /api/images/classifier/predict-upload?filename=<name>&top_k=<k>` — body là bytes ảnh PNG/JPEG/BMP
+  (tối đa 16 MiB/request). Ảnh hợp lệ được lưu tại `data/raw/images/uploads/<stem>_<sha256[:12]>.<ext>`
+  (không ghi vào dataset), rồi phân loại bằng checkpoint hiện tại; response gồm `predicted_class`,
+  `confidence`, `probabilities` (đã sort và truncate theo `top_k`), `path`, `uploaded_path`,
+  `source_filename`, `width`, `height`, `bytes`, `sha256`. Chưa có checkpoint trả `404`; ảnh/định dạng/
+  `top_k`/tên tệp sai trả `400`.
+- `POST /api/images/vae/train` — body JSON `{ "data_dir"?: "...", "epochs"?: 25, "image_size"?: 16,
+  "hidden_size"?: 48, "latent_dim"?: 6, "learning_rate"?: 0.01, "beta"?: 0.02, "batch_size"?: 16,
+  "val_fraction"?: 0.2, "seed"?: 42 }`; lưu `models/image/shapes-vae.json` + `reports/images/shapes-vae.json`.
+- `POST /api/images/vae/generate` — body JSON `{ "samples_per_class"?: 2, "scale"?: 4, "seed"?: 42,
+  "classes"?: ["circle"] }`; xóa các file `*.png` cũ trong `reports/images/generated/` rồi sinh PNG mới
+  kèm `manifest.json`; response là manifest (items gồm file, sha256, kích thước, mean intensity...).
+- `GET /api/images/generated/{file}` — tải PNG đã sinh (chỉ chấp nhận tên `*.png` an toàn).
+
+Các job huấn luyện/sinh ảnh chạy trong `spawn_blocking`, giới hạn một job ảnh tại một thời điểm (trả `409`
+nếu bận). Ảnh tải lên được kiểm tra decode bounded PNG/JPEG/BMP; GIF/WebP/TIFF chưa decode được. Đây là
+model ảnh nhỏ thử nghiệm trên ảnh xám (không phải CNN, không pretrained, không text-to-image); chưa có
+dataset ảnh thực tế và hệ thống không kiểm duyệt nội dung ảnh tải lên.
 
 Chạy test API (dùng checkpoint giả lập, không cần train):
 
@@ -105,10 +165,10 @@ docker build -f deployment/Dockerfile -t hana-api .
 docker run --rm -p 8000:8000 hana-api
 ```
 
-Lưu ý: trong môi trường chuyển đổi, Smart App Control chặn chạy `cargo`, nên cả crate `hana-api` lẫn
-Dockerfile chưa được biên dịch/build thử; hãy chạy `cargo test -p hana-api` và `docker build ...` trên
-máy có toolchain hợp lệ trước khi dùng. Sau lần build Cargo đầu tiên, `Cargo.lock` được sinh ra ở gốc dự
-án; nên commit file này để build tái lập được.
+Trạng thái kiểm chứng: `cargo test --workspace` và `cargo check --workspace` đã chạy thành công trên
+workspace hiện tại, bao gồm crate `hana-api`. Docker image chưa được build xác minh trong lượt kiểm tra
+này. Sau lần build Cargo đầu tiên, `Cargo.lock` được sinh ra ở gốc dự án; nên giữ file này để build tái
+lập được.
 
 ## Trước khi lên production
 

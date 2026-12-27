@@ -12,3 +12,7 @@ Dashboard: http://0.0.0.0:8000/
 [hana-api] GET /assets/app.js -> 200 (0.0 ms)
 [hana-api] GET /assets/style.css -> 200 (0.0 ms)
 [hana-api] GET /health -> 200 (0.1 ms)
+[hana-api] GET /api/language -> 200 (0.6 ms)
+[hana-api] POST /api/language/conversations -> 200 (1.1 ms)
+[hana-api] POST /api/language/conversations/hana-chat-1798254945-2/messages -> 400 (0.4 ms)
+[hana-api] DELETE /api/language/conversations/hana-chat-1798254945-2 -> 200 (0.3 ms)

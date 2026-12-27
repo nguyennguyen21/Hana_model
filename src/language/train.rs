@@ -318,6 +318,57 @@ pub fn train_transformer_language_model(
     if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
         bail!("learning_rate must be finite and > 0");
     }
+    let mut indices: Vec<usize> = (0..documents.len()).collect();
+    let mut split_rng = StdRng::seed_from_u64(config.seed);
+    indices.shuffle(&mut split_rng);
+    let validation_documents = ((documents.len() as f64 * DEFAULT_VALIDATION_FRACTION).ceil()
+        as usize)
+        .clamp(1, documents.len() - 1);
+    let (validation_indices, training_indices) = indices.split_at(validation_documents);
+    let training_texts: Vec<String> = training_indices
+        .iter()
+        .map(|&i| documents[i].to_string())
+        .collect();
+    let validation_texts: Vec<String> = validation_indices
+        .iter()
+        .map(|&i| documents[i].to_string())
+        .collect();
+    train_transformer_language_model_with_split(&training_texts, &validation_texts, config)
+}
+
+/// Train on a persisted source-group split. The caller is responsible for
+/// keeping the test partition out of both arguments; tokenizer fitting uses
+/// training documents only.
+pub fn train_transformer_language_model_with_split(
+    training_documents: &[String],
+    validation_documents: &[String],
+    config: &TransformerTrainConfig,
+) -> Result<(TransformerDecoderLanguageModel, TransformerTrainReport)> {
+    let training_texts: Vec<&str> = training_documents
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect();
+    let validation_texts: Vec<&str> = validation_documents
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect();
+    if training_texts.is_empty() || validation_texts.is_empty() {
+        bail!("Explicit Transformer split requires non-empty train and validation documents");
+    }
+    if config.epochs == 0
+        || config.epochs > 500
+        || config.max_vocab < 8
+        || !(1..=8).contains(&config.n_layers)
+    {
+        bail!("epochs must be 1..500, max_vocab must be >= 8 and n_layers must be 1..8");
+    }
+    if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
+        bail!("learning_rate must be finite and > 0");
+    }
     let transformer_config = TransformerConfig {
         d_model: config.d_model,
         n_heads: config.n_heads,
@@ -326,16 +377,6 @@ pub fn train_transformer_language_model(
         ff_hidden_size: config.ff_hidden_size,
         seed: config.seed,
     };
-
-    let mut indices: Vec<usize> = (0..documents.len()).collect();
-    let mut split_rng = StdRng::seed_from_u64(config.seed);
-    indices.shuffle(&mut split_rng);
-    let validation_documents = ((documents.len() as f64 * DEFAULT_VALIDATION_FRACTION).ceil()
-        as usize)
-        .clamp(1, documents.len() - 1);
-    let (validation_indices, training_indices) = indices.split_at(validation_documents);
-    let training_texts: Vec<&str> = training_indices.iter().map(|&i| documents[i]).collect();
-    let validation_texts: Vec<&str> = validation_indices.iter().map(|&i| documents[i]).collect();
     // Transformer training uses character-level BPE so Vietnamese UTF-8
     // characters can be composed into frequent subword units. The legacy
     // bigram trainer intentionally keeps its whitespace tokenizer.
@@ -389,11 +430,36 @@ pub fn train_transformer_language_model(
         training_examples: training_examples.len(),
         validation_documents: validation_texts.len(),
         validation_examples: validation_examples.len(),
-        validation_fraction: validation_texts.len() as f64 / documents.len() as f64,
+        validation_fraction: validation_texts.len() as f64
+            / (training_texts.len() + validation_texts.len()) as f64,
         trained_steps: model.trained_steps,
         history,
     };
     Ok((model, report))
+}
+
+/// Evaluate next-token loss on a completely held-out document partition.
+/// This function never updates model parameters.
+pub fn evaluate_transformer_language_model(
+    model: &TransformerDecoderLanguageModel,
+    texts: &[String],
+) -> Result<(f64, f64, usize)> {
+    let documents: Vec<&str> = texts
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect();
+    if documents.is_empty() {
+        bail!("Cannot evaluate Transformer without held-out documents");
+    }
+    let examples =
+        make_transformer_examples(&model.tokenizer, &documents, model.config.max_seq_len);
+    if examples.is_empty() {
+        bail!("Held-out documents do not produce any next-token examples");
+    }
+    let loss = mean_transformer_loss(model, &examples)?;
+    Ok((loss, loss.exp(), examples.len()))
 }
 
 /// One supervised instruction/response pair for assistant-only fine-tuning.
@@ -615,6 +681,152 @@ pub fn train_transformer_instruction_model_with_split(
         history,
     };
     Ok((model, report))
+}
+
+/// Continue training an existing pretrained Transformer on assistant-only
+/// targets. The tokenizer and model weights are preserved; only training
+/// records and validation records are consumed here, never the test split.
+pub fn fine_tune_transformer_instruction_model_with_split(
+    pretrained_model: &TransformerDecoderLanguageModel,
+    records: &[InstructionRecord],
+    training_indices: &[usize],
+    validation_indices: &[usize],
+    config: &TransformerTrainConfig,
+) -> Result<(TransformerDecoderLanguageModel, TransformerTrainReport)> {
+    if records.len() < 2
+        || records
+            .iter()
+            .any(|record| record.instruction.trim().is_empty() || record.response.trim().is_empty())
+    {
+        bail!("Provide at least two non-empty instruction/response records");
+    }
+    if config.d_model != pretrained_model.config.d_model
+        || config.n_heads != pretrained_model.config.n_heads
+        || config.n_layers != pretrained_model.config.n_layers
+        || config.max_seq_len != pretrained_model.config.max_seq_len
+        || config.ff_hidden_size != pretrained_model.config.ff_hidden_size
+    {
+        bail!("SFT architecture must match the pretrained checkpoint; tokenizer and dimensions are immutable");
+    }
+    if config.epochs == 0
+        || config.epochs > 500
+        || config.max_vocab < 8
+        || !(1..=8).contains(&config.n_layers)
+    {
+        bail!("epochs must be 1..500, max_vocab must be >= 8 and n_layers must be 1..8");
+    }
+    if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
+        bail!("learning_rate must be finite and > 0");
+    }
+    if training_indices.is_empty() || validation_indices.is_empty() {
+        bail!("Explicit SFT split requires non-empty train and validation partitions");
+    }
+    let mut selected = std::collections::HashSet::new();
+    for &index in training_indices.iter().chain(validation_indices.iter()) {
+        if index >= records.len() || !selected.insert(index) {
+            bail!("Explicit SFT split contains an invalid or repeated record index");
+        }
+    }
+    if selected.len() != records.len() {
+        bail!("Explicit SFT split must cover every train/validation record exactly once");
+    }
+
+    let training_records: Vec<&InstructionRecord> = training_indices
+        .iter()
+        .map(|&index| &records[index])
+        .collect();
+    let validation_records: Vec<&InstructionRecord> = validation_indices
+        .iter()
+        .map(|&index| &records[index])
+        .collect();
+    let training_examples = make_instruction_examples(
+        &pretrained_model.tokenizer,
+        &training_records,
+        config.max_seq_len,
+    );
+    let validation_examples = make_instruction_examples(
+        &pretrained_model.tokenizer,
+        &validation_records,
+        config.max_seq_len,
+    );
+    if training_examples.is_empty() || validation_examples.is_empty() {
+        bail!(
+            "Each SFT train/validation record must produce at least one assistant response token"
+        );
+    }
+    let total_steps = training_examples
+        .len()
+        .checked_mul(config.epochs)
+        .ok_or_else(|| anyhow::anyhow!("SFT training step count overflow"))?;
+    if total_steps > 5_000_000 {
+        bail!("SFT job exceeds the 5,000,000 training-step safety limit");
+    }
+
+    let mut model = pretrained_model.clone();
+    let initial_steps = model.trained_steps;
+    let mut shuffled_examples = training_examples.clone();
+    let mut rng = StdRng::seed_from_u64(config.seed.wrapping_add(1));
+    let mut history = Vec::with_capacity(config.epochs);
+    for epoch in 1..=config.epochs {
+        shuffled_examples.shuffle(&mut rng);
+        for example in &shuffled_examples {
+            model.train_example(&example.context, example.target, config.learning_rate)?;
+        }
+        let train_loss = mean_transformer_loss(&model, &training_examples)?;
+        let validation_loss = mean_transformer_loss(&model, &validation_examples)?;
+        history.push(TransformerEpochMetrics {
+            epoch,
+            train_loss,
+            train_perplexity: train_loss.exp(),
+            validation_loss,
+            validation_perplexity: validation_loss.exp(),
+        });
+    }
+    let report = TransformerTrainReport {
+        model_type: "hana_transformer_decoder".to_string(),
+        architecture: format!(
+            "{}_block_decoder_only_causal_multi_head_attention",
+            config.n_layers
+        ),
+        task_type: "assistant_only_instruction_finetuning_from_pretrained".to_string(),
+        tokenizer_type: "character_bpe_preserved_from_pretraining".to_string(),
+        vocabulary_size: model.tokenizer.vocab_size(),
+        parameter_count: model.parameter_count(),
+        d_model: config.d_model,
+        n_heads: config.n_heads,
+        n_layers: config.n_layers,
+        max_seq_len: config.max_seq_len,
+        training_examples: training_examples.len(),
+        validation_documents: validation_records.len(),
+        validation_examples: validation_examples.len(),
+        validation_fraction: validation_records.len() as f64 / records.len() as f64,
+        trained_steps: model.trained_steps - initial_steps,
+        history,
+    };
+    Ok((model, report))
+}
+
+/// Evaluate assistant-response token loss on held-out instruction records.
+/// This routine performs no optimizer or parameter updates.
+pub fn evaluate_transformer_instruction_model(
+    model: &TransformerDecoderLanguageModel,
+    records: &[InstructionRecord],
+) -> Result<(f64, f64, usize)> {
+    if records.is_empty()
+        || records
+            .iter()
+            .any(|record| record.instruction.trim().is_empty() || record.response.trim().is_empty())
+    {
+        bail!("Held-out SFT evaluation requires non-empty instruction/response records");
+    }
+    let references: Vec<&InstructionRecord> = records.iter().collect();
+    let examples =
+        make_instruction_examples(&model.tokenizer, &references, model.config.max_seq_len);
+    if examples.is_empty() {
+        bail!("Held-out SFT records do not produce assistant response tokens");
+    }
+    let loss = mean_transformer_loss(model, &examples)?;
+    Ok((loss, loss.exp(), examples.len()))
 }
 
 fn make_instruction_examples(
@@ -1034,5 +1246,85 @@ mod tests {
         assert_eq!(loaded.config.n_layers, 1);
         assert!(loaded.model.parameter_count() > 0);
         assert!(loaded.model.generate("hana", 2, 0.8, 5).is_ok());
+    }
+
+    #[test]
+    fn explicit_pretraining_split_and_sft_continue_from_same_random_initialized_model() {
+        let config = TransformerTrainConfig {
+            epochs: 1,
+            learning_rate: 0.002,
+            d_model: 8,
+            n_heads: 2,
+            n_layers: 1,
+            max_seq_len: 24,
+            ff_hidden_size: 16,
+            max_vocab: 160,
+            seed: 73,
+        };
+        let training = vec![
+            "Giáo dục giúp con người tiếp nhận kiến thức và phát triển kỹ năng trong suốt cuộc đời.".to_string(),
+            "Khoa học nghiên cứu thế giới tự nhiên bằng quan sát, giả thuyết và thực nghiệm.".to_string(),
+        ];
+        let validation = vec![
+            "Công nghệ tạo ra công cụ mới để giải quyết vấn đề trong đời sống và sản xuất."
+                .to_string(),
+        ];
+        let test = vec![
+            "Toán học nghiên cứu cấu trúc, số lượng, không gian và các quy luật trừu tượng."
+                .to_string(),
+        ];
+        let (pretrained, pretrain_report) =
+            train_transformer_language_model_with_split(&training, &validation, &config).unwrap();
+        assert_eq!(pretrain_report.validation_documents, 1);
+        assert!(pretrain_report.validation_examples > 0);
+        let (test_loss, test_perplexity, test_examples) =
+            evaluate_transformer_language_model(&pretrained, &test).unwrap();
+        assert!(test_loss.is_finite() && test_perplexity.is_finite());
+        assert!(test_examples > 0);
+
+        let records = vec![
+            InstructionRecord {
+                instruction: "Giải thích giáo dục".into(),
+                input: String::new(),
+                response: "Giáo dục là quá trình học tập và phát triển năng lực.".into(),
+            },
+            InstructionRecord {
+                instruction: "Giải thích khoa học".into(),
+                input: String::new(),
+                response: "Khoa học dựa trên quan sát và kiểm chứng.".into(),
+            },
+            InstructionRecord {
+                instruction: "Giải thích công nghệ".into(),
+                input: String::new(),
+                response: "Công nghệ ứng dụng tri thức để tạo ra giải pháp.".into(),
+            },
+        ];
+        let original_vocab_size = pretrained.tokenizer.vocab_size();
+        let original_steps = pretrained.trained_steps;
+        let (fine_tuned, sft_report) = fine_tune_transformer_instruction_model_with_split(
+            &pretrained,
+            &records,
+            &[0, 1],
+            &[2],
+            &config,
+        )
+        .unwrap();
+        assert_eq!(fine_tuned.tokenizer.vocab_size(), original_vocab_size);
+        assert!(fine_tuned.trained_steps > original_steps);
+        assert_eq!(
+            sft_report.task_type,
+            "assistant_only_instruction_finetuning_from_pretrained"
+        );
+        assert!(sft_report.training_examples > 0 && sft_report.validation_examples > 0);
+
+        let steps_before_test = fine_tuned.trained_steps;
+        let (sft_test_loss, sft_test_perplexity, sft_test_examples) =
+            evaluate_transformer_instruction_model(&fine_tuned, &records[0..1]).unwrap();
+        assert!(sft_test_loss.is_finite() && sft_test_perplexity.is_finite());
+        assert!(sft_test_examples > 0);
+        assert_eq!(
+            fine_tuned.trained_steps, steps_before_test,
+            "test evaluation must not update weights"
+        );
     }
 }

@@ -12,7 +12,11 @@ use hana::data::versioning::list_versions;
 use hana::evaluation::compare::compare_checkpoints;
 use hana::evaluation::cross_validation::run_cross_validation;
 use hana::evaluation::evaluate::run_evaluate;
-use hana::image::{inspect_images, ImageLimits};
+use hana::image::{
+    classify_image, generate_images, generate_synthetic_images, inspect_images, load_image_dataset,
+    train_image_classifier, train_vae, ImageClassifierCheckpoint, ImageClassifierConfig,
+    ImageLimits, SyntheticImageConfig, VaeCheckpoint, VaeGenerateConfig, VaeTrainConfig,
+};
 use hana::inference::predict::{
     parse_feature_row, predict_batched, predict_single, read_features_csv, write_predictions,
 };
@@ -25,6 +29,7 @@ use hana::models::checkpoint::Checkpoint;
 use hana::models::registry::ModelRegistry;
 use hana::training::train::train_model;
 use hana::training::tuning::{load_grid, run_tuning};
+use hana::utils::io::write_json;
 
 #[derive(Parser)]
 #[command(
@@ -99,6 +104,106 @@ enum Command {
         /// Optional JSON report output path
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Generate a deterministic synthetic PNG image dataset (class folders)
+    ImageMakeDataset {
+        /// Output folder written as `<out>/<class>/<index>.png` plus `manifest.json`
+        #[arg(long, default_value = "data/raw/images/shapes")]
+        out: PathBuf,
+        /// Comma-separated shape classes (supported: circle, square, cross)
+        #[arg(long, value_delimiter = ',', default_value = "circle,square,cross")]
+        classes: Vec<String>,
+        #[arg(long, default_value_t = 40)]
+        per_class: usize,
+        #[arg(long, default_value_t = 32)]
+        image_size: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    /// Train the from-scratch pixel MLP image classifier on a class-folder image dataset
+    ImageTrain {
+        /// Dataset folder with `<class>/<image>.png|jpg|jpeg|bmp`
+        #[arg(long, default_value = "data/raw/images/shapes")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "models/image/shapes-classifier.json")]
+        checkpoint: PathBuf,
+        #[arg(long, default_value = "reports/images/shapes-classifier.json")]
+        report: PathBuf,
+        #[arg(long, default_value_t = 30)]
+        epochs: usize,
+        /// Downsampled grayscale size used as classifier input (8..64)
+        #[arg(long, default_value_t = 16)]
+        image_size: usize,
+        #[arg(long, default_value_t = 32)]
+        hidden_size: usize,
+        #[arg(long, default_value_t = 0.01)]
+        learning_rate: f64,
+        #[arg(long, default_value_t = 16)]
+        batch_size: usize,
+        #[arg(long, default_value_t = 0.0001)]
+        l2: f64,
+        /// Fraction of each class held out for validation (0, 0.5]
+        #[arg(long, default_value_t = 0.2)]
+        val_fraction: f64,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    /// Classify one image file with a saved Hana image classifier checkpoint
+    ImagePredict {
+        #[arg(long, default_value = "models/image/shapes-classifier.json")]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        image: PathBuf,
+        /// Show only the top K class probabilities
+        #[arg(long, default_value_t = 3)]
+        top_k: usize,
+    },
+    /// Train the from-scratch class-conditional VAE image generator on an image folder
+    ImageVaeTrain {
+        #[arg(long, default_value = "data/raw/images/shapes")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "models/image/shapes-vae.json")]
+        checkpoint: PathBuf,
+        #[arg(long, default_value = "reports/images/shapes-vae.json")]
+        report: PathBuf,
+        #[arg(long, default_value_t = 25)]
+        epochs: usize,
+        /// Downsampled grayscale size used by the VAE (8..64)
+        #[arg(long, default_value_t = 16)]
+        image_size: usize,
+        #[arg(long, default_value_t = 48)]
+        hidden_size: usize,
+        #[arg(long, default_value_t = 6)]
+        latent_dim: usize,
+        #[arg(long, default_value_t = 0.01)]
+        learning_rate: f64,
+        #[arg(long, default_value_t = 0.02)]
+        beta: f64,
+        #[arg(long, default_value_t = 16)]
+        batch_size: usize,
+        /// Fraction of each class held out for validation (0, 0.5]
+        #[arg(long, default_value_t = 0.2)]
+        val_fraction: f64,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    /// Sample PNGs from a trained Hana VAE checkpoint
+    ImageGenerate {
+        #[arg(long, default_value = "models/image/shapes-vae.json")]
+        checkpoint: PathBuf,
+        #[arg(long, default_value = "reports/images/generated")]
+        out_dir: PathBuf,
+        /// Number of samples generated per selected class
+        #[arg(long, default_value_t = 2)]
+        samples_per_class: usize,
+        /// Nearest-neighbor upscale factor for saved PNGs (1..8)
+        #[arg(long, default_value_t = 4)]
+        scale: u32,
+        /// Optional comma-separated class subset; default is every class in the checkpoint
+        #[arg(long, value_delimiter = ',')]
+        classes: Vec<String>,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
     },
     /// Grid-search hyperparameters on the validation split
     Tune {
@@ -454,6 +559,181 @@ fn run() -> Result<()> {
             } else {
                 println!("{json}");
             }
+        }
+        Command::ImageMakeDataset {
+            out,
+            classes,
+            per_class,
+            image_size,
+            seed,
+        } => {
+            let manifest = generate_synthetic_images(&SyntheticImageConfig {
+                out_dir: out.clone(),
+                classes,
+                per_class,
+                image_size,
+                seed,
+            })?;
+            println!(
+                "Generated {} synthetic PNGs ({} classes x {}, {}x{}, seed {}) -> {}",
+                manifest.total_images,
+                manifest.classes.len(),
+                manifest.per_class,
+                manifest.image_size,
+                manifest.image_size,
+                manifest.seed,
+                out.display()
+            );
+            println!("Manifest: {}", out.join("manifest.json").display());
+        }
+        Command::ImageTrain {
+            data_dir,
+            checkpoint,
+            report,
+            epochs,
+            image_size,
+            hidden_size,
+            learning_rate,
+            batch_size,
+            l2,
+            val_fraction,
+            seed,
+        } => {
+            let dataset = load_image_dataset(
+                &data_dir,
+                image_size,
+                ImageLimits::default(),
+                val_fraction,
+                seed,
+            )?;
+            let config = ImageClassifierConfig {
+                epochs,
+                hidden_size,
+                learning_rate,
+                batch_size,
+                l2,
+                seed,
+            };
+            let (checkpoint_file, training_report) = train_image_classifier(&dataset, &config)?;
+            checkpoint_file.save(&checkpoint)?;
+            write_json(&report, &training_report)?;
+            let metadata = &training_report.metadata;
+            println!(
+                "Image classifier: classes={:?} train={} val={} best_epoch={}/{} train_accuracy={:.4} val_accuracy={:.4} val_loss={}",
+                metadata.classes,
+                metadata.train_count,
+                metadata.val_count,
+                metadata.best_epoch,
+                metadata.epochs_run,
+                metadata.train_accuracy,
+                metadata.best_val_accuracy,
+                metadata.best_val_loss
+            );
+            println!("Checkpoint: {}", checkpoint.display());
+            println!("Report: {}", report.display());
+        }
+        Command::ImagePredict {
+            checkpoint,
+            image,
+            top_k,
+        } => {
+            if top_k == 0 {
+                anyhow::bail!("top_k must be >= 1");
+            }
+            let checkpoint = ImageClassifierCheckpoint::load(&checkpoint)?;
+            let mut result = classify_image(&checkpoint, &image, ImageLimits::default())?;
+            result.probabilities.sort_by(|a, b| {
+                b.probability
+                    .partial_cmp(&a.probability)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            result.probabilities.truncate(top_k);
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::ImageVaeTrain {
+            data_dir,
+            checkpoint,
+            report,
+            epochs,
+            image_size,
+            hidden_size,
+            latent_dim,
+            learning_rate,
+            beta,
+            batch_size,
+            val_fraction,
+            seed,
+        } => {
+            let dataset = load_image_dataset(
+                &data_dir,
+                image_size,
+                ImageLimits::default(),
+                val_fraction,
+                seed,
+            )?;
+            let config = VaeTrainConfig {
+                epochs,
+                hidden_size,
+                latent_dim,
+                learning_rate,
+                beta,
+                batch_size,
+                seed,
+            };
+            let (checkpoint_file, training_report) = train_vae(&dataset, &config)?;
+            checkpoint_file.save(&checkpoint)?;
+            write_json(&report, &training_report)?;
+            let metadata = &training_report.metadata;
+            println!(
+                "Image VAE: classes={:?} latent={} train={} val={} best_epoch={}/{} val_loss={} val_mse={} val_kl={}",
+                metadata.classes,
+                metadata.latent_dim,
+                metadata.train_count,
+                metadata.val_count,
+                metadata.best_epoch,
+                metadata.epochs_run,
+                metadata.best_val_loss,
+                metadata.final_val_mse,
+                metadata.final_val_kl
+            );
+            println!("Checkpoint: {}", checkpoint.display());
+            println!("Report: {}", report.display());
+        }
+        Command::ImageGenerate {
+            checkpoint,
+            out_dir,
+            samples_per_class,
+            scale,
+            classes,
+            seed,
+        } => {
+            let checkpoint_file = VaeCheckpoint::load(&checkpoint)?;
+            let manifest = generate_images(
+                &checkpoint_file,
+                &checkpoint,
+                &VaeGenerateConfig {
+                    output_dir: out_dir.clone(),
+                    samples_per_class,
+                    scale,
+                    seed,
+                    classes: if classes.is_empty() {
+                        None
+                    } else {
+                        Some(classes)
+                    },
+                },
+            )?;
+            println!(
+                "Generated {} PNGs ({} classes x {}, {}x{}, seed {}) -> {}",
+                manifest.items.len(),
+                manifest.classes.len(),
+                manifest.samples_per_class,
+                manifest.width,
+                manifest.height,
+                manifest.seed,
+                manifest.output_dir
+            );
+            println!("Manifest: {}", out_dir.join("manifest.json").display());
         }
         Command::Tune {
             config,

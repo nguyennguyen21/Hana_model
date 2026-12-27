@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hana.local/schemas/vietnamese_corpus_record.schema.json",
+  "title": "Hana Vietnamese corpus record",
+  "description": "A source-traceable and reviewable record. This schema describes raw corpus records, not the legacy three-field training JSONL.",
+  "oneOf": [
+    { "$ref": "#/$defs/text_document_record" },
+    { "$ref": "#/$defs/instruction_record" },
+    { "$ref": "#/$defs/dialogue_record" }
+  ],
+  "$defs": {
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "publisher", "url", "license", "license_url", "accessed_at", "content_sha256"],
+      "properties": {
+        "title": { "type": "string", "minLength": 1 },
+        "publisher": { "type": "string", "minLength": 1 },
+        "url": { "type": "string", "format": "uri" },
+        "license": { "type": "string", "minLength": 1 },
+        "license_url": { "type": "string", "format": "uri" },
+        "accessed_at": { "type": "string", "format": "date" },
+        "content_sha256": { "type": "string", "pattern": "^[a-fA-F0-9]{64}$" },
+        "revision_id": { "type": "string", "minLength": 1 },
+        "revision_timestamp": { "type": "string", "format": "date-time" },
+        "attribution": { "type": "string" },
+        "notes": { "type": "string" }
+      }
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reviewer", "reviewed_at"],
+      "properties": {
+        "status": { "enum": ["pending", "approved", "rejected", "needs_revision"] },
+        "reviewer": { "type": "string", "minLength": 1 },
+        "reviewed_at": { "type": ["string", "null"], "format": "date-time" },
+        "notes": { "type": "string" },
+        "license_evidence_url": { "type": "string", "format": "uri", "description": "Item-level page or rights-holder evidence checked by the reviewer." },
+        "factuality_checked": { "type": "boolean" },
+        "safety_checked": { "type": "boolean" }
+      }
+    },
+    "common": {
+      "type": "object",
+      "required": ["sample_id", "language", "domain", "task_type", "source", "review"],
+      "properties": {
+        "sample_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$" },
+        "language": { "const": "vi" },
+        "domain": {
+          "enum": ["education", "technology", "science_engineering", "mathematics", "business", "law_society", "health", "communication_creativity", "general", "entertainment", "news", "other"]
+        },
+        "task_type": {
+          "enum": ["instruction_qa", "multi_turn_dialogue", "contextual_qa", "explanation", "step_by_step", "clarification", "reasoning", "creative_writing", "pretraining_text"]
+        },
+        "difficulty": { "enum": ["basic", "intermediate", "advanced"] },
+        "tags": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
+        "source": { "$ref": "#/$defs/source" },
+        "review": { "$ref": "#/$defs/review" },
+        "privacy_checked": { "type": "boolean" },
+        "source_license_verified": { "type": "boolean", "description": "Human reviewer confirmed the item-level license and attribution requirements." },
+        "split_group": { "type": "string", "description": "Stable group key to prevent related records crossing train/validation/test." }
+      }
+    },
+    "instruction_record": {
+      "unevaluatedProperties": false,
+      "allOf": [
+        { "$ref": "#/$defs/common" },
+        {
+          "type": "object",
+          "required": ["instruction", "input", "response"],
+          "properties": {
+            "sample_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$" },
+            "language": { "const": "vi" },
+            "domain": { "enum": ["education", "technology", "science_engineering", "mathematics", "business", "law_society", "health", "communication_creativity", "general", "entertainment", "news", "other"] },
+            "task_type": { "enum": ["instruction_qa", "contextual_qa", "explanation", "step_by_step", "clarification", "reasoning", "creative_writing"] },
+            "difficulty": { "enum": ["basic", "intermediate", "advanced"] },
+            "tags": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+            "source": { "$ref": "#/$defs/source" },
+            "review": { "$ref": "#/$defs/review" },
+            "privacy_checked": { "type": "boolean" },
+            "split_group": { "type": "string" },
+            "instruction": { "type": "string", "minLength": 1 },
+            "input": { "type": "string" },
+            "response": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "dialogue_record": {
+      "unevaluatedProperties": false,
+      "allOf": [
+        { "$ref": "#/$defs/common" },
+        {
+          "type": "object",
+          "required": ["messages"],
+          "properties": {
+            "sample_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$" },
+            "language": { "const": "vi" },
+            "domain": { "enum": ["education", "technology", "science_engineering", "mathematics", "business", "law_society", "health", "communication_creativity", "general", "entertainment", "news", "other"] },
+            "task_type": { "const": "multi_turn_dialogue" },
+            "difficulty": { "enum": ["basic", "intermediate", "advanced"] },
+            "tags": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+            "source": { "$ref": "#/$defs/source" },
+            "review": { "$ref": "#/$defs/review" },
+            "privacy_checked": { "type": "boolean" },
+            "split_group": { "type": "string" },
+            "messages": {
+              "type": "array",
+              "minItems": 2,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["role", "content"],
+                "properties": {
+                  "role": { "enum": ["user", "assistant"] },
+                  "content": { "type": "string", "minLength": 1 }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "text_document_record": {
+      "unevaluatedProperties": false,
+      "allOf": [
+        { "$ref": "#/$defs/common" },
+        {
+          "type": "object",
+          "required": ["text"],
+          "properties": {
+            "sample_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$" },
+            "language": { "const": "vi" },
+            "domain": { "enum": ["education", "technology", "science_engineering", "mathematics", "business", "law_society", "health", "communication_creativity", "general", "entertainment", "news", "other"] },
+            "task_type": { "const": "pretraining_text" },
+            "difficulty": { "enum": ["basic", "intermediate", "advanced"] },
+            "tags": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+            "source": { "$ref": "#/$defs/source" },
+            "review": { "$ref": "#/$defs/review" },
+            "privacy_checked": { "type": "boolean" },
+            "split_group": { "type": "string" },
+            "text": { "type": "string", "minLength": 100 }
+          }
+        }
+      ]
+    }
+  }
+}
