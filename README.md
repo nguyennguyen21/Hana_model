@@ -58,7 +58,7 @@ Hana/
 │   │   └── predict.rs          # dự đoán từ CSV bằng checkpoint
 │   ├── image/
 │   │   ├── mod.rs
-│   │   ├── decode.rs           # decoder pixel PNG/JPEG/BMP có giới hạn byte/kích thước/số pixel
+│   │   ├── decode.rs           # decoder pixel PNG/JPEG/BMP/GIF/WebP có giới hạn byte/kích thước/số pixel
 │   │   ├── synthetic.rs        # sinh dataset PNG tổng hợp circle/square/cross + manifest.json
 │   │   ├── dataset.rs          # nạp dataset, RGB 3 kênh cho classifier và grayscale cho VAE
 │   │   ├── optim.rs            # Adam + RNG có seed cho MLP/VAE viết từ đầu
@@ -181,10 +181,10 @@ cargo build --release
 
 ### Image Lab — dataset ảnh, classifier và VAE từ đầu
 
-Hana có pipeline ảnh nhỏ viết hoàn toàn bằng Rust (decode pixel PNG/JPEG/BMP có giới hạn). Classifier
+Hana có pipeline ảnh nhỏ viết hoàn toàn bằng Rust (decode pixel PNG/JPEG/BMP/GIF/WebP có giới hạn; GIF/WebP động lấy khung hình đầu). Classifier
 đọc ảnh màu RGB đủ 3 kênh ở 8–64 px, không loại bỏ thông tin màu và không dùng pretrained weights.
 VAE sinh ảnh hiện vẫn dùng grayscale. Dataset mặc định là ảnh hình học tổng hợp; có thể thêm ảnh
-người dùng qua API/dashboard (PNG/JPEG/BMP, tối đa 16 MiB mỗi ảnh khi upload).
+người dùng qua API/dashboard (PNG/JPEG/BMP/GIF/WebP, tối đa 16 MiB mỗi ảnh khi upload).
 
 ```powershell
 # 1. Tạo dataset PNG tổng hợp: data/raw/images/shapes/<class>/<index>.png + manifest.json
@@ -193,7 +193,7 @@ cargo run --release -- image-make-dataset --out data/raw/images/shapes --classes
 # 2. Huấn luyện classifier MLP một lớp ẩn trên ảnh RGB 16x16 (mặc định 30 epoch)
 cargo run --release -- image-train --data-dir data/raw/images/shapes --checkpoint models/image/shapes-classifier.json --report reports/images/shapes-classifier.json --epochs 30 --image-size 16 --hidden-size 32 --learning-rate 0.01 --batch-size 16 --l2 0.0001 --val-fraction 0.2 --seed 42
 
-# 3. Dự đoán một ảnh bất kỳ (PNG/JPEG/BMP)
+# 3. Dự đoán một ảnh bất kỳ (PNG/JPEG/BMP/GIF/WebP)
 cargo run --release -- image-predict --checkpoint models/image/shapes-classifier.json --image data/raw/images/shapes/circle/0000.png --top-k 3
 
 # 4. Huấn luyện class-conditional VAE nhỏ (latent mặc định 6, beta 0.02, 25 epoch)
@@ -295,8 +295,8 @@ Cấu trúc thư mục và quy trình đánh giá giữ nguyên.
 đọc kích thước khi header hỗ trợ, áp dụng giới hạn tệp/kích thước/số pixel/ước lượng bộ nhớ RGBA8 và tính
 SHA-256 theo luồng cho ảnh qua kiểm tra. Batch có giới hạn số tệp và cô lập lỗi từng đường dẫn. Bước
 `inspect-images` chỉ là preflight: chưa giải mã pixel, chưa đọc/áp dụng EXIF, chưa đánh giá chất lượng
-ảnh và chưa tạo preview. Image Lab (`src/image/decode.rs`) giải mã pixel có giới hạn cho PNG/JPEG/BMP
-sau preflight; GIF/WebP/TIFF mới chỉ được nhận diện header. Chưa có EXIF, đánh giá chất lượng ảnh hay
+ảnh và chưa tạo preview. Image Lab (`src/image/decode.rs`) giải mã pixel có giới hạn cho PNG/JPEG/BMP/GIF/WebP
+(GIF/WebP động lấy khung hình đầu) sau preflight; TIFF mới chỉ được nhận diện header. Chưa có EXIF, đánh giá chất lượng ảnh hay
 augmentation; `Accepted` của preflight không đồng nghĩa ảnh đã được decoder xác thực đầy đủ.
 
 ## 5. Triển khai
@@ -328,7 +328,7 @@ huấn luyện phân tán nhiều máy.
 - Lần chạy `cargo test --workspace` gần nhất sau khi bổ sung kiểm soát quyền gỡ node: **61 core unit tests + 3 image integration tests + 4 pipeline tests + 16 hana-api unit tests + 1 Node Agent test + 30 API integration tests = 115/115 đạt**. Các test bao gồm Auto Tune, hardware profile, cluster registry/scheduler preview, kiểm tra HTTPS cho agent và quyền quản trị node. Đây là kiểm thử chức năng; không phải benchmark hiệu năng hay chất lượng hội thoại.
 - Đã chạy `cargo check --workspace`, `cargo fmt --all -- --check`, `node --check deployment/assets/app.js`, kiểm tra cú pháp các PowerShell collector, parse JSON Schema/registry/VOER queue và `git diff --check` thành công.
 - Đã chạy smoke test trình duyệt thật trên dashboard Image Lab: tạo dataset tổng hợp, tải một và nhiều ảnh PNG lên class mới, huấn luyện classifier, dự đoán ảnh mẫu vừa tải lên và dự đoán ảnh tải lên qua biểu mẫu (preview ảnh, xác suất, không lỗi console). Lượt smoke này đã phát hiện và sửa hai lỗi chặn biểu mẫu: `pattern` HTML không hợp lệ dưới cờ regex `v` của trình duyệt và `step` của learning rate khiến giá trị mặc định `0.01` bị coi là không hợp lệ.
-- Đã chạy smoke test CLI `inspect-images` với PNG mẫu và xuất JSON thành công, cùng smoke test API thật (server `hana-api`, `HANA_ROOT` tạm): token dataset/classifier, upload ảnh PNG vào class mới, xem trước ảnh upload, dự đoán ảnh tải lên, train lại classifier có class upload, upload thiếu khóa trả `401`, ảnh giả trả `400`. Image Lab hiện có bounded pixel decoder (PNG/JPEG/BMP), classifier MLP và VAE thử nghiệm; test dùng ảnh hình học tổng hợp, chưa chứng minh khả năng tổng quát hóa trên ảnh thực tế. Ảnh upload chỉ nhận PNG/JPEG/BMP tối đa 16 MiB, chưa kiểm duyệt nội dung, chưa tự xóa; GIF/WebP/TIFF chưa decode được. EXIF, đánh giá chất lượng ảnh và xử lý audio/video chưa hoàn thiện.
+- Đã chạy smoke test CLI `inspect-images` với PNG mẫu và xuất JSON thành công, cùng smoke test API thật (server `hana-api`, `HANA_ROOT` tạm): token dataset/classifier, upload ảnh PNG vào class mới, xem trước ảnh upload, dự đoán ảnh tải lên, train lại classifier có class upload, upload thiếu khóa trả `401`, ảnh giả trả `400`. Image Lab hiện có bounded pixel decoder (PNG/JPEG/BMP), classifier MLP và VAE thử nghiệm; test dùng ảnh hình học tổng hợp, chưa chứng minh khả năng tổng quát hóa trên ảnh thực tế. Ảnh upload nhận PNG/JPEG/BMP/GIF/WebP tối đa 16 MiB, chưa kiểm duyệt nội dung, chưa tự xóa; TIFF chưa decode được (chỉ preflight header); GIF/WebP động lấy khung hình đầu. EXIF, đánh giá chất lượng ảnh và xử lý audio/video chưa hoàn thiện.
 - Dashboard có nhập/huấn luyện dữ liệu bảng CSV có nhãn, Image Lab thử nghiệm và Language Model Lab cho bigram/Transformer text, kho Dataset hội thoại JSONL có phiên bản. Chưa có corpus hội thoại thực tế được duyệt; chưa có instruction checkpoint production, chất lượng trả lời tiếng Việt chưa được xác nhận. Audio/video và dữ liệu đa phương thức chưa hoàn thiện.
 - API có xác thực tùy chọn qua `HANA_API_KEY`, access log và request metrics cơ bản; chưa có rate limiting. Docker image chưa được build xác minh trong lượt này.
 - Các model hiện hỗ trợ là những mô hình phân loại tabular trong `src/models/`; không nên coi đây là nền tảng deep learning đa phương thức hoàn chỉnh. Dữ liệu mẫu vẫn là dữ liệu tổng hợp; chưa có categorical encoder hoặc probability calibration.

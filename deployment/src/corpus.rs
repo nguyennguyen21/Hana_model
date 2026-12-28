@@ -8,18 +8,20 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::AppState;
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::Json;
+use axum::http::{HeaderMap, StatusCode};
 use jsonschema::Draft;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 static NEXT_CORPUS_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_EXPORT_ID: AtomicU64 = AtomicU64::new(1);
+static REVIEW_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const AUDIT_GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const MAX_UPLOAD_BYTES: usize = 5 * 1024 * 1024;
 const MAX_RECORDS: usize = 20_000;
 const CORPUS_SCHEMA: &str = include_str!("../../schemas/vietnamese_corpus_record.schema.json");
@@ -48,6 +50,57 @@ fn read_json(path: &std::path::Path) -> Option<Value> {
 
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Hash-chain validation for the append-only reviewer decision journal.
+/// The manifest stores the last committed hash so a truncated or edited log
+/// fails closed instead of silently accepting a rewritten review history.
+fn read_review_audit(path: &std::path::Path) -> Result<(u64, String), String> {
+    if !path.exists() {
+        return Ok((0, AUDIT_GENESIS.to_owned()));
+    }
+    let bytes = fs::read(path).map_err(|error| format!("cannot read audit journal: {error}"))?;
+    let mut sequence = 0u64;
+    let mut previous_hash = AUDIT_GENESIS.to_owned();
+    for (line_index, line) in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).enumerate() {
+        let mut event: Value = serde_json::from_slice(line)
+            .map_err(|_| format!("audit journal contains invalid JSON at line {}", line_index + 1))?;
+        let stored_hash = event["event_hash"].as_str().unwrap_or_default().to_owned();
+        let expected_previous = event["previous_hash"].as_str().unwrap_or_default();
+        let expected_sequence = event["sequence"].as_u64().unwrap_or(0);
+        if expected_sequence != sequence + 1 || expected_previous != previous_hash {
+            return Err(format!("audit journal chain mismatch at line {}", line_index + 1));
+        }
+        if let Some(object) = event.as_object_mut() {
+            object.remove("event_hash");
+        }
+        let encoded = serde_json::to_vec(&event).map_err(|error| error.to_string())?;
+        let computed_hash = sha256(&encoded);
+        if stored_hash != computed_hash {
+            return Err(format!("audit journal hash mismatch at line {}", line_index + 1));
+        }
+        sequence += 1;
+        previous_hash = stored_hash;
+    }
+    Ok((sequence, previous_hash))
+}
+
+fn append_review_audit(path: &std::path::Path, event: Value, previous: &str, sequence: u64) -> Result<String, String> {
+    let mut chained = event;
+    chained["sequence"] = json!(sequence);
+    chained["previous_hash"] = json!(previous);
+    let encoded = serde_json::to_vec(&chained).map_err(|error| error.to_string())?;
+    let event_hash = sha256(&encoded);
+    chained["event_hash"] = json!(event_hash);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("cannot open audit journal: {error}"))?;
+    serde_json::to_writer(&mut file, &chained).map_err(|error| error.to_string())?;
+    file.write_all(b"\n").and_then(|_| file.sync_all())
+        .map_err(|error| format!("cannot persist audit event: {error}"))?;
+    Ok(event_hash)
 }
 
 fn record_text(record: &Value) -> String {
@@ -86,6 +139,25 @@ fn normalize_record_text(record: &mut Value) {
             }
         }
     }
+}
+
+/// Imported JSONL is never allowed to carry approval state into the review store.
+/// Review decisions and reviewer identity must be created by the server-side
+/// review workflow, not supplied by a dataset generator or upload file.
+fn force_pending_review(record: &mut Value) {
+    record["review"]["status"] = json!("pending");
+    record["review"]["reviewer"] = json!("pending-human-review");
+    record["review"]["reviewed_at"] = Value::Null;
+    record["review"]["notes"] = json!("");
+    record["review"]["factuality_checked"] = json!(false);
+    record["review"]["safety_checked"] = json!(false);
+    record["review"]["identity_verified"] = json!(false);
+    if let Some(review) = record["review"].as_object_mut() {
+        review.remove("authenticated_reviewer_id");
+        review.remove("license_evidence_url");
+    }
+    record["source_license_verified"] = json!(false);
+    record["privacy_checked"] = json!(false);
 }
 
 fn looks_like_personal_data(text: &str) -> bool {
@@ -133,17 +205,259 @@ fn looks_like_personal_data(text: &str) -> bool {
     false
 }
 
+/// Reject known automated reviewer labels from the production data path.
+/// This guards against accidental self-approval; it is not identity authentication.
+pub(super) fn reviewer_is_manual_label(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && !value
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .any(|token| {
+                matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "agent"
+                        | "generator"
+                        | "script"
+                        | "bot"
+                        | "system"
+                        | "assistant"
+                        | "automation"
+                        | "automated"
+                )
+            })
+}
+
+pub(super) fn instruction_evidence_is_valid(record: &Value) -> bool {
+    if record.get("messages").is_some() {
+        // Multi-turn examples currently have no per-turn source-span schema.
+        // Keep them out of the evidence-grounded production SFT path.
+        return false;
+    }
+    let Some(input) = record["input"].as_str() else {
+        return record.get("text").is_some();
+    };
+    let Some(evidence) = record.get("evidence") else {
+        return false;
+    };
+    let Some(quote) = evidence["quote"].as_str() else {
+        return false;
+    };
+    let Some(start) = evidence["start_char"].as_u64().map(|value| value as usize) else {
+        return false;
+    };
+    let Some(end) = evidence["end_char"].as_u64().map(|value| value as usize) else {
+        return false;
+    };
+    let chars: Vec<char> = input.chars().collect();
+    let Some(excerpt) = chars.get(start..end) else {
+        return false;
+    };
+    let source_text_sha256 = sha256(input.as_bytes());
+    evidence["source_text_sha256"].as_str() == Some(source_text_sha256.as_str())
+        && record["source"]["content_sha256"].as_str() == Some(source_text_sha256.as_str())
+        && start < end
+        && excerpt.iter().collect::<String>() == quote
+        && record["response"].as_str().is_some_and(|response| response.trim() == quote)
+}
+
 fn record_is_exportable(record: &Value) -> bool {
     record["review"]["status"] == "approved"
+        && reviewer_is_manual_label(record["review"]["reviewer"].as_str().unwrap_or(""))
+        && record["review"]["identity_verified"] == true
+        && record["review"]["authenticated_reviewer_id"].as_str().is_some_and(|id| !id.trim().is_empty())
         && record["source_license_verified"] == true
         && record["privacy_checked"] == true
         && record["review"]["factuality_checked"] == true
         && record["review"]["safety_checked"] == true
+        && instruction_evidence_is_valid(record)
         && record["review"]["license_evidence_url"]
             .as_str()
             .is_some_and(|url| is_http_url(url))
         && license_is_known_open(record["source"]["license"].as_str().unwrap_or(""))
         && !looks_like_personal_data(&record_text(record))
+}
+
+fn add_review_finding(
+    findings: &mut Vec<Value>,
+    risk_score: &mut u32,
+    code: &'static str,
+    severity: &'static str,
+    weight: u32,
+    message: &'static str,
+    action: &'static str,
+) {
+    *risk_score = risk_score.saturating_add(weight);
+    findings.push(json!({
+        "code": code,
+        "severity": severity,
+        "message": message,
+        "recommended_action": action
+    }));
+}
+
+/// Deterministic triage only. Scores are rule-based risk indicators, not
+/// probabilities, legal opinions, factual verification, or human approval.
+fn intelligent_review_analysis(record: &Value) -> Value {
+    let mut findings = Vec::new();
+    let mut risk_score = 0u32;
+    let source = &record["source"];
+    let review = &record["review"];
+    let content = record_text(record);
+    let content_len = content.chars().count();
+
+    if !source["url"].as_str().is_some_and(is_http_url) {
+        add_review_finding(&mut findings, &mut risk_score, "SOURCE_URL_MISSING", "high", 20,
+            "Không có URL nguồn HTTP(S) hợp lệ để truy xuất tài liệu gốc.",
+            "Bổ sung URL chính xác và đối chiếu nội dung với tài liệu gốc.");
+    }
+    if source["title"].as_str().is_none_or(|value| value.trim().is_empty())
+        || source["publisher"].as_str().is_none_or(|value| value.trim().is_empty())
+    {
+        add_review_finding(&mut findings, &mut risk_score, "SOURCE_METADATA_INCOMPLETE", "medium", 8,
+            "Thiếu tiêu đề hoặc tác giả/nhà xuất bản của nguồn.",
+            "Bổ sung metadata thư mục từ chính nguồn; không tự suy đoán tác giả.");
+    }
+    if !license_is_known_open(source["license"].as_str().unwrap_or("")) {
+        add_review_finding(&mut findings, &mut risk_score, "LICENSE_NOT_ALLOWLISTED", "critical", 30,
+            "License khai báo không nằm trong allowlist hiện tại hoặc chưa được khai báo.",
+            "Giữ cách ly; kiểm tra điều khoản và quyền tái sử dụng của đúng tài liệu.");
+    }
+    if record["source_license_verified"] != true {
+        add_review_finding(&mut findings, &mut risk_score, "LICENSE_UNVERIFIED", "critical", 25,
+            "Chưa có xác nhận license áp dụng cho chính tài liệu này.",
+            "Người có thẩm quyền phải kiểm tra license; điểm tự động không thể xác minh quyền.");
+    }
+    if !review["license_evidence_url"].as_str().is_some_and(is_http_url) {
+        add_review_finding(&mut findings, &mut risk_score, "LICENSE_EVIDENCE_MISSING", "critical", 20,
+            "Thiếu URL bằng chứng license gắn với tài liệu cụ thể.",
+            "Lưu bằng chứng từ trang nguồn hoặc chủ sở hữu quyền; không dùng URL license chung thay thế.");
+    }
+    let source_hash = source["content_sha256"].as_str().unwrap_or("");
+    if source_hash.len() != 64 || !source_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        add_review_finding(&mut findings, &mut risk_score, "SOURCE_HASH_INVALID", "high", 15,
+            "Hash nội dung nguồn thiếu hoặc không đúng định dạng SHA-256.",
+            "Tạo lại hash từ bản tài liệu nguồn đã lưu và kiểm tra tính toàn vẹn.");
+    }
+    if looks_like_personal_data(&content) {
+        add_review_finding(&mut findings, &mut risk_score, "POSSIBLE_PERSONAL_DATA", "critical", 35,
+            "Heuristic phát hiện dấu hiệu dữ liệu cá nhân; đây chưa phải kết luận PII.",
+            "Cách ly và rà soát thủ công; che/xóa dữ liệu nếu không có căn cứ xử lý hợp lệ.");
+    }
+    if (record.get("instruction").is_some() || record.get("messages").is_some())
+        && !instruction_evidence_is_valid(record)
+    {
+        add_review_finding(&mut findings, &mut risk_score, "INSTRUCTION_EVIDENCE_INVALID", "critical", 30,
+            "Câu trả lời không có evidence span hợp lệ gắn với nội dung nguồn.",
+            "Kiểm tra lại nguồn, quote, offset Unicode và SHA-256; không dùng mẫu này cho SFT.");
+    }
+    if content_len < 120 {
+        add_review_finding(&mut findings, &mut risk_score, "CONTENT_TOO_SHORT", "medium", 8,
+            "Nội dung ngắn, có thể không đủ ngữ cảnh hoặc giá trị học tập.",
+            "Đối chiếu mục tiêu dữ liệu; bổ sung ngữ cảnh từ nguồn có quyền sử dụng hoặc loại khỏi corpus.");
+    }
+    let instruction = record["instruction"].as_str().unwrap_or("").to_lowercase();
+    if !instruction.is_empty()
+        && ["hãy trả lời", "trả lời câu hỏi", "dựa vào nội dung trên", "hãy giải thích"].iter().any(|needle| instruction.contains(needle))
+    {
+        add_review_finding(&mut findings, &mut risk_score, "GENERIC_INSTRUCTION", "low", 5,
+            "Instruction có dấu hiệu chung chung, ít đặc tả mục tiêu và ngữ cảnh.",
+            "Người biên tập nên đánh giá độ rõ ràng, tính đa dạng và khả năng kiểm tra câu trả lời.");
+    }
+    if record["split_group"].as_str().is_none_or(|value| value.trim().is_empty()) {
+        add_review_finding(&mut findings, &mut risk_score, "SPLIT_GROUP_MISSING", "high", 12,
+            "Thiếu split_group để chống rò rỉ dữ liệu theo nguồn.",
+            "Gán nhóm nguồn ổn định sau khi xác minh quan hệ nguồn; không chia ngẫu nhiên theo dòng.");
+    }
+    if review["status"] == "approved"
+        && (review["identity_verified"] != true || review["authenticated_reviewer_id"].as_str().is_none())
+    {
+        add_review_finding(&mut findings, &mut risk_score, "REVIEWER_IDENTITY_UNVERIFIED", "critical", 30,
+            "Nhãn approved chưa được gắn với danh tính reviewer đã xác thực.",
+            "Không coi nhãn này là human approval; cần xác thực tài khoản và audit trail.");
+    }
+
+    let risk_score = risk_score.min(100);
+    let risk_level = if risk_score >= 70 { "critical" } else if risk_score >= 40 { "high" } else if risk_score >= 20 { "medium" } else { "low" };
+    let recommendation = if findings.iter().any(|item| item["severity"] == "critical") {
+        "hold_and_verify"
+    } else if findings.iter().any(|item| item["severity"] == "high") {
+        "manual_investigation"
+    } else if !findings.is_empty() {
+        "human_quality_review"
+    } else {
+        "ready_for_human_review"
+    };
+    json!({
+        "sample_id": record["sample_id"],
+        "review_status": review["status"].as_str().unwrap_or("pending"),
+        "risk_score": risk_score,
+        "risk_level": risk_level,
+        "recommendation": recommendation,
+        "finding_count": findings.len(),
+        "findings": findings,
+        "automated_approval": false,
+        "human_approval_required": true,
+        "score_semantics": "Deterministic heuristic risk score, not a probability or legal/factual certification."
+    })
+}
+
+fn review_tokens(record: &Value) -> HashSet<String> {
+    const STOP_WORDS: &[&str] = &[
+        "cua", "cac", "cho", "trong", "mot", "nhung", "duoc", "voi", "theo", "nay",
+        "do", "la", "va", "de", "tu", "khi", "tai", "tren", "under", "the", "and",
+        "for", "with", "from", "that", "this", "are", "was", "were",
+    ];
+    record_text(record)
+        .to_lowercase()
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| token.chars().count() >= 3 && !STOP_WORDS.contains(token))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn lexical_jaccard(left: &HashSet<String>, right: &HashSet<String>) -> f64 {
+    if left.is_empty() || right.is_empty() {
+        return 0.0;
+    }
+    let intersection = left.intersection(right).count();
+    let union = left.len() + right.len() - intersection;
+    intersection as f64 / union as f64
+}
+
+/// Bounded lexical near-duplicate scan. It intentionally does not claim
+/// semantic equivalence; candidates are sent to a human for comparison.
+fn near_duplicate_candidates(records: &[Value]) -> (Vec<Value>, usize) {
+    const MAX_RECORDS_TO_SCAN: usize = 2_000;
+    const SIMILARITY_THRESHOLD: f64 = 0.88;
+    let scan_count = records.len().min(MAX_RECORDS_TO_SCAN);
+    let token_sets = records[..scan_count]
+        .iter()
+        .map(review_tokens)
+        .collect::<Vec<_>>();
+    let mut candidates = Vec::new();
+    for left_index in 0..scan_count {
+        for right_index in (left_index + 1)..scan_count {
+            let left = &records[left_index];
+            let right = &records[right_index];
+            if left["task_type"] != right["task_type"]
+                || left["split_group"] == right["split_group"]
+            {
+                continue;
+            }
+            let similarity = lexical_jaccard(&token_sets[left_index], &token_sets[right_index]);
+            if similarity >= SIMILARITY_THRESHOLD {
+                candidates.push(json!({
+                    "left_sample_id": left["sample_id"],
+                    "right_sample_id": right["sample_id"],
+                    "similarity": (similarity * 10_000.0).round() / 10_000.0,
+                    "method": "token_set_jaccard",
+                    "requires_human_comparison": true,
+                    "automated_rejection": false
+                }));
+            }
+        }
+    }
+    (candidates, scan_count)
 }
 
 fn license_is_known_open(license: &str) -> bool {
@@ -247,12 +561,7 @@ pub async fn upload(
             errors.push(json!({"line": line_index + 1, "errors": validation_errors}));
             continue;
         }
-        if record.get("source_license_verified").is_none() {
-            record["source_license_verified"] = json!(false);
-        }
-        if record.get("privacy_checked").is_none() {
-            record["privacy_checked"] = json!(false);
-        }
+        force_pending_review(&mut record);
         let id = record["sample_id"].as_str().unwrap_or_default();
         if !ids.insert(id.to_owned()) {
             duplicates += 1;
@@ -378,7 +687,6 @@ pub async fn detail(State(state): State<AppState>, Path(id): Path<String>) -> Ap
 pub struct ReviewRequest {
     sample_id: String,
     status: String,
-    reviewer: String,
     notes: Option<String>,
     #[serde(default)]
     license_evidence_url: Option<String>,
@@ -395,15 +703,21 @@ pub struct ReviewRequest {
 pub async fn review(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<ReviewRequest>,
 ) -> ApiResult {
+    let _review_guard = REVIEW_WRITE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if !valid_id(&id) {
         return Err(fail(StatusCode::BAD_REQUEST, "corpus_id không hợp lệ"));
     }
+    let reviewer_id = state.authenticated_reviewer(&headers).ok_or_else(|| fail(
+        StatusCode::FORBIDDEN,
+        "Không xác thực được reviewer. Cần token riêng được quản trị viên cấu hình qua HANA_REVIEWER_TOKENS; tên hiển thị và API key chung không được xem là danh tính.",
+    ))?;
     if !matches!(
         request.status.as_str(),
         "approved" | "rejected" | "needs_revision"
-    ) || request.reviewer.trim().is_empty()
+    ) || !reviewer_is_manual_label(&reviewer_id)
     {
         return Err(fail(
             StatusCode::BAD_REQUEST,
@@ -411,8 +725,19 @@ pub async fn review(
         ));
     }
     let dir = corpus_root(&state).join(&id);
+    let audit_path = dir.join("review_audit.jsonl");
+    let (audit_sequence, audit_tip) = read_review_audit(&audit_path)
+        .map_err(|error| fail(StatusCode::CONFLICT, format!("Audit journal không hợp lệ; đã khóa thao tác duyệt: {error}")))?;
     let mut manifest = read_json(&dir.join("manifest.json"))
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Không tìm thấy corpus"))?;
+    let manifest_audit_tip = manifest["last_review_audit_hash"].as_str().unwrap_or(AUDIT_GENESIS);
+    let manifest_audit_sequence = manifest["review_audit_sequence"].as_u64().unwrap_or(0);
+    if manifest_audit_tip != audit_tip || manifest_audit_sequence != audit_sequence {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Audit journal và manifest không đồng bộ. Đã khóa kiểm duyệt để tránh ghi đè lịch sử; cần phục hồi thủ công từ bản sao lưu.",
+        ));
+    }
     let source = fs::read(dir.join("source.jsonl"))
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if manifest["source_sha256"].as_str() != Some(sha256(&source).as_str()) {
@@ -467,6 +792,7 @@ pub async fn review(
             || record["privacy_checked"] != true
             || record["review"]["factuality_checked"] != true
             || record["review"]["safety_checked"] != true
+            || !instruction_evidence_is_valid(record)
         {
             return Err(fail(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -487,13 +813,17 @@ pub async fn review(
         }
     }
     record["review"]["status"] = json!(request.status);
-    record["review"]["reviewer"] = json!(request.reviewer);
+    record["review"]["reviewer"] = json!(reviewer_id);
+    record["review"]["identity_verified"] = json!(true);
+    record["review"]["authenticated_reviewer_id"] = json!(reviewer_id);
     record["review"]["reviewed_at"] = json!(rfc3339_now());
     record["review"]["notes"] = json!(request.notes.unwrap_or_default());
     let event = json!({
         "sample_id": record["sample_id"],
         "status": record["review"]["status"],
         "reviewer": record["review"]["reviewer"],
+        "authenticated_reviewer_id": record["review"]["authenticated_reviewer_id"],
+        "identity_verified": record["review"]["identity_verified"],
         "reviewed_at": record["review"]["reviewed_at"],
         "notes": record["review"]["notes"],
         "license_evidence_url": record["review"]["license_evidence_url"],
@@ -503,6 +833,8 @@ pub async fn review(
         "safety_checked": record["review"]["safety_checked"],
         "at": hana::data::versioning::unix_timestamp()
     });
+    let event_hash = append_review_audit(&audit_path, event.clone(), &audit_tip, audit_sequence + 1)
+        .map_err(|error| fail(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let mut approved = 0usize;
     let mut rejected = 0usize;
     let mut pending = 0usize;
@@ -517,6 +849,8 @@ pub async fn review(
     manifest["review_events"]
         .as_array_mut()
         .map(|events| events.push(event));
+    manifest["last_review_audit_hash"] = json!(event_hash);
+    manifest["review_audit_sequence"] = json!(audit_sequence + 1);
     manifest["approved_count"] = json!(approved);
     manifest["rejected_count"] = json!(rejected);
     manifest["pending_count"] = json!(pending);
@@ -534,11 +868,12 @@ pub async fn review(
     )
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(
-        json!({"corpus_id":id,"sample_id":request.sample_id,"status":request.status,"approved_count":approved,"pending_count":pending,"rejected_count":rejected}),
+        json!({"corpus_id":id,"sample_id":request.sample_id,"status":request.status,"approved_count":approved,"pending_count":pending,"rejected_count":rejected,"audit_sequence":audit_sequence + 1,"audit_event_hash":event_hash}),
     ))
 }
 
 pub async fn quality(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let _review_guard = REVIEW_WRITE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if !valid_id(&id) {
         return Err(fail(StatusCode::BAD_REQUEST, "corpus_id không hợp lệ"));
     }
@@ -547,6 +882,64 @@ pub async fn quality(State(state): State<AppState>, Path(id): Path<String>) -> A
     let records = manifest["records"]
         .as_array()
         .ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "Manifest thiếu records"))?;
+    let audit_path = corpus_root(&state).join(&id).join("review_audit.jsonl");
+    let audit_integrity = read_review_audit(&audit_path);
+    let audit_report = match audit_integrity {
+        Ok((sequence, tip)) if manifest["last_review_audit_hash"].as_str().unwrap_or(AUDIT_GENESIS) == tip
+            && manifest["review_audit_sequence"].as_u64().unwrap_or(0) == sequence => json!({
+            "status": "valid",
+            "sequence": sequence,
+            "tip_hash": tip,
+            "tamper_evident": sequence > 0
+        }),
+        Ok((sequence, tip)) => json!({
+            "status": "manifest_mismatch",
+            "sequence": sequence,
+            "tip_hash": tip,
+            "tamper_evident": false
+        }),
+        Err(error) => json!({
+            "status": "invalid",
+            "error": error,
+            "tamper_evident": false
+        }),
+    };
+    let intelligent_reviews = records
+        .iter()
+        .map(intelligent_review_analysis)
+        .collect::<Vec<_>>();
+    let mut risk_level_counts = BTreeMap::from([
+        ("critical".to_owned(), 0usize),
+        ("high".to_owned(), 0usize),
+        ("medium".to_owned(), 0usize),
+        ("low".to_owned(), 0usize),
+    ]);
+    let mut recommendation_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let unverified_approval_count = intelligent_reviews
+        .iter()
+        .filter(|analysis| {
+            analysis["review_status"] == "approved"
+                && analysis["findings"].as_array().is_some_and(|findings| {
+                    findings.iter().any(|finding| finding["code"] == "REVIEWER_IDENTITY_UNVERIFIED")
+                })
+        })
+        .count();
+    for analysis in &intelligent_reviews {
+        *risk_level_counts
+            .entry(analysis["risk_level"].as_str().unwrap_or("high").to_owned())
+            .or_default() += 1;
+        *recommendation_counts
+            .entry(analysis["recommendation"].as_str().unwrap_or("manual_investigation").to_owned())
+            .or_default() += 1;
+    }
+    let mut review_queue = intelligent_reviews.clone();
+    review_queue.sort_by(|left, right| {
+        right["risk_score"]
+            .as_u64()
+            .cmp(&left["risk_score"].as_u64())
+            .then_with(|| left["sample_id"].as_str().cmp(&right["sample_id"].as_str()))
+    });
+    let (near_duplicate_pairs, near_duplicate_scanned_count) = near_duplicate_candidates(records);
     let mut review_status_counts = BTreeMap::from([
         ("pending".to_owned(), 0usize),
         ("approved".to_owned(), 0usize),
@@ -563,6 +956,7 @@ pub async fn quality(State(state): State<AppState>, Path(id): Path<String>) -> A
     let mut pii_heuristic_flags = 0usize;
     let mut license_verified_count = 0usize;
     let mut evidence_missing_count = 0usize;
+    let mut instruction_evidence_invalid_count = 0usize;
     let mut privacy_checked_count = 0usize;
     let mut factuality_checked_count = 0usize;
     let mut safety_checked_count = 0usize;
@@ -604,6 +998,11 @@ pub async fn quality(State(state): State<AppState>, Path(id): Path<String>) -> A
             .is_some_and(is_http_url)
         {
             evidence_missing_count += 1;
+        }
+        if record.get("instruction").is_some() || record.get("messages").is_some() {
+            if !instruction_evidence_is_valid(record) {
+                instruction_evidence_invalid_count += 1;
+            }
         }
         if record["privacy_checked"] == true {
             privacy_checked_count += 1;
@@ -671,6 +1070,10 @@ pub async fn quality(State(state): State<AppState>, Path(id): Path<String>) -> A
         ),
         (leakage_count > 0, "Split-group leakage detected"),
         (
+            instruction_evidence_invalid_count > 0,
+            "Instruction records have missing or invalid source evidence",
+        ),
+        (
             pii_heuristic_flags > 0,
             "PII heuristic flags require manual review",
         ),
@@ -687,7 +1090,36 @@ pub async fn quality(State(state): State<AppState>, Path(id): Path<String>) -> A
         "task_counts": task_counts, "source_counts": source_counts, "license_counts": license_counts,
         "review_status_counts": review_status_counts, "license_verified_count": license_verified_count,
         "license_unverified_count": records.len().saturating_sub(license_verified_count),
-        "license_evidence_missing_count": evidence_missing_count, "privacy_checked_count": privacy_checked_count,
+        "license_evidence_missing_count": evidence_missing_count,
+        "instruction_evidence_invalid_count": instruction_evidence_invalid_count,
+        "intelligent_review": {
+            "engine": "hana_deterministic_corpus_triage_v1",
+            "review_audit": audit_report,
+            "analysis_count": intelligent_reviews.len(),
+            "risk_level_counts": risk_level_counts,
+            "recommendation_counts": recommendation_counts,
+            "unverified_approval_count": unverified_approval_count,
+            "priority_queue": review_queue,
+            "near_duplicate_scan": {
+                "method": "token_set_jaccard",
+                "threshold": 0.88,
+                "scanned_records": near_duplicate_scanned_count,
+                "total_records": records.len(),
+                "truncated": near_duplicate_scanned_count < records.len(),
+                "candidate_pair_count": near_duplicate_pairs.len(),
+                "candidate_pairs": near_duplicate_pairs,
+                "note": "Lexical overlap only; not semantic equivalence. Candidate pairs require human comparison and are never auto-rejected."
+            },
+            "automated_approval": false,
+            "human_approval_required": true,
+            "limitations": [
+                "Không xác minh pháp lý license; chỉ phát hiện metadata thiếu và đối chiếu allowlist.",
+                "Reviewer token xác thực ID cấu hình cục bộ, chưa thay thế MFA hoặc hệ thống danh tính tổ chức.",
+                "PII và chất lượng ngữ nghĩa chỉ được sàng lọc heuristic, cần người kiểm tra.",
+                "Không thay thế kiểm chứng sự thật với nguồn độc lập hoặc chuyên gia lĩnh vực."
+            ]
+        },
+        "privacy_checked_count": privacy_checked_count,
         "factuality_checked_count": factuality_checked_count, "safety_checked_count": safety_checked_count,
         "duplicate_count": manifest["duplicate_count"], "pii_heuristic_flag_count": pii_heuristic_flags,
         "duplicate_check_note": "Exact sample_id and NFC-normalized content duplicates are rejected during ingestion; this does not detect semantic or near-duplicate text.",
@@ -755,12 +1187,7 @@ pub async fn derive_sft_candidates(
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     for record in parent_records {
-        if record["review"]["status"] != "approved"
-            || record["source_license_verified"] != true
-            || record["privacy_checked"] != true
-            || record["review"]["factuality_checked"] != true
-            || record["review"]["safety_checked"] != true
-        {
+        if !record_is_exportable(record) {
             continue;
         }
         let Some(text) = record["text"].as_str() else {
@@ -773,6 +1200,12 @@ pub async fn derive_sft_candidates(
         if answer.chars().count() < 40 {
             continue;
         }
+        let Some(start_byte) = text.find(&answer) else {
+            continue;
+        };
+        let start_char = text[..start_byte].chars().count();
+        let end_char = start_char + answer.chars().count();
+        let source_text_sha256 = sha256(text.as_bytes());
         let source_id = record["sample_id"].as_str().unwrap_or("source");
         let candidate_id = format!("sft-{}", &sha256(source_id.as_bytes())[..20]);
         if !seen.insert(candidate_id.clone()) {
@@ -809,7 +1242,13 @@ pub async fn derive_sft_candidates(
             "split_group": record["split_group"],
             "instruction": format!("Dựa trên tài liệu nguồn '{title}', hãy nêu phần giới thiệu mô tả chủ đề chính. Chỉ sử dụng thông tin trong ngữ cảnh, không thêm dữ kiện ngoài tài liệu."),
             "input": text,
-            "response": answer
+            "response": answer,
+            "evidence": {
+                "quote": answer,
+                "start_char": start_char,
+                "end_char": end_char,
+                "source_text_sha256": source_text_sha256
+            }
         }));
     }
     if candidates.is_empty() {
@@ -1035,7 +1474,7 @@ pub async fn export_sft(
             let output_rows = output.get_mut(split).expect("known split");
             let row_index = output_rows.len();
             output_rows.push(example);
-            sidecar.push(json!({"split":split,"row_index":row_index,"sample_id":sample_id,"turn_index":turn_index,"split_group":group,"source_sha256":source_hash,"source":record["source"],"review":record["review"],"source_license_verified":record["source_license_verified"],"privacy_checked":record["privacy_checked"],"domain":record["domain"],"task_type":record["task_type"],"license":record["source"]["license"],"reviewer":record["review"]["reviewer"]}));
+            sidecar.push(json!({"split":split,"row_index":row_index,"sample_id":sample_id,"turn_index":turn_index,"split_group":group,"source_sha256":source_hash,"source":record["source"],"review":record["review"],"source_license_verified":record["source_license_verified"],"privacy_checked":record["privacy_checked"],"domain":record["domain"],"task_type":record["task_type"],"license":record["source"]["license"],"reviewer":record["review"]["reviewer"],"evidence":record["evidence"]}));
         }
     }
     let total: usize = output.values().map(Vec::len).sum();
@@ -1161,9 +1600,12 @@ pub async fn export_sft(
 #[cfg(test)]
 mod tests {
     use super::{
-        looks_like_personal_data, normalize_record_text, record_is_exportable, schema_validator,
+        append_review_audit, force_pending_review, instruction_evidence_is_valid, intelligent_review_analysis,
+        looks_like_personal_data, near_duplicate_candidates, normalize_record_text, record_is_exportable,
+        read_review_audit, reviewer_is_manual_label, schema_validator, AUDIT_GENESIS,
     };
     use serde_json::json;
+    use std::fs;
 
     #[test]
     fn personal_data_heuristic_detects_identifiers_without_counting_all_years() {
@@ -1230,6 +1672,26 @@ mod tests {
     }
 
     #[test]
+    fn instruction_schema_requires_source_anchored_evidence() {
+        let validator = schema_validator().unwrap();
+        let input = "M?t t?i li?u ngu?n d?ng ?? ki?m tra c?u h?i v? c?u tr? l?i c? b?ng ch?ng.";
+        let quote = "M?t t?i li?u ngu?n d?ng";
+        let start = input.find(quote).unwrap();
+        let mut record = json!({
+            "sample_id":"grounded-qa-001","language":"vi","domain":"education",
+            "task_type":"instruction_qa","difficulty":"basic","tags":["grounded"],
+            "source":{"title":"Ngu?n ki?m th?","publisher":"Nh? xu?t b?n","url":"https://example.org/source","license":"CC-BY-4.0","license_url":"https://creativecommons.org/licenses/by/4.0/","accessed_at":"2026-12-28","content_sha256":"a".repeat(64)},
+            "review":{"status":"pending","reviewer":"pending-human-review","reviewed_at":null},
+            "privacy_checked":false,"source_license_verified":false,"split_group":"source-group-001",
+            "instruction":"H?y tr? l?i theo ngu?n.","input":input,"response":quote,
+            "evidence":{"quote":quote,"start_char":input[..start].chars().count(),"end_char":input[..start].chars().count()+quote.chars().count(),"source_text_sha256":super::sha256(input.as_bytes())}
+        });
+        assert!(validator.is_valid(&record));
+        record.as_object_mut().unwrap().remove("evidence");
+        assert!(!validator.is_valid(&record));
+    }
+
+    #[test]
     fn normalization_applies_nfc_to_text_and_message_content() {
         let mut record = json!({
             "text": "ho\u{0302}c",
@@ -1241,11 +1703,59 @@ mod tests {
     }
 
     #[test]
+    fn automated_reviewer_labels_cannot_approve_production_corpus_records() {
+        assert!(reviewer_is_manual_label("Nguyen Van A"));
+        assert!(reviewer_is_manual_label("reviewer-01"));
+        for label in [
+            "opencode-agent",
+            "review-bot",
+            "extractive-candidate-generator-v1",
+            "system",
+            "assistant",
+            "automated-review",
+        ] {
+            assert!(
+                !reviewer_is_manual_label(label),
+                "label should be rejected: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn instruction_evidence_must_match_exact_source_quote_and_hash() {
+        let input = "Hana h?c c?ch tr? l?i d?a tr?n t?i li?u c? d?n ch?ng.";
+        let quote = "Hana h?c c?ch tr? l?i";
+        let start = input.find(quote).unwrap();
+        let start_char = input[..start].chars().count();
+        let record = json!({
+            "source": {"content_sha256": super::sha256(input.as_bytes())},
+            "input": input,
+            "response": quote,
+            "evidence": {
+                "quote": quote,
+                "start_char": start_char,
+                "end_char": start_char + quote.chars().count(),
+                "source_text_sha256": super::sha256(input.as_bytes())
+            }
+        });
+        assert!(instruction_evidence_is_valid(&record));
+        let mut tampered = record.clone();
+        tampered["evidence"]["quote"] = json!("N?i dung kh?ng c? trong ngu?n");
+        assert!(!instruction_evidence_is_valid(&tampered));
+        let mut wrong_hash = record.clone();
+        wrong_hash["evidence"]["source_text_sha256"] = json!("0".repeat(64));
+        assert!(!instruction_evidence_is_valid(&wrong_hash));
+    }
+
+    #[test]
     fn export_requires_all_human_review_and_license_privacy_gates() {
         let mut record = json!({
             "sample_id": "approved-record-001",
             "review": {
                 "status": "approved",
+                "reviewer": "human-reviewer-01",
+                "identity_verified": true,
+                "authenticated_reviewer_id": "reviewer-id-001",
                 "factuality_checked": true,
                 "safety_checked": true,
                 "license_evidence_url": "https://example.org/license"
@@ -1256,6 +1766,14 @@ mod tests {
             "text": "Tài liệu này mô tả một chủ đề kiến thức bằng tiếng Việt và có đủ độ dài để dùng trong kiểm tra điều kiện export an toàn."
         });
         assert!(record_is_exportable(&record));
+
+        let mut automated_review = record.clone();
+        automated_review["review"]["reviewer"] = json!("opencode-agent");
+        assert!(!record_is_exportable(&automated_review));
+
+        let mut unverified_identity = record.clone();
+        unverified_identity["review"]["identity_verified"] = json!(false);
+        assert!(!record_is_exportable(&unverified_identity));
 
         record["review"]
             .as_object_mut()
@@ -1278,5 +1796,89 @@ mod tests {
 
         record["review"]["safety_checked"] = json!(false);
         assert!(!record_is_exportable(&record));
+    }
+
+    #[test]
+    fn intelligent_review_flags_unverified_license_and_never_approves() {
+        let record = json!({
+            "sample_id":"triage-001",
+            "domain":"education",
+            "task_type":"pretraining_text",
+            "source":{"title":"Tài liệu thử","publisher":"Nguồn thử","url":"https://example.org/source","license":"unknown","content_sha256":"a".repeat(64)},
+            "review":{"status":"pending","reviewer":"pending"},
+            "source_license_verified":false,
+            "privacy_checked":false,
+            "split_group":"source-001",
+            "text":"Đây là nội dung thử nghiệm đủ dài để kiểm tra bộ sàng lọc dữ liệu và phát hiện license chưa được xác minh trước khi đưa vào huấn luyện."
+        });
+        let analysis = intelligent_review_analysis(&record);
+        assert_eq!(analysis["sample_id"], "triage-001");
+        assert_eq!(analysis["recommendation"], "hold_and_verify");
+        assert_eq!(analysis["automated_approval"], false);
+        assert_eq!(analysis["human_approval_required"], true);
+        assert!(analysis["risk_score"].as_u64().unwrap() >= 70);
+        assert!(analysis["findings"].as_array().unwrap().iter().any(|item| item["code"] == "LICENSE_UNVERIFIED"));
+    }
+
+    #[test]
+    fn imported_approval_and_reviewer_identity_are_always_reset() {
+        let mut record = json!({
+            "review": {
+                "status":"approved",
+                "reviewer":"Human Reviewer",
+                "reviewed_at":"2026-12-28T00:00:00Z",
+                "identity_verified":true,
+                "authenticated_reviewer_id":"spoofed-user",
+                "license_evidence_url":"https://example.org/license",
+                "factuality_checked":true,
+                "safety_checked":true
+            },
+            "source_license_verified":true,
+            "privacy_checked":true
+        });
+        force_pending_review(&mut record);
+        assert_eq!(record["review"]["status"], "pending");
+        assert_eq!(record["review"]["reviewer"], "pending-human-review");
+        assert_eq!(record["review"]["identity_verified"], false);
+        assert!(record["review"].get("authenticated_reviewer_id").is_none());
+        assert!(record["review"].get("license_evidence_url").is_none());
+        assert_eq!(record["source_license_verified"], false);
+        assert_eq!(record["privacy_checked"], false);
+    }
+
+    #[test]
+    fn near_duplicate_scan_flags_cross_source_lexical_overlap_only() {
+        let records = vec![
+            json!({"sample_id":"sample-a","task_type":"pretraining_text","split_group":"source-a","text":"Hệ thống quản lý dữ liệu tiếng Việt cần kiểm tra nguồn, giấy phép và bằng chứng trước khi huấn luyện mô hình."}),
+            json!({"sample_id":"sample-b","task_type":"pretraining_text","split_group":"source-b","text":"Hệ thống quản lý dữ liệu tiếng Việt cần kiểm tra nguồn, giấy phép và bằng chứng trước khi huấn luyện mô hình."}),
+            json!({"sample_id":"sample-c","task_type":"pretraining_text","split_group":"source-a","text":"Hệ thống quản lý dữ liệu tiếng Việt cần kiểm tra nguồn, giấy phép và bằng chứng trước khi huấn luyện mô hình."})
+        ];
+        let (pairs, scanned) = near_duplicate_candidates(&records);
+        assert_eq!(scanned, 3);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0]["left_sample_id"], "sample-a");
+        assert_eq!(pairs[0]["right_sample_id"], "sample-b");
+        assert_eq!(pairs[0]["automated_rejection"], false);
+    }
+
+    #[test]
+    fn reviewer_audit_chain_detects_tampering_and_sequence_gaps() {
+        let path = std::env::temp_dir().join(format!(
+            "hana-review-audit-test-{}.jsonl",
+            super::NEXT_EXPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let event_one = json!({"sample_id":"sample-1","status":"needs_revision","reviewer_id":"reviewer-1"});
+        let hash_one = append_review_audit(&path, event_one, AUDIT_GENESIS, 1).unwrap();
+        let event_two = json!({"sample_id":"sample-1","status":"approved","reviewer_id":"reviewer-2"});
+        let _hash_two = append_review_audit(&path, event_two, &hash_one, 2).unwrap();
+        let (sequence, tip) = read_review_audit(&path).unwrap();
+        assert_eq!(sequence, 2);
+        assert_ne!(tip, AUDIT_GENESIS);
+
+        let mut lines = fs::read_to_string(&path).unwrap();
+        lines = lines.replace("needs_revision", "rejected");
+        fs::write(&path, lines).unwrap();
+        assert!(read_review_audit(&path).is_err());
+        let _ = fs::remove_file(path);
     }
 }

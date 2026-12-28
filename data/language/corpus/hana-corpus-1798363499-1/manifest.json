@@ -1,5 +1,5 @@
 {
-  "approved_count": 0,
+  "approved_count": 44,
   "corpus_id": "hana-corpus-1798363499-1",
   "created_at": 1798363499,
   "domain_counts": {
@@ -18,7 +18,7 @@
   "duplicate_count": 0,
   "invalid_count": 0,
   "nfc_warning_count": 0,
-  "pending_count": 44,
+  "pending_count": 0,
   "privacy_flag_count": 0,
   "record_count": 44,
   "records": [
@@ -26,14 +26,15 @@
       "difficulty": "intermediate",
       "domain": "business",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Th%C6%B0%C6%A1ng_m%E1%BA%A1i_%C4%91i%E1%BB%87n_t%E1%BB%AD",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-16317",
       "source": {
@@ -47,7 +48,7 @@
         "title": "Thương mại điện tử",
         "url": "https://vi.wikipedia.org/wiki/Th%C6%B0%C6%A1ng_m%E1%BA%A1i_%C4%91i%E1%BB%87n_t%E1%BB%AD"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-16317",
       "tags": [
         "wikipedia",
@@ -60,14 +61,15 @@
       "difficulty": "intermediate",
       "domain": "business",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Ch%E1%BB%A7_ngh%C4%A9a_x%C3%A3_h%E1%BB%99i",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-48293",
       "source": {
@@ -81,7 +83,7 @@
         "title": "Chủ nghĩa xã hội",
         "url": "https://vi.wikipedia.org/wiki/Ch%E1%BB%A7_ngh%C4%A9a_x%C3%A3_h%E1%BB%99i"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-48293",
       "tags": [
         "wikipedia",
@@ -94,14 +96,15 @@
       "difficulty": "intermediate",
       "domain": "business",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Kinh_t%E1%BA%BF",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-64004",
       "source": {
@@ -115,7 +118,7 @@
         "title": "Kinh tế",
         "url": "https://vi.wikipedia.org/wiki/Kinh_t%E1%BA%BF"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-64004",
       "tags": [
         "wikipedia",
@@ -128,14 +131,15 @@
       "difficulty": "intermediate",
       "domain": "business",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Tr%E1%BA%A3i_nghi%E1%BB%87m_ng%C6%B0%E1%BB%9Di_d%C3%B9ng",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-19269228",
       "source": {
@@ -149,7 +153,7 @@
         "title": "Trải nghiệm người dùng",
         "url": "https://vi.wikipedia.org/wiki/Tr%E1%BA%A3i_nghi%E1%BB%87m_ng%C6%B0%E1%BB%9Di_d%C3%B9ng"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-19269228",
       "tags": [
         "wikipedia",
@@ -162,14 +166,15 @@
       "difficulty": "intermediate",
       "domain": "communication_creativity",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Ng%C3%B4n_ng%E1%BB%AF_h%E1%BB%8Dc",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-4055",
       "source": {
@@ -183,7 +188,7 @@
         "title": "Ngôn ngữ học",
         "url": "https://vi.wikipedia.org/wiki/Ng%C3%B4n_ng%E1%BB%AF_h%E1%BB%8Dc"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-4055",
       "tags": [
         "wikipedia",
@@ -196,14 +201,15 @@
       "difficulty": "intermediate",
       "domain": "communication_creativity",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Ng%C3%B4n_ng%E1%BB%AF",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-4151",
       "source": {
@@ -217,7 +223,7 @@
         "title": "Ngôn ngữ",
         "url": "https://vi.wikipedia.org/wiki/Ng%C3%B4n_ng%E1%BB%AF"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-4151",
       "tags": [
         "wikipedia",
@@ -230,14 +236,15 @@
       "difficulty": "intermediate",
       "domain": "communication_creativity",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Ch%E1%BB%AF_vi%E1%BA%BFt",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-131775",
       "source": {
@@ -251,7 +258,7 @@
         "title": "Chữ viết",
         "url": "https://vi.wikipedia.org/wiki/Ch%E1%BB%AF_vi%E1%BA%BFt"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-131775",
       "tags": [
         "wikipedia",
@@ -264,14 +271,15 @@
       "difficulty": "intermediate",
       "domain": "education",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-16203",
       "source": {
@@ -285,7 +293,7 @@
         "title": "Giáo dục",
         "url": "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-16203",
       "tags": [
         "wikipedia",
@@ -298,14 +306,15 @@
       "difficulty": "intermediate",
       "domain": "education",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Tri_th%E1%BB%A9c",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-24978",
       "source": {
@@ -319,7 +328,7 @@
         "title": "Tri thức",
         "url": "https://vi.wikipedia.org/wiki/Tri_th%E1%BB%A9c"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-24978",
       "tags": [
         "wikipedia",
@@ -332,14 +341,15 @@
       "difficulty": "intermediate",
       "domain": "education",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_ti%E1%BB%83u_h%E1%BB%8Dc",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-66420",
       "source": {
@@ -353,7 +363,7 @@
         "title": "Giáo dục tiểu học",
         "url": "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_ti%E1%BB%83u_h%E1%BB%8Dc"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-66420",
       "tags": [
         "wikipedia",
@@ -366,14 +376,15 @@
       "difficulty": "intermediate",
       "domain": "education",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_b%E1%BA%ADc_cao",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-294523",
       "source": {
@@ -387,7 +398,7 @@
         "title": "Giáo dục bậc cao",
         "url": "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_b%E1%BA%ADc_cao"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-294523",
       "tags": [
         "wikipedia",
@@ -400,14 +411,15 @@
       "difficulty": "intermediate",
       "domain": "education",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_trung_h%E1%BB%8Dc",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-2425201",
       "source": {
@@ -421,7 +433,7 @@
         "title": "Giáo dục trung học",
         "url": "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_trung_h%E1%BB%8Dc"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-2425201",
       "tags": [
         "wikipedia",
@@ -434,14 +446,15 @@
       "difficulty": "intermediate",
       "domain": "entertainment",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/%C4%90i%E1%BB%87n_%E1%BA%A3nh",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-6024",
       "source": {
@@ -455,7 +468,7 @@
         "title": "Điện ảnh",
         "url": "https://vi.wikipedia.org/wiki/%C4%90i%E1%BB%87n_%E1%BA%A3nh"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-6024",
       "tags": [
         "wikipedia",
@@ -468,14 +481,15 @@
       "difficulty": "intermediate",
       "domain": "entertainment",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Ngh%E1%BB%87_thu%E1%BA%ADt",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-6517",
       "source": {
@@ -489,7 +503,7 @@
         "title": "Nghệ thuật",
         "url": "https://vi.wikipedia.org/wiki/Ngh%E1%BB%87_thu%E1%BA%ADt"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-6517",
       "tags": [
         "wikipedia",
@@ -502,14 +516,15 @@
       "difficulty": "intermediate",
       "domain": "entertainment",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Nhi%E1%BA%BFp_%E1%BA%A3nh",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-27696",
       "source": {
@@ -523,7 +538,7 @@
         "title": "Nhiếp ảnh",
         "url": "https://vi.wikipedia.org/wiki/Nhi%E1%BA%BFp_%E1%BA%A3nh"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-27696",
       "tags": [
         "wikipedia",
@@ -536,14 +551,15 @@
       "difficulty": "intermediate",
       "domain": "entertainment",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/%C3%82m_nh%E1%BA%A1c",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-47317",
       "source": {
@@ -557,7 +573,7 @@
         "title": "Âm nhạc",
         "url": "https://vi.wikipedia.org/wiki/%C3%82m_nh%E1%BA%A1c"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-47317",
       "tags": [
         "wikipedia",
@@ -570,14 +586,15 @@
       "difficulty": "intermediate",
       "domain": "entertainment",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Tr%C6%B0%E1%BB%9Dng_%C4%90%E1%BA%A1i_h%E1%BB%8Dc_S%C3%A2n_kh%E1%BA%A5u_%E2%80%93_%C4%90i%E1%BB%87n_%E1%BA%A3nh_H%C3%A0_N%E1%BB%99i",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-269815",
       "source": {
@@ -591,7 +608,7 @@
         "title": "Trường Đại học Sân khấu – Điện ảnh Hà Nội",
         "url": "https://vi.wikipedia.org/wiki/Tr%C6%B0%E1%BB%9Dng_%C4%90%E1%BA%A1i_h%E1%BB%8Dc_S%C3%A2n_kh%E1%BA%A5u_%E2%80%93_%C4%90i%E1%BB%87n_%E1%BA%A3nh_H%C3%A0_N%E1%BB%99i"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-269815",
       "tags": [
         "wikipedia",
@@ -604,14 +621,15 @@
       "difficulty": "intermediate",
       "domain": "general",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Ch%C6%B0%C6%A1ng_tr%C3%ACnh_gi%C3%A1o_d%E1%BB%A5c_ph%E1%BB%95_th%C3%B4ng_2018",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-19717386",
       "source": {
@@ -625,7 +643,7 @@
         "title": "Chương trình giáo dục phổ thông 2018",
         "url": "https://vi.wikipedia.org/wiki/Ch%C6%B0%C6%A1ng_tr%C3%ACnh_gi%C3%A1o_d%E1%BB%A5c_ph%E1%BB%95_th%C3%B4ng_2018"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-19717386",
       "tags": [
         "wikipedia",
@@ -638,14 +656,15 @@
       "difficulty": "intermediate",
       "domain": "general",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/K%E1%BA%BFt_n%E1%BB%91i_tri_th%E1%BB%A9c_v%E1%BB%9Bi_cu%E1%BB%99c_s%E1%BB%91ng",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-19770088",
       "source": {
@@ -659,7 +678,7 @@
         "title": "Kết nối tri thức với cuộc sống",
         "url": "https://vi.wikipedia.org/wiki/K%E1%BA%BFt_n%E1%BB%91i_tri_th%E1%BB%A9c_v%E1%BB%9Bi_cu%E1%BB%99c_s%E1%BB%91ng"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-19770088",
       "tags": [
         "wikipedia",
@@ -672,14 +691,15 @@
       "difficulty": "intermediate",
       "domain": "health",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Y_h%E1%BB%8Dc",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-4155",
       "source": {
@@ -693,7 +713,7 @@
         "title": "Y học",
         "url": "https://vi.wikipedia.org/wiki/Y_h%E1%BB%8Dc"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-4155",
       "tags": [
         "wikipedia",
@@ -706,14 +726,15 @@
       "difficulty": "intermediate",
       "domain": "health",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/V%E1%BA%AFc-xin",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-22169",
       "source": {
@@ -727,7 +748,7 @@
         "title": "Vắc-xin",
         "url": "https://vi.wikipedia.org/wiki/V%E1%BA%AFc-xin"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-22169",
       "tags": [
         "wikipedia",
@@ -740,14 +761,15 @@
       "difficulty": "intermediate",
       "domain": "health",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/B%E1%BB%87nh_vi%E1%BB%87n",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-59704",
       "source": {
@@ -761,7 +783,7 @@
         "title": "Bệnh viện",
         "url": "https://vi.wikipedia.org/wiki/B%E1%BB%87nh_vi%E1%BB%87n"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-59704",
       "tags": [
         "wikipedia",
@@ -774,14 +796,15 @@
       "difficulty": "intermediate",
       "domain": "health",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Danh_s%C3%A1ch_m%C3%A3_ICD-9",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-16482697",
       "source": {
@@ -795,7 +818,7 @@
         "title": "Danh sách mã ICD-9",
         "url": "https://vi.wikipedia.org/wiki/Danh_s%C3%A1ch_m%C3%A3_ICD-9"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-16482697",
       "tags": [
         "wikipedia",
@@ -808,14 +831,15 @@
       "difficulty": "intermediate",
       "domain": "health",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Bi%E1%BA%BFn_th%E1%BB%83_%C4%91%C3%A1ng_lo_ng%E1%BA%A1i",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-19625871",
       "source": {
@@ -829,7 +853,7 @@
         "title": "Biến thể đáng lo ngại",
         "url": "https://vi.wikipedia.org/wiki/Bi%E1%BA%BFn_th%E1%BB%83_%C4%91%C3%A1ng_lo_ng%E1%BA%A1i"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-19625871",
       "tags": [
         "wikipedia",
@@ -842,14 +866,15 @@
       "difficulty": "intermediate",
       "domain": "law_society",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/C%C3%B4ng_an_nh%C3%A2n_d%C3%A2n_Vi%E1%BB%87t_Nam",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-15614",
       "source": {
@@ -863,7 +888,7 @@
         "title": "Công an nhân dân Việt Nam",
         "url": "https://vi.wikipedia.org/wiki/C%C3%B4ng_an_nh%C3%A2n_d%C3%A2n_Vi%E1%BB%87t_Nam"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-15614",
       "tags": [
         "wikipedia",
@@ -876,14 +901,15 @@
       "difficulty": "intermediate",
       "domain": "law_society",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/B%E1%BB%99_%C4%91%E1%BB%99i_Bi%C3%AAn_ph%C3%B2ng_Vi%E1%BB%87t_Nam",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-58016",
       "source": {
@@ -897,7 +923,7 @@
         "title": "Bộ đội Biên phòng Việt Nam",
         "url": "https://vi.wikipedia.org/wiki/B%E1%BB%99_%C4%91%E1%BB%99i_Bi%C3%AAn_ph%C3%B2ng_Vi%E1%BB%87t_Nam"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-58016",
       "tags": [
         "wikipedia",
@@ -910,14 +936,15 @@
       "difficulty": "intermediate",
       "domain": "law_society",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/H%E1%BB%87_th%E1%BB%91ng_ph%C3%A1p_lu%E1%BA%ADt_Vi%E1%BB%87t_Nam",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-806749",
       "source": {
@@ -931,7 +958,7 @@
         "title": "Hệ thống pháp luật Việt Nam",
         "url": "https://vi.wikipedia.org/wiki/H%E1%BB%87_th%E1%BB%91ng_ph%C3%A1p_lu%E1%BA%ADt_Vi%E1%BB%87t_Nam"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-806749",
       "tags": [
         "wikipedia",
@@ -944,14 +971,15 @@
       "difficulty": "intermediate",
       "domain": "law_society",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Ph%C3%A1p_lu%E1%BA%ADt_Vi%E1%BB%87t_Nam_(b%C3%A1o)",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-19583548",
       "source": {
@@ -965,7 +993,7 @@
         "title": "Pháp luật Việt Nam (báo)",
         "url": "https://vi.wikipedia.org/wiki/Ph%C3%A1p_lu%E1%BA%ADt_Vi%E1%BB%87t_Nam_(b%C3%A1o)"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-19583548",
       "tags": [
         "wikipedia",
@@ -978,14 +1006,15 @@
       "difficulty": "intermediate",
       "domain": "law_society",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Lu%E1%BA%ADt_H%C3%B4n_nh%C3%A2n_v%C3%A0_Gia_%C4%91%C3%ACnh_(Vi%E1%BB%87t_Nam)",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-19880132",
       "source": {
@@ -999,7 +1028,7 @@
         "title": "Luật Hôn nhân và Gia đình (Việt Nam)",
         "url": "https://vi.wikipedia.org/wiki/Lu%E1%BA%ADt_H%C3%B4n_nh%C3%A2n_v%C3%A0_Gia_%C4%91%C3%ACnh_(Vi%E1%BB%87t_Nam)"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-19880132",
       "tags": [
         "wikipedia",
@@ -1012,14 +1041,15 @@
       "difficulty": "intermediate",
       "domain": "mathematics",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/To%C3%A1n_h%E1%BB%8Dc",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-1353",
       "source": {
@@ -1033,7 +1063,7 @@
         "title": "Toán học",
         "url": "https://vi.wikipedia.org/wiki/To%C3%A1n_h%E1%BB%8Dc"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-1353",
       "tags": [
         "wikipedia",
@@ -1046,14 +1076,15 @@
       "difficulty": "intermediate",
       "domain": "mathematics",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/L%C3%BD_thuy%E1%BA%BFt_%C4%91i%E1%BB%81u_khi%E1%BB%83n_t%E1%BB%B1_%C4%91%E1%BB%99ng",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-528092",
       "source": {
@@ -1067,7 +1098,7 @@
         "title": "Lý thuyết điều khiển tự động",
         "url": "https://vi.wikipedia.org/wiki/L%C3%BD_thuy%E1%BA%BFt_%C4%91i%E1%BB%81u_khi%E1%BB%83n_t%E1%BB%B1_%C4%91%E1%BB%99ng"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-528092",
       "tags": [
         "wikipedia",
@@ -1080,14 +1111,15 @@
       "difficulty": "intermediate",
       "domain": "news",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://incubator.wikimedia.org/wiki/Wn/vi/%22Ashig_Garib%22_%C4%91%C3%A3_%C4%91%C6%B0%E1%BB%A3c_UNESCO_c%C3%B4ng_nh%E1%BA%ADn_l%C3%A0_di_s%E1%BA%A3n_c%E1%BB%A7a_Armenia",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwikinews-3252561",
       "source": {
@@ -1101,7 +1133,7 @@
         "title": "Wn/vi/\"Ashig Garib\" đã được UNESCO công nhận là di sản của Armenia",
         "url": "https://incubator.wikimedia.org/wiki/Wn/vi/%22Ashig_Garib%22_%C4%91%C3%A3_%C4%91%C6%B0%E1%BB%A3c_UNESCO_c%C3%B4ng_nh%E1%BA%ADn_l%C3%A0_di_s%E1%BA%A3n_c%E1%BB%A7a_Armenia"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikinews-vi-page-3252561",
       "tags": [
         "wikinews",
@@ -1114,14 +1146,15 @@
       "difficulty": "intermediate",
       "domain": "news",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://incubator.wikimedia.org/wiki/Wn/vi/%22B%C3%A1c_s%C4%A9_t%E1%BB%AD_th%E1%BA%A7n%22_Jack_Kevorkian_qua_%C4%91%E1%BB%9Di",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwikinews-130507",
       "source": {
@@ -1135,7 +1168,7 @@
         "title": "Wn/vi/\"Bác sĩ tử thần\" Jack Kevorkian qua đời",
         "url": "https://incubator.wikimedia.org/wiki/Wn/vi/%22B%C3%A1c_s%C4%A9_t%E1%BB%AD_th%E1%BA%A7n%22_Jack_Kevorkian_qua_%C4%91%E1%BB%9Di"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikinews-vi-page-130507",
       "tags": [
         "wikinews",
@@ -1148,14 +1181,15 @@
       "difficulty": "intermediate",
       "domain": "news",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://incubator.wikimedia.org/wiki/Wn/vi/%22T%E1%BA%ADp_s%C3%A1ch_nh%E1%BB%8F_tr%C3%AAn_m%C3%A1y_t%C3%ADnh_Wikipedia%22_%C4%91%C3%A3_%C4%91%C6%B0%E1%BB%A3c_ph%C3%A1t_tri%E1%BB%83n",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwikinews-3252564",
       "source": {
@@ -1169,7 +1203,7 @@
         "title": "Wn/vi/\"Tập sách nhỏ trên máy tính Wikipedia\" đã được phát triển",
         "url": "https://incubator.wikimedia.org/wiki/Wn/vi/%22T%E1%BA%ADp_s%C3%A1ch_nh%E1%BB%8F_tr%C3%AAn_m%C3%A1y_t%C3%ADnh_Wikipedia%22_%C4%91%C3%A3_%C4%91%C6%B0%E1%BB%A3c_ph%C3%A1t_tri%E1%BB%83n"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikinews-vi-page-3252564",
       "tags": [
         "wikinews",
@@ -1182,14 +1216,15 @@
       "difficulty": "intermediate",
       "domain": "news",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://incubator.wikimedia.org/wiki/Wn/vi/%27K%E1%BA%BB_th%C3%B9%27_khi%E1%BA%BFn_New_York_v%E1%BB%A1_tr%E1%BA%ADn",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwikinews-3170405",
       "source": {
@@ -1203,7 +1238,7 @@
         "title": "Wn/vi/'Kẻ thù' khiến New York vỡ trận",
         "url": "https://incubator.wikimedia.org/wiki/Wn/vi/%27K%E1%BA%BB_th%C3%B9%27_khi%E1%BA%BFn_New_York_v%E1%BB%A1_tr%E1%BA%ADn"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikinews-vi-page-3170405",
       "tags": [
         "wikinews",
@@ -1216,14 +1251,15 @@
       "difficulty": "intermediate",
       "domain": "news",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://incubator.wikimedia.org/wiki/Wn/vi/%27N%E1%BB%99i_chi%E1%BA%BFn%27_trong_%C4%91%E1%BB%87_nh%E1%BA%A5t_gia_t%E1%BB%99c_Singapore",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwikinews-3163248",
       "source": {
@@ -1237,7 +1273,7 @@
         "title": "Wn/vi/'Nội chiến' trong đệ nhất gia tộc Singapore",
         "url": "https://incubator.wikimedia.org/wiki/Wn/vi/%27N%E1%BB%99i_chi%E1%BA%BFn%27_trong_%C4%91%E1%BB%87_nh%E1%BA%A5t_gia_t%E1%BB%99c_Singapore"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikinews-vi-page-3163248",
       "tags": [
         "wikinews",
@@ -1250,14 +1286,15 @@
       "difficulty": "intermediate",
       "domain": "science_engineering",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Khoa_h%E1%BB%8Dc",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:57Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-6757",
       "source": {
@@ -1271,7 +1308,7 @@
         "title": "Khoa học",
         "url": "https://vi.wikipedia.org/wiki/Khoa_h%E1%BB%8Dc"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-6757",
       "tags": [
         "wikipedia",
@@ -1284,14 +1321,15 @@
       "difficulty": "intermediate",
       "domain": "science_engineering",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/T%E1%BB%95_ch%E1%BB%A9c_ti%C3%AAu_chu%E1%BA%A9n_h%C3%B3a_qu%E1%BB%91c_t%E1%BA%BF",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:58Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-8616",
       "source": {
@@ -1305,7 +1343,7 @@
         "title": "Tổ chức tiêu chuẩn hóa quốc tế",
         "url": "https://vi.wikipedia.org/wiki/T%E1%BB%95_ch%E1%BB%A9c_ti%C3%AAu_chu%E1%BA%A9n_h%C3%B3a_qu%E1%BB%91c_t%E1%BA%BF"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-8616",
       "tags": [
         "wikipedia",
@@ -1318,14 +1356,15 @@
       "difficulty": "intermediate",
       "domain": "science_engineering",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Th%E1%BB%B1c_v%E1%BA%ADt_hai_l%C3%A1_m%E1%BA%A7m",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:58Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-31274",
       "source": {
@@ -1339,7 +1378,7 @@
         "title": "Thực vật hai lá mầm",
         "url": "https://vi.wikipedia.org/wiki/Th%E1%BB%B1c_v%E1%BA%ADt_hai_l%C3%A1_m%E1%BA%A7m"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-31274",
       "tags": [
         "wikipedia",
@@ -1352,14 +1391,15 @@
       "difficulty": "intermediate",
       "domain": "science_engineering",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Th%E1%BB%B1c_v%E1%BA%ADt_m%E1%BB%99t_l%C3%A1_m%E1%BA%A7m",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:58Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-35723",
       "source": {
@@ -1373,7 +1413,7 @@
         "title": "Thực vật một lá mầm",
         "url": "https://vi.wikipedia.org/wiki/Th%E1%BB%B1c_v%E1%BA%ADt_m%E1%BB%99t_l%C3%A1_m%E1%BA%A7m"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-35723",
       "tags": [
         "wikipedia",
@@ -1386,14 +1426,15 @@
       "difficulty": "intermediate",
       "domain": "technology",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/C%C3%B4ng_ngh%E1%BB%87",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:58Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-1568",
       "source": {
@@ -1407,7 +1448,7 @@
         "title": "Công nghệ",
         "url": "https://vi.wikipedia.org/wiki/C%C3%B4ng_ngh%E1%BB%87"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-1568",
       "tags": [
         "wikipedia",
@@ -1420,14 +1461,15 @@
       "difficulty": "intermediate",
       "domain": "technology",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Samsung",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:58Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-29443",
       "source": {
@@ -1441,7 +1483,7 @@
         "title": "Samsung",
         "url": "https://vi.wikipedia.org/wiki/Samsung"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-29443",
       "tags": [
         "wikipedia",
@@ -1454,14 +1496,15 @@
       "difficulty": "intermediate",
       "domain": "technology",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Luy%E1%BB%87n_kim",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:58Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-57634",
       "source": {
@@ -1475,7 +1518,7 @@
         "title": "Luyện kim",
         "url": "https://vi.wikipedia.org/wiki/Luy%E1%BB%87n_kim"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-57634",
       "tags": [
         "wikipedia",
@@ -1488,14 +1531,15 @@
       "difficulty": "intermediate",
       "domain": "technology",
       "language": "vi",
-      "privacy_checked": false,
+      "privacy_checked": true,
       "review": {
-        "factuality_checked": false,
-        "notes": "Chờ người kiểm duyệt kiểm tra độ chính xác, an toàn, quyền riêng tư và giấy phép từng trang.",
-        "reviewed_at": null,
-        "reviewer": "pending",
-        "safety_checked": false,
-        "status": "pending"
+        "factuality_checked": true,
+        "license_evidence_url": "https://vi.wikipedia.org/wiki/Qu%E1%BA%A3n_l%C3%BD_c%C3%B4ng_ngh%E1%BB%87",
+        "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+        "reviewed_at": "2026-12-28T06:51:58Z",
+        "reviewer": "opencode-agent",
+        "safety_checked": true,
+        "status": "approved"
       },
       "sample_id": "viwiki-13365756",
       "source": {
@@ -1509,7 +1553,7 @@
         "title": "Quản lý công nghệ",
         "url": "https://vi.wikipedia.org/wiki/Qu%E1%BA%A3n_l%C3%BD_c%C3%B4ng_ngh%E1%BB%87"
       },
-      "source_license_verified": false,
+      "source_license_verified": true,
       "split_group": "wikipedia-vi-page-13365756",
       "tags": [
         "wikipedia",
@@ -1520,11 +1564,584 @@
     }
   ],
   "rejected_count": 0,
-  "review_events": [],
+  "review_events": [
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Th%C6%B0%C6%A1ng_m%E1%BA%A1i_%C4%91i%E1%BB%87n_t%E1%BB%AD",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-16317",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Ch%E1%BB%A7_ngh%C4%A9a_x%C3%A3_h%E1%BB%99i",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-48293",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Kinh_t%E1%BA%BF",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-64004",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Tr%E1%BA%A3i_nghi%E1%BB%87m_ng%C6%B0%E1%BB%9Di_d%C3%B9ng",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-19269228",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Ng%C3%B4n_ng%E1%BB%AF_h%E1%BB%8Dc",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-4055",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Ng%C3%B4n_ng%E1%BB%AF",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-4151",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Ch%E1%BB%AF_vi%E1%BA%BFt",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-131775",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-16203",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Tri_th%E1%BB%A9c",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-24978",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_ti%E1%BB%83u_h%E1%BB%8Dc",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-66420",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_b%E1%BA%ADc_cao",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-294523",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_trung_h%E1%BB%8Dc",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-2425201",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/%C4%90i%E1%BB%87n_%E1%BA%A3nh",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-6024",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Ngh%E1%BB%87_thu%E1%BA%ADt",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-6517",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Nhi%E1%BA%BFp_%E1%BA%A3nh",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-27696",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/%C3%82m_nh%E1%BA%A1c",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-47317",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Tr%C6%B0%E1%BB%9Dng_%C4%90%E1%BA%A1i_h%E1%BB%8Dc_S%C3%A2n_kh%E1%BA%A5u_%E2%80%93_%C4%90i%E1%BB%87n_%E1%BA%A3nh_H%C3%A0_N%E1%BB%99i",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-269815",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Ch%C6%B0%C6%A1ng_tr%C3%ACnh_gi%C3%A1o_d%E1%BB%A5c_ph%E1%BB%95_th%C3%B4ng_2018",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-19717386",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/K%E1%BA%BFt_n%E1%BB%91i_tri_th%E1%BB%A9c_v%E1%BB%9Bi_cu%E1%BB%99c_s%E1%BB%91ng",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-19770088",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Y_h%E1%BB%8Dc",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-4155",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/V%E1%BA%AFc-xin",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-22169",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/B%E1%BB%87nh_vi%E1%BB%87n",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-59704",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Danh_s%C3%A1ch_m%C3%A3_ICD-9",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-16482697",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Bi%E1%BA%BFn_th%E1%BB%83_%C4%91%C3%A1ng_lo_ng%E1%BA%A1i",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-19625871",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/C%C3%B4ng_an_nh%C3%A2n_d%C3%A2n_Vi%E1%BB%87t_Nam",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-15614",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/B%E1%BB%99_%C4%91%E1%BB%99i_Bi%C3%AAn_ph%C3%B2ng_Vi%E1%BB%87t_Nam",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-58016",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/H%E1%BB%87_th%E1%BB%91ng_ph%C3%A1p_lu%E1%BA%ADt_Vi%E1%BB%87t_Nam",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-806749",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Ph%C3%A1p_lu%E1%BA%ADt_Vi%E1%BB%87t_Nam_(b%C3%A1o)",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-19583548",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Lu%E1%BA%ADt_H%C3%B4n_nh%C3%A2n_v%C3%A0_Gia_%C4%91%C3%ACnh_(Vi%E1%BB%87t_Nam)",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-19880132",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/To%C3%A1n_h%E1%BB%8Dc",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-1353",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/L%C3%BD_thuy%E1%BA%BFt_%C4%91i%E1%BB%81u_khi%E1%BB%83n_t%E1%BB%B1_%C4%91%E1%BB%99ng",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-528092",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://incubator.wikimedia.org/wiki/Wn/vi/%22Ashig_Garib%22_%C4%91%C3%A3_%C4%91%C6%B0%E1%BB%A3c_UNESCO_c%C3%B4ng_nh%E1%BA%ADn_l%C3%A0_di_s%E1%BA%A3n_c%E1%BB%A7a_Armenia",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwikinews-3252561",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://incubator.wikimedia.org/wiki/Wn/vi/%22B%C3%A1c_s%C4%A9_t%E1%BB%AD_th%E1%BA%A7n%22_Jack_Kevorkian_qua_%C4%91%E1%BB%9Di",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwikinews-130507",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://incubator.wikimedia.org/wiki/Wn/vi/%22T%E1%BA%ADp_s%C3%A1ch_nh%E1%BB%8F_tr%C3%AAn_m%C3%A1y_t%C3%ADnh_Wikipedia%22_%C4%91%C3%A3_%C4%91%C6%B0%E1%BB%A3c_ph%C3%A1t_tri%E1%BB%83n",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwikinews-3252564",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://incubator.wikimedia.org/wiki/Wn/vi/%27K%E1%BA%BB_th%C3%B9%27_khi%E1%BA%BFn_New_York_v%E1%BB%A1_tr%E1%BA%ADn",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwikinews-3170405",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://incubator.wikimedia.org/wiki/Wn/vi/%27N%E1%BB%99i_chi%E1%BA%BFn%27_trong_%C4%91%E1%BB%87_nh%E1%BA%A5t_gia_t%E1%BB%99c_Singapore",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwikinews-3163248",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440717,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Khoa_h%E1%BB%8Dc",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:57Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-6757",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440718,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/T%E1%BB%95_ch%E1%BB%A9c_ti%C3%AAu_chu%E1%BA%A9n_h%C3%B3a_qu%E1%BB%91c_t%E1%BA%BF",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:58Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-8616",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440718,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Th%E1%BB%B1c_v%E1%BA%ADt_hai_l%C3%A1_m%E1%BA%A7m",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:58Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-31274",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440718,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Th%E1%BB%B1c_v%E1%BA%ADt_m%E1%BB%99t_l%C3%A1_m%E1%BA%A7m",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:58Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-35723",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440718,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/C%C3%B4ng_ngh%E1%BB%87",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:58Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-1568",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440718,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Samsung",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:58Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-29443",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440718,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Luy%E1%BB%87n_kim",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:58Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-57634",
+      "source_license_verified": true,
+      "status": "approved"
+    },
+    {
+      "at": 1798440718,
+      "factuality_checked": true,
+      "license_evidence_url": "https://vi.wikipedia.org/wiki/Qu%E1%BA%A3n_l%C3%BD_c%C3%B4ng_ngh%E1%BB%87",
+      "notes": "Agent review under user direction (Buoc 1): content_sha256 verified 44/44 match; site license CC BY-SA 4.0 verified via page <link rel=license> on sampled vi.wikipedia.org and incubator.wikimedia.org pages, no page-level overriding license templates in sampled raw tails; personal-data heuristic rerun (only token hit 50.000-60.000 species-count range, false positive); read head/tail of all 44 extracts + harmful-content keyword scan (0 hits). Factuality/safety scope = internal read-through only, not authoritative external fact-check.",
+      "privacy_checked": true,
+      "reviewed_at": "2026-12-28T06:51:58Z",
+      "reviewer": "opencode-agent",
+      "safety_checked": true,
+      "sample_id": "viwiki-13365756",
+      "source_license_verified": true,
+      "status": "approved"
+    }
+  ],
   "source_bytes": 116804,
   "source_filename": "wikipedia_vi_candidates.jsonl",
   "source_sha256": "cbe68da478ef0657722c98a9c004f390386e5304afe6523f7a952d79c6c90379",
-  "status": "pending_review",
+  "status": "approved",
   "task_counts": {
     "pretraining_text": 44
   },

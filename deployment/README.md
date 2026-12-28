@@ -150,19 +150,19 @@ nằm trong middleware xác thực (`x-api-key` hoặc `Authorization: Bearer`);
   "per_class"?: 24, "image_size"?: 32, "seed"?: 42 }`; mặc định tự chọn số ảnh/class, kích thước ảnh và seed theo
   hardware profile; giá trị gửi tường minh được ghi vào `auto_config.overrides`. Lưu report
   `reports/images/shapes-dataset-auto.json` và PNG tổng hợp dưới `data/raw/images/shapes/<class>/`.
-- `POST /api/images/dataset/upload?class=<class>&filename=<name>` — body là bytes ảnh PNG/JPEG/BMP
+- `POST /api/images/dataset/upload?class=<class>&filename=<name>` — body là bytes ảnh PNG/JPEG/BMP/GIF/WebP
   (tối đa 16 MiB/request). `class` khớp `[a-z0-9_-]{1,32}`; `filename` chỉ là tên tệp (không chứa `/`, `\`),
   extension phải là `.png/.jpg/.jpeg/.bmp`. Ảnh được preflight + decode pixel có giới hạn rồi lưu thành
   `<stem>_<sha256[:12]>.<ext>` trong thư mục class; metadata ghi vào `data/raw/images/shapes/uploads.json`.
   Class cần ít nhất 2 ảnh để chia train/validation; sau khi thêm phải train lại classifier/VAE.
   Ảnh/định dạng/class/tên tệp sai trả `400`, thiếu auth `401`, đang có job ảnh khác trả `409`.
-- `GET /api/images/dataset/file?path=<class>/<file>` — xem trước ảnh dataset (PNG/JPEG/BMP, tối đa 16 MiB).
+- `GET /api/images/dataset/file?path=<class>/<file>` — xem trước ảnh dataset (PNG/JPEG/BMP/GIF/WebP, tối đa 16 MiB).
 - `POST /api/images/classifier/train` — body JSON `{ "data_dir"?: "...", "auto"?: true, "epochs"?: 30, "image_size"?: 16,
   "hidden_size"?: 32, "learning_rate"?: 0.01, "batch_size"?: 16, "l2"?: 0.0001, "val_fraction"?: 0.2,
   "seed"?: 42 }`; mặc định tự tính hyperparameter theo phần cứng + dataset; trường gửi tường minh là override.
   Lưu checkpoint `models/image/shapes-classifier.json` và report `reports/images/shapes-classifier.json`.
 - `POST /api/images/classifier/predict` — body `{ "image": "<workspace-relative path>", "top_k"?: 8 }`.
-- `POST /api/images/classifier/predict-upload?filename=<name>&top_k=<k>` — body là bytes ảnh PNG/JPEG/BMP
+- `POST /api/images/classifier/predict-upload?filename=<name>&top_k=<k>` — body là bytes ảnh PNG/JPEG/BMP/GIF/WebP
   (tối đa 16 MiB/request). Ảnh hợp lệ được lưu tại `data/raw/images/uploads/<stem>_<sha256[:12]>.<ext>`
   (không ghi vào dataset), rồi phân loại bằng checkpoint hiện tại; response gồm `predicted_class`,
   `confidence`, `probabilities` (đã sort và truncate theo `top_k`), `path`, `uploaded_path`,
@@ -178,7 +178,7 @@ nằm trong middleware xác thực (`x-api-key` hoặc `Authorization: Bearer`);
 - `GET /api/images/generated/{file}` — tải PNG đã sinh (chỉ chấp nhận tên `*.png` an toàn).
 
 Các job huấn luyện/sinh ảnh chạy trong `spawn_blocking`, giới hạn một job ảnh tại một thời điểm (trả `409`
-nếu bận). Ảnh tải lên được kiểm tra decode bounded PNG/JPEG/BMP; GIF/WebP/TIFF chưa decode được. Đây là
+nếu bận). Ảnh tải lên được kiểm tra decode bounded PNG/JPEG/BMP/GIF/WebP (ảnh động lấy khung hình đầu); TIFF chưa decode được. Đây là
 model ảnh nhỏ thử nghiệm trên ảnh xám (không phải CNN, không pretrained, không text-to-image); chưa có
 dataset ảnh thực tế và hệ thống không kiểm duyệt nội dung ảnh tải lên.
 

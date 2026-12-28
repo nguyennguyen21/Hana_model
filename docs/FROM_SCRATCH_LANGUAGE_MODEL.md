@@ -61,7 +61,7 @@ This remains an educational, small-scale decoder, not a large-scale foundation m
 
 ## Instruction fine-tuning (assistant-only targets)
 
-Hana now has a separate CLI path for supervised instruction/response JSONL. It still starts from random initialization; this is not fine-tuning a pretrained model. The important training distinction is that prompt tokens are context only: loss and gradient updates are applied to assistant response tokens (including the final EOS token), not to the user's instruction.
+Hana has two distinct paths. The standalone CLI/direct-JSONL SFT path is experimental and initializes a fresh model; it is not the production conversation pipeline. The production path first trains the randomly initialized Hana Transformer on a verified pretraining corpus export, then fine-tunes a copy of that exact Hana checkpoint using the same export's reviewed Instruction SFT partition. It never imports a third-party base model. In both paths, prompt tokens are context only: loss and gradient updates are applied to assistant response tokens (including the final EOS token), not to the user's instruction.
 
 Each non-empty JSONL line must be one JSON object with this schema:
 
@@ -95,7 +95,7 @@ cargo run --release -- generate-transformer-text `
   --temperature 0.7
 ```
 
-The report records `task_type: assistant_only_instruction_finetuning`; `training_examples` and `validation_examples` count assistant response targets, not prompt tokens. The checkpoint is stored separately from text-pretraining checkpoints and the tabular `models/checkpoints/best.json`. The local API exposes `POST /api/language/transformer/chat/train` and `POST /api/language/transformer/chat/generate`; the Language Model Lab contains a JSONL training form and a chatbox that calls this checkpoint. This feature establishes an SFT training objective and end-to-end software path, but does not itself guarantee useful answers: model capacity, context length, corpus size/quality and held-out evaluation still determine quality. No real instruction corpus is bundled with Hana.
+The report records `task_type: assistant_only_instruction_finetuning`; `training_examples` and `validation_examples` count assistant response targets, not prompt tokens. The checkpoint is stored separately from text-pretraining checkpoints and the tabular `models/checkpoints/best.json`. The local API exposes `POST /api/language/transformer/chat/train` for experimental direct SFT and `POST /api/language/transformer/chat/train-from-export` for the provenance-verified production path. The Language Model Lab exposes training status and a Chat surface that loads only a promoted Hana checkpoint. This establishes an SFT objective and end-to-end software path, but does not itself guarantee useful answers: model capacity, context length, corpus size/quality and held-out evaluation still determine quality. No third-party LLM provider is used to generate Hana Chat responses.
 
 ### Train from PowerShell
 

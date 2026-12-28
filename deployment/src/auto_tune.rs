@@ -11,9 +11,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const WORKLOAD_IMAGE_DATASET: &str = "image_dataset";
 pub const WORKLOAD_IMAGE_CLASSIFIER: &str = "image_classifier";
@@ -47,12 +48,16 @@ pub struct HardwareProfile {
     /// Detected display/compute devices. Detection does not imply this build can train on them.
     pub gpu_devices: Vec<GpuDevice>,
     pub gpu_memory_total_mb: Option<u64>,
+    /// Conservative VRAM budget after reserving memory for the display and other applications.
+    pub gpu_memory_budget_mb: Option<u64>,
     pub gpu_backend_supported: bool,
     pub containerized: bool,
     /// Honest description of how training loops currently execute.
     pub training_parallelism: String,
     /// Conservative RAM budget used by the auto tuner (MB, clamped).
     pub memory_budget_mb: u64,
+    /// RAM intentionally left for Windows, desktop applications and transient spikes.
+    pub memory_reserve_mb: u64,
     pub notes: Vec<String>,
 }
 
@@ -62,6 +67,24 @@ pub struct GpuDevice {
     pub vendor: String,
     pub memory_total_mb: Option<u64>,
     pub detection_source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeSafetySnapshot {
+    pub sampled_at_unix: u64,
+    pub total_memory_mb: Option<u64>,
+    pub available_memory_mb: Option<u64>,
+    pub memory_pressure: String,
+    pub gpu_utilization_percent: Option<u32>,
+    pub gpu_memory_used_mb: Option<u64>,
+    pub gpu_memory_total_mb: Option<u64>,
+    pub gpu_temperature_c: Option<u32>,
+    pub gpu_power_watts: Option<f64>,
+    pub gpu_telemetry_available: bool,
+    pub training_action: String,
+    pub recommended_cpu_workers: usize,
+    pub recommended_accelerator: String,
+    pub reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,11 +130,11 @@ impl AutoReport {
 
 pub fn auto_limitations() -> Vec<String> {
     vec![
-        "Backend hiện chỉ huấn luyện trên CPU bằng Rust thuần; chưa có GPU/CUDA nên không thể tăng tốc bằng GPU."
+        "Backend hiá»‡n chá»‰ huáº¥n luyá»‡n trÃªn CPU báº±ng Rust thuáº§n; chÆ°a cÃ³ GPU/CUDA nÃªn khÃ´ng thá»ƒ tÄƒng tá»‘c báº±ng GPU."
             .to_string(),
-        "Các vòng huấn luyện hiện chạy đơn luồng; số lõi logic được dùng để ước lượng ngân sách an toàn, không hứa tăng tốc đa lõi."
+        "CÃ¡c vÃ²ng huáº¥n luyá»‡n hiá»‡n cháº¡y Ä‘Æ¡n luá»“ng; sá»‘ lÃµi logic Ä‘Æ°á»£c dÃ¹ng Ä‘á»ƒ Æ°á»›c lÆ°á»£ng ngÃ¢n sÃ¡ch an toÃ n, khÃ´ng há»©a tÄƒng tá»‘c Ä‘a lÃµi."
             .to_string(),
-        "Tham số tự động là cấu hình thận trọng theo phần cứng và kích thước dữ liệu, không phải bằng chứng đạt tối ưu toàn cục; hãy kiểm tra validation/test."
+        "Tham sá»‘ tá»± Ä‘á»™ng lÃ  cáº¥u hÃ¬nh tháº­n trá»ng theo pháº§n cá»©ng vÃ  kÃ­ch thÆ°á»›c dá»¯ liá»‡u, khÃ´ng pháº£i báº±ng chá»©ng Ä‘áº¡t tá»‘i Æ°u toÃ n cá»¥c; hÃ£y kiá»ƒm tra validation/test."
             .to_string(),
     ]
 }
@@ -142,30 +165,38 @@ pub fn hardware_profile() -> HardwareProfile {
     let (host_total_memory_mb, host_available_memory_mb) = memory_info_mb();
     let (total_memory_mb, available_memory_mb) =
         container_memory_limits(host_total_memory_mb, host_available_memory_mb);
-    let memory_budget_mb = memory_budget_mb(total_memory_mb, available_memory_mb);
+    let memory_reserve_mb = total_memory_mb
+        .map(|total| (total / 12).max(1024))
+        .unwrap_or(1024);
+    let memory_budget_mb = safe_training_memory_budget(available_memory_mb, memory_reserve_mb);
     let gpu_devices = gpu_inventory().clone();
     let gpu_memory_total_mb = gpu_devices
         .iter()
         .filter_map(|device| device.memory_total_mb)
         .max();
+    let gpu_memory_budget_mb =
+        gpu_memory_total_mb.map(|total| total.saturating_sub(1024).saturating_mul(60) / 100);
     let mut notes = vec![
         if gpu_devices.is_empty() {
-            "Không phát hiện GPU rời/tăng tốc; huấn luyện dùng CPU.".to_string()
+            "KhÃ´ng phÃ¡t hiá»‡n GPU rá»i/tÄƒng tá»‘c; huáº¥n luyá»‡n dÃ¹ng CPU.".to_string()
         } else {
-            format!("Phát hiện {} GPU nhưng bản build hiện tại chưa có backend train GPU; huấn luyện vẫn dùng CPU.", gpu_devices.len())
+            format!(
+                "PhÃ¡t hiá»‡n {} GPU nhÆ°ng báº£n build hiá»‡n táº¡i chÆ°a cÃ³ backend train GPU; huáº¥n luyá»‡n váº«n dÃ¹ng CPU.",
+                gpu_devices.len()
+            )
         },
         format!(
-            "Phát hiện {host_logical_cores} luồng host; giới hạn hiệu lực cho tiến trình là {logical_cores} luồng. Các vòng train hiện vẫn đơn luồng."
+            "PhÃ¡t hiá»‡n {host_logical_cores} luá»“ng host; giá»›i háº¡n hiá»‡u lá»±c cho tiáº¿n trÃ¬nh lÃ  {logical_cores} luá»“ng. CÃ¡c vÃ²ng train hiá»‡n váº«n Ä‘Æ¡n luá»“ng."
         ),
     ];
     if total_memory_mb.is_none() {
         notes.push(format!(
-            "Không đọc được tổng RAM của hệ điều hành; dùng ngân sách thận trọng {FALLBACK_MEMORY_BUDGET_MB} MB."
+            "KhÃ´ng Ä‘á»c Ä‘Æ°á»£c tá»•ng RAM cá»§a há»‡ Ä‘iá»u hÃ nh; dÃ¹ng ngÃ¢n sÃ¡ch tháº­n trá»ng {FALLBACK_MEMORY_BUDGET_MB} MB."
         ));
     }
     if containerized {
         notes.push(
-            "Đang chạy trong container/cgroup; RAM và CPU được giới hạn theo quota của container."
+            "Äang cháº¡y trong container/cgroup; RAM vÃ  CPU Ä‘Æ°á»£c giá»›i háº¡n theo quota cá»§a container."
                 .to_string(),
         );
     }
@@ -183,10 +214,12 @@ pub fn hardware_profile() -> HardwareProfile {
         gpu_available: !gpu_devices.is_empty(),
         gpu_devices,
         gpu_memory_total_mb,
+        gpu_memory_budget_mb,
         gpu_backend_supported: false,
         containerized,
         training_parallelism: "single_threaded".to_string(),
         memory_budget_mb,
+        memory_reserve_mb,
         notes,
     }
 }
@@ -195,6 +228,158 @@ pub fn hardware_json() -> Value {
     serde_json::to_value(hardware_profile()).unwrap_or(Value::Null)
 }
 
+/// Read current resource telemetry and produce a conservative runtime decision.
+/// Unknown GPU telemetry never implies that the GPU is safe or usable.
+/// Refuse to start a new training run when available telemetry reports a critical
+/// RAM condition or an overheated GPU. This is a start-time guard, not live cancellation.
+pub fn training_preflight() -> Result<RuntimeSafetySnapshot, String> {
+    let snapshot = runtime_safety_snapshot();
+    if snapshot.training_action == "pause_and_checkpoint" {
+        return Err(format!(
+            "Training refused by resource safety guard: {}; available RAM: {:?} MB; GPU temperature: {:?}?C",
+            snapshot.reasons.join(" "),
+            snapshot.available_memory_mb,
+            snapshot.gpu_temperature_c
+        ));
+    }
+    Ok(snapshot)
+}
+
+pub fn runtime_safety_snapshot() -> RuntimeSafetySnapshot {
+    let (total_memory_mb, available_memory_mb) = memory_info_mb();
+    let gpu = gpu_runtime_telemetry();
+    let profile = hardware_profile();
+    let (memory_pressure, memory_critical, memory_constrained) =
+        memory_pressure(total_memory_mb, available_memory_mb);
+    let mut reasons = Vec::new();
+    let gpu_hot = gpu
+        .temperature_c
+        .is_some_and(|temperature| temperature >= 85);
+    let gpu_warm = gpu
+        .temperature_c
+        .is_some_and(|temperature| temperature >= 80);
+    let gpu_memory_high = matches!((gpu.memory_used_mb, gpu.memory_total_mb), (Some(used), Some(total)) if total > 0 && used.saturating_mul(100) / total >= 90);
+
+    let training_action = if memory_critical || gpu_hot {
+        reasons.push(if memory_critical {
+            "RAM kh? d?ng ? m?c nguy hi?m; c?n t?m d?ng v? l?u checkpoint.".to_string()
+        } else {
+            "GPU ??t t? 85?C; c?n t?m d?ng t?c v? GPU v? ch? nhi?t ?? gi?m.".to_string()
+        });
+        "pause_and_checkpoint"
+    } else if memory_constrained || gpu_warm || gpu_memory_high {
+        if memory_constrained {
+            reasons.push("RAM kh? d?ng th?p; gi?m batch size v? s? worker.".to_string());
+        }
+        if gpu_warm {
+            reasons.push("GPU ??t t? 80?C; gi?m t?i GPU v? theo d?i nhi?t ??.".to_string());
+        }
+        if gpu_memory_high {
+            reasons.push(
+                "VRAM ?? s? d?ng ?t nh?t 90%; gi?m batch ho?c chuy?n workload sang CPU."
+                    .to_string(),
+            );
+        }
+        "throttle"
+    } else {
+        reasons.push("Ch?a ph?t hi?n ng??ng c?nh b?o t? c?c c?m bi?n hi?n c?.".to_string());
+        "proceed_with_limits"
+    };
+
+    let recommended_accelerator = if profile.gpu_backend_supported
+        && gpu.telemetry_available
+        && !gpu_hot
+        && !gpu_memory_high
+        && !memory_critical
+    {
+        "gpu_or_hybrid"
+    } else {
+        "cpu_fallback"
+    };
+    if !gpu.telemetry_available {
+        reasons.push("Kh?ng ??c ???c telemetry GPU; kh?ng c?p GPU cho job t? ??ng.".to_string());
+    } else if !profile.gpu_backend_supported {
+        reasons
+            .push("GPU ?? nh?n di?n nh?ng backend hu?n luy?n GPU ch?a ???c t?ch h?p.".to_string());
+    }
+
+    RuntimeSafetySnapshot {
+        sampled_at_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        total_memory_mb,
+        available_memory_mb,
+        memory_pressure,
+        gpu_utilization_percent: gpu.utilization_percent,
+        gpu_memory_used_mb: gpu.memory_used_mb,
+        gpu_memory_total_mb: gpu.memory_total_mb,
+        gpu_temperature_c: gpu.temperature_c,
+        gpu_power_watts: gpu.power_watts,
+        gpu_telemetry_available: gpu.telemetry_available,
+        training_action: training_action.to_string(),
+        // Current kernels are single-threaded; do not advertise unused CPU workers.
+        recommended_cpu_workers: usize::from(training_action != "pause_and_checkpoint"),
+        recommended_accelerator: recommended_accelerator.to_string(),
+        reasons,
+    }
+}
+
+#[derive(Default)]
+struct GpuRuntimeTelemetry {
+    utilization_percent: Option<u32>,
+    memory_used_mb: Option<u64>,
+    memory_total_mb: Option<u64>,
+    temperature_c: Option<u32>,
+    power_watts: Option<f64>,
+    telemetry_available: bool,
+}
+
+fn gpu_runtime_telemetry() -> GpuRuntimeTelemetry {
+    let Some(output) = command_output(
+        "nvidia-smi",
+        &[
+            "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+            "--format=csv,noheader,nounits",
+        ],
+    ) else {
+        return GpuRuntimeTelemetry::default();
+    };
+    let Some(line) = output.lines().next() else {
+        return GpuRuntimeTelemetry::default();
+    };
+    let fields = line.split(',').map(str::trim).collect::<Vec<_>>();
+    if fields.len() < 5 {
+        return GpuRuntimeTelemetry::default();
+    }
+    let parse_u32 = |index: usize| fields.get(index)?.parse::<u32>().ok();
+    let parse_u64 = |index: usize| fields.get(index)?.parse::<u64>().ok();
+    GpuRuntimeTelemetry {
+        utilization_percent: parse_u32(0),
+        memory_used_mb: parse_u64(1),
+        memory_total_mb: parse_u64(2),
+        temperature_c: parse_u32(3),
+        power_watts: fields.get(4).and_then(|value| value.parse::<f64>().ok()),
+        telemetry_available: true,
+    }
+}
+
+fn memory_pressure(total: Option<u64>, available: Option<u64>) -> (String, bool, bool) {
+    let Some(available) = available else {
+        return ("unknown".to_string(), false, true);
+    };
+    let critical_threshold = total.map(|value| (value / 50).max(512)).unwrap_or(512);
+    let constrained_threshold = total.map(|value| (value / 12).max(1024)).unwrap_or(1024);
+    if available <= critical_threshold {
+        ("critical".to_string(), true, true)
+    } else if available <= constrained_threshold {
+        ("constrained".to_string(), false, true)
+    } else {
+        ("normal".to_string(), false, false)
+    }
+}
+
+#[cfg(test)]
 fn memory_budget_mb(total_mb: Option<u64>, available_mb: Option<u64>) -> u64 {
     let usable = available_mb
         .filter(|value| *value > 0)
@@ -204,7 +389,20 @@ fn memory_budget_mb(total_mb: Option<u64>, available_mb: Option<u64>) -> u64 {
 }
 
 pub fn memory_budget_mb_for(hardware: &HardwareProfile) -> u64 {
-    memory_budget_mb(hardware.total_memory_mb, hardware.available_memory_mb)
+    hardware.memory_budget_mb
+}
+
+/// Keep a fixed and proportional reserve for the operating system, desktop apps,
+/// filesystem cache and sudden memory spikes. Only 60% of the remainder is
+/// exposed to a training job; unknown measurements fall back conservatively.
+fn safe_training_memory_budget(available_mb: Option<u64>, reserve_mb: u64) -> u64 {
+    let available = available_mb
+        .filter(|value| *value > 0)
+        .unwrap_or(FALLBACK_MEMORY_BUDGET_MB);
+    let after_reserve = available.saturating_sub(reserve_mb);
+    let budget =
+        (after_reserve.saturating_mul(60) / 100).clamp(MIN_MEMORY_BUDGET_MB, MAX_MEMORY_BUDGET_MB);
+    budget.min(available)
 }
 
 fn cpu_model() -> Option<String> {
@@ -698,11 +896,11 @@ pub fn tune_image_dataset(hardware: &HardwareProfile) -> (ImageDatasetAuto, Vec<
     };
     let rationale = vec![
         format!(
-            "Phát hiện {} lõi logic, ngân sách RAM {} MB: tạo {} ảnh/class ở {} px là đủ để huấn luyện classifier/VAE nhỏ mà không tốn nhiều thời gian CPU.",
+            "PhÃ¡t hiá»‡n {} lÃµi logic, ngÃ¢n sÃ¡ch RAM {} MB: táº¡o {} áº£nh/class á»Ÿ {} px lÃ  Ä‘á»§ Ä‘á»ƒ huáº¥n luyá»‡n classifier/VAE nhá» mÃ  khÃ´ng tá»‘n nhiá»u thá»i gian CPU.",
             hardware.logical_cores, budget, per_class, image_size
         ),
-        "Sinh ảnh tổng hợp là thao tác ghi tệp nhẹ, không dùng GPU; giữ seed 42 để tái lập kết quả.".to_string(),
-        "Mỗi class cần ít nhất 2 ảnh để chia train/validation; ảnh tải lên của người dùng vẫn được giữ nguyên.".to_string(),
+        "Sinh áº£nh tá»•ng há»£p lÃ  thao tÃ¡c ghi tá»‡p nháº¹, khÃ´ng dÃ¹ng GPU; giá»¯ seed 42 Ä‘á»ƒ tÃ¡i láº­p káº¿t quáº£.".to_string(),
+        "Má»—i class cáº§n Ã­t nháº¥t 2 áº£nh Ä‘á»ƒ chia train/validation; áº£nh táº£i lÃªn cá»§a ngÆ°á»i dÃ¹ng váº«n Ä‘Æ°á»£c giá»¯ nguyÃªn.".to_string(),
     ];
     (auto, rationale)
 }
@@ -828,18 +1026,18 @@ pub fn tune_image_classifier(
     };
     let rationale = vec![
         format!(
-            "Dữ liệu quét được: {} ảnh / {} class (~{:.0} ảnh/class), ước tính {} ảnh train; chọn ảnh xám {} px và MLP hidden {}.",
+            "Dá»¯ liá»‡u quÃ©t Ä‘Æ°á»£c: {} áº£nh / {} class (~{:.0} áº£nh/class), Æ°á»›c tÃ­nh {} áº£nh train; chá»n áº£nh xÃ¡m {} px vÃ  MLP hidden {}.",
             images, classes, hint.images as f64 / classes as f64, train_count, image_size, hidden_size
         ),
         format!(
-            "Batch {} ({} batch/epoch) → {} epoch để đạt khoảng {} cập nhật Adam; giới hạn theo ngân sách RAM {} MB và bộ nhớ đệm activation.",
+            "Batch {} ({} batch/epoch) â†’ {} epoch Ä‘á»ƒ Ä‘áº¡t khoáº£ng {} cáº­p nháº­t Adam; giá»›i háº¡n theo ngÃ¢n sÃ¡ch RAM {} MB vÃ  bá»™ nhá»› Ä‘á»‡m activation.",
             batch_size, batches_per_epoch, epochs, batches_per_epoch * epochs, memory_budget_mb_for(hardware)
         ),
         format!(
-            "Learning rate {} và L2 {} được chọn theo kích thước mạng/dữ liệu để ổn định với Adam; validation fraction 0.2 và seed 42 giữ tái lập.",
+            "Learning rate {} vÃ  L2 {} Ä‘Æ°á»£c chá»n theo kÃ­ch thÆ°á»›c máº¡ng/dá»¯ liá»‡u Ä‘á»ƒ á»•n Ä‘á»‹nh vá»›i Adam; validation fraction 0.2 vÃ  seed 42 giá»¯ tÃ¡i láº­p.",
             learning_rate, l2
         ),
-        "Backend huấn luyện đơn luồng trên CPU; không có GPU hay CNN/pretrained weights để tận dụng thêm.".to_string(),
+        "Backend huáº¥n luyá»‡n Ä‘Æ¡n luá»“ng trÃªn CPU; khÃ´ng cÃ³ GPU hay CNN/pretrained weights Ä‘á»ƒ táº­n dá»¥ng thÃªm.".to_string(),
     ];
     (auto, rationale)
 }
@@ -887,18 +1085,18 @@ pub fn tune_image_vae(
     };
     let rationale = vec![
         format!(
-            "Dữ liệu quét được: {} ảnh / {} class (~{:.0} ảnh/class); chọn ảnh {} px, encoder/decoder hidden {}, latent {} chiều.",
+            "Dá»¯ liá»‡u quÃ©t Ä‘Æ°á»£c: {} áº£nh / {} class (~{:.0} áº£nh/class); chá»n áº£nh {} px, encoder/decoder hidden {}, latent {} chiá»u.",
             images, classes, hint.images as f64 / classes as f64, image_size, hidden_size, latent_dim
         ),
         format!(
-            "Batch {} ({} batch/epoch) → {} epoch để đạt khoảng {} cập nhật Adam trong ngân sách RAM {} MB.",
+            "Batch {} ({} batch/epoch) â†’ {} epoch Ä‘á»ƒ Ä‘áº¡t khoáº£ng {} cáº­p nháº­t Adam trong ngÃ¢n sÃ¡ch RAM {} MB.",
             batch_size, batches_per_epoch, epochs, batches_per_epoch * epochs, memory_budget_mb_for(hardware)
         ),
         format!(
-            "Learning rate {} và beta KL 0.02 là mức ổn định cho VAE nhỏ; seed 42 giữ tái lập.",
+            "Learning rate {} vÃ  beta KL 0.02 lÃ  má»©c á»•n Ä‘á»‹nh cho VAE nhá»; seed 42 giá»¯ tÃ¡i láº­p.",
             learning_rate
         ),
-        "VAE hiện chạy đơn luồng trên CPU; số lõi logic chỉ dùng để ước lượng ngân sách, không tăng tốc song song.".to_string(),
+        "VAE hiá»‡n cháº¡y Ä‘Æ¡n luá»“ng trÃªn CPU; sá»‘ lÃµi logic chá»‰ dÃ¹ng Ä‘á»ƒ Æ°á»›c lÆ°á»£ng ngÃ¢n sÃ¡ch, khÃ´ng tÄƒng tá»‘c song song.".to_string(),
     ];
     (auto, rationale)
 }
@@ -917,9 +1115,9 @@ pub fn tune_image_generate(hardware: &HardwareProfile) -> (ImageGenerateAuto, Ve
         seed: 42,
     };
     let rationale = vec![
-        "Sinh ảnh chỉ là forward pass VAE nhỏ trên CPU; giữ 2 mẫu/class, scale 4 (ảnh 64×64) và seed 42 để đủ xem mẫu mà không tốn RAM.".to_string(),
+        "Sinh áº£nh chá»‰ lÃ  forward pass VAE nhá» trÃªn CPU; giá»¯ 2 máº«u/class, scale 4 (áº£nh 64Ã—64) vÃ  seed 42 Ä‘á»ƒ Ä‘á»§ xem máº«u mÃ  khÃ´ng tá»‘n RAM.".to_string(),
         format!(
-            "Phát hiện {} lõi logic, ngân sách RAM {} MB; không có GPU nên không tăng batch sinh ảnh.",
+            "PhÃ¡t hiá»‡n {} lÃµi logic, ngÃ¢n sÃ¡ch RAM {} MB; khÃ´ng cÃ³ GPU nÃªn khÃ´ng tÄƒng batch sinh áº£nh.",
             hardware.logical_cores,
             memory_budget_mb_for(hardware)
         ),
@@ -975,15 +1173,15 @@ pub fn tune_tabular(
         };
         let rationale = vec![
             format!(
-                "Model '{model_kind}' là one-shot (fit một lần, không lặp epoch); đặt epochs=1, batch={} (bằng số dòng) và learning_rate thấp để cấu hình phản ánh đúng cách chạy.",
+                "Model '{model_kind}' lÃ  one-shot (fit má»™t láº§n, khÃ´ng láº·p epoch); Ä‘áº·t epochs=1, batch={} (báº±ng sá»‘ dÃ²ng) vÃ  learning_rate tháº¥p Ä‘á»ƒ cáº¥u hÃ¬nh pháº£n Ã¡nh Ä‘Ãºng cÃ¡ch cháº¡y.",
                 batch_size
             ),
             format!(
-                "Số dòng {}, {} đặc trưng, {} class; L2 0.001 chỉ là giá trị mặc định an toàn (cây/KNN không dùng gradient).",
+                "Sá»‘ dÃ²ng {}, {} Ä‘áº·c trÆ°ng, {} class; L2 0.001 chá»‰ lÃ  giÃ¡ trá»‹ máº·c Ä‘á»‹nh an toÃ n (cÃ¢y/KNN khÃ´ng dÃ¹ng gradient).",
                 rows, hint.features, hint.classes
             ),
             format!(
-                "Phát hiện {} lõi logic, ngân sách RAM {} MB; model one-shot không có tham số epoch để tối ưu thêm.",
+                "PhÃ¡t hiá»‡n {} lÃµi logic, ngÃ¢n sÃ¡ch RAM {} MB; model one-shot khÃ´ng cÃ³ tham sá»‘ epoch Ä‘á»ƒ tá»‘i Æ°u thÃªm.",
                 hardware.logical_cores,
                 memory_budget_mb_for(hardware)
             ),
@@ -1027,18 +1225,18 @@ pub fn tune_tabular(
     };
     let rationale = vec![
         format!(
-            "Dữ liệu: {} dòng, {} đặc trưng, {} class → ước tính {} dòng train (val/test 0.2/0.2).",
+            "Dá»¯ liá»‡u: {} dÃ²ng, {} Ä‘áº·c trÆ°ng, {} class â†’ Æ°á»›c tÃ­nh {} dÃ²ng train (val/test 0.2/0.2).",
             rows, hint.features, hint.classes, train_rows
         ),
         format!(
-            "Model '{}' là gradient: batch {} ({} batch/epoch) → {} epoch để đạt khoảng {} cập nhật, giới hạn theo RAM khả dụng {} MB.",
+            "Model '{}' lÃ  gradient: batch {} ({} batch/epoch) â†’ {} epoch Ä‘á»ƒ Ä‘áº¡t khoáº£ng {} cáº­p nháº­t, giá»›i háº¡n theo RAM kháº£ dá»¥ng {} MB.",
             model_kind, batch_size, batches_per_epoch, epochs, batches_per_epoch * epochs, memory_budget_mb_for(hardware)
         ),
         format!(
-            "Learning rate {} và L2 {} chọn theo model family và kích thước dữ liệu; seed 42 giữ tái lập.",
+            "Learning rate {} vÃ  L2 {} chá»n theo model family vÃ  kÃ­ch thÆ°á»›c dá»¯ liá»‡u; seed 42 giá»¯ tÃ¡i láº­p.",
             learning_rate, l2
         ),
-        "Huấn luyện tabular hiện đơn luồng trên CPU; số lõi logic chỉ được dùng để ước lượng ngân sách an toàn.".to_string(),
+        "Huáº¥n luyá»‡n tabular hiá»‡n Ä‘Æ¡n luá»“ng trÃªn CPU; sá»‘ lÃµi logic chá»‰ Ä‘Æ°á»£c dÃ¹ng Ä‘á»ƒ Æ°á»›c lÆ°á»£ng ngÃ¢n sÃ¡ch an toÃ n.".to_string(),
     ];
     (auto, rationale)
 }
@@ -1137,15 +1335,15 @@ pub fn tune_language_bigram(
     };
     let rationale = vec![
         format!(
-            "Corpus: {} tài liệu, {} ký tự → ước tính {} token; vocabulary cap {} và embedding {} chiều (giới hạn vocab×hidden ≤ 1.000.000).",
+            "Corpus: {} tÃ i liá»‡u, {} kÃ½ tá»± â†’ Æ°á»›c tÃ­nh {} token; vocabulary cap {} vÃ  embedding {} chiá»u (giá»›i háº¡n vocabÃ—hidden â‰¤ 1.000.000).",
             hint.documents, hint.chars, estimated_tokens, max_vocab, hidden_size
         ),
         format!(
-            "Khoảng 40.000 lượt cập nhật token/epoch được chia đều: {} epoch (5–120), learning rate {}.",
+            "Khoáº£ng 40.000 lÆ°á»£t cáº­p nháº­t token/epoch Ä‘Æ°á»£c chia Ä‘á»u: {} epoch (5â€“120), learning rate {}.",
             epochs, learning_rate
         ),
         format!(
-            "Phát hiện {} lõi logic, ngân sách RAM {} MB; bigram neural chạy đơn luồng trên CPU nên epochs bị giới hạn để tránh chờ lâu.",
+            "PhÃ¡t hiá»‡n {} lÃµi logic, ngÃ¢n sÃ¡ch RAM {} MB; bigram neural cháº¡y Ä‘Æ¡n luá»“ng trÃªn CPU nÃªn epochs bá»‹ giá»›i háº¡n Ä‘á»ƒ trÃ¡nh chá» lÃ¢u.",
             hardware.logical_cores,
             memory_budget_mb_for(hardware)
         ),
@@ -1229,18 +1427,18 @@ fn tune_transformer_core(
     };
     let rationale = vec![
         format!(
-            "Dữ liệu: {} mục, {} ký tự (~{} token, độ dài tài liệu trung bình {} ký tự).",
+            "Dá»¯ liá»‡u: {} má»¥c, {} kÃ½ tá»± (~{} token, Ä‘á»™ dÃ i tÃ i liá»‡u trung bÃ¬nh {} kÃ½ tá»±).",
             hint.documents, hint.chars, approx_tokens, avg_doc_chars
         ),
         format!(
-            "{kind}: d_model={}, {} head, {} block, context {}, FFN {}, vocab cap {} — đều trong giới hạn API và chia hết head.",
+            "{kind}: d_model={}, {} head, {} block, context {}, FFN {}, vocab cap {} â€” Ä‘á»u trong giá»›i háº¡n API vÃ  chia háº¿t head.",
             d_model, n_heads, n_layers, max_seq_len, ff_hidden_size, max_vocab
         ),
         format!(
-            "~{} sequence/epoch → {} epoch (2–12) với learning rate {}; tổng công việc được giữ vừa sức CPU đơn luồng, ngân sách RAM {} MB và {} lõi logic.",
+            "~{} sequence/epoch â†’ {} epoch (2â€“12) vá»›i learning rate {}; tá»•ng cÃ´ng viá»‡c Ä‘Æ°á»£c giá»¯ vá»«a sá»©c CPU Ä‘Æ¡n luá»“ng, ngÃ¢n sÃ¡ch RAM {} MB vÃ  {} lÃµi logic.",
             sequences_per_epoch, epochs, learning_rate, budget, hardware.logical_cores
         ),
-        "Không có GPU/CUDA trong workspace nên auto không chọn kiến trúc lớn hơn khả năng CPU; đây là cấu hình nhỏ để thử nghiệm, không phải LLM quy mô lớn.".to_string(),
+        "KhÃ´ng cÃ³ GPU/CUDA trong workspace nÃªn auto khÃ´ng chá»n kiáº¿n trÃºc lá»›n hÆ¡n kháº£ nÄƒng CPU; Ä‘Ã¢y lÃ  cáº¥u hÃ¬nh nhá» Ä‘á»ƒ thá»­ nghiá»‡m, khÃ´ng pháº£i LLM quy mÃ´ lá»›n.".to_string(),
     ];
     (auto, rationale)
 }
@@ -1292,15 +1490,15 @@ pub fn tune_sft_export(
     };
     let rationale = vec![
         format!(
-            "Export SFT: {} bản ghi train, {} ký tự (~{} sequence/epoch); kiến trúc giữ nguyên theo checkpoint base đã xác minh provenance.",
+            "Export SFT: {} báº£n ghi train, {} kÃ½ tá»± (~{} sequence/epoch); kiáº¿n trÃºc giá»¯ nguyÃªn theo checkpoint base Ä‘Ã£ xÃ¡c minh provenance.",
             hint.documents, hint.chars, sequences
         ),
         format!(
-            "Chọn {} epoch (2–8) và learning rate {} để fine-tune nhẹ, tránh phá vỡ trọng số pretraining; seed 42.",
+            "Chá»n {} epoch (2â€“8) vÃ  learning rate {} Ä‘á»ƒ fine-tune nháº¹, trÃ¡nh phÃ¡ vá»¡ trá»ng sá»‘ pretraining; seed 42.",
             epochs, learning_rate
         ),
         format!(
-            "Phát hiện {} lõi logic, ngân sách RAM {} MB; SFT chạy đơn luồng trên CPU, không có GPU.",
+            "PhÃ¡t hiá»‡n {} lÃµi logic, ngÃ¢n sÃ¡ch RAM {} MB; SFT cháº¡y Ä‘Æ¡n luá»“ng trÃªn CPU, khÃ´ng cÃ³ GPU.",
             hardware.logical_cores,
             memory_budget_mb_for(hardware)
         ),
@@ -1361,10 +1559,15 @@ mod tests {
             gpu_available: false,
             gpu_devices: Vec::new(),
             gpu_memory_total_mb: None,
+            gpu_memory_budget_mb: None,
             gpu_backend_supported: false,
             containerized: false,
             training_parallelism: "single_threaded".to_string(),
-            memory_budget_mb: memory_budget_mb(total, available),
+            memory_budget_mb: safe_training_memory_budget(
+                available,
+                total.map(|value| (value / 12).max(1024)).unwrap_or(1024),
+            ),
+            memory_reserve_mb: total.map(|value| (value / 12).max(1024)).unwrap_or(1024),
             notes: vec!["cpu only".to_string()],
         }
     }
@@ -1376,6 +1579,14 @@ mod tests {
         assert!(profile.host_logical_cores >= profile.logical_cores);
         assert_eq!(profile.accelerator, "cpu");
         assert_eq!(profile.gpu_available, !profile.gpu_devices.is_empty());
+        assert!(profile.memory_budget_mb <= profile.available_memory_mb.unwrap_or(0));
+        assert!(profile.memory_reserve_mb >= 1024);
+        assert_eq!(
+            profile.gpu_memory_budget_mb,
+            profile
+                .gpu_memory_total_mb
+                .map(|total| total.saturating_sub(1024).saturating_mul(60) / 100)
+        );
         assert!(!profile.gpu_backend_supported);
         assert_eq!(
             profile.gpu_memory_total_mb,
@@ -1389,10 +1600,23 @@ mod tests {
         assert!(profile.memory_budget_mb >= MIN_MEMORY_BUDGET_MB);
         assert!(profile.memory_budget_mb <= MAX_MEMORY_BUDGET_MB);
         assert!(profile.notes.iter().any(|note| note.contains("GPU")));
-        assert!(profile.notes.iter().any(|note| note.contains("đơn luồng")));
+        assert!(
+            profile
+                .notes
+                .iter()
+                .any(|note| note.contains("Ä‘Æ¡n luá»“ng"))
+        );
         let value = serde_json::to_value(&profile).unwrap();
         assert_eq!(value["accelerator"], "cpu");
         assert_eq!(value["gpu_available"], !profile.gpu_devices.is_empty());
+    }
+
+    #[test]
+    fn runtime_memory_pressure_selects_safe_actions() {
+        assert_eq!(memory_pressure(Some(16_000), Some(300)).1, true);
+        assert_eq!(memory_pressure(Some(16_000), Some(900)).0, "constrained");
+        assert_eq!(memory_pressure(Some(16_000), Some(8_000)).0, "normal");
+        assert_eq!(safe_training_memory_budget(Some(20), 1024), 20);
     }
 
     #[test]
@@ -1401,7 +1625,9 @@ mod tests {
         assert_eq!(memory_budget_mb(Some(16384), None), 8192);
         assert_eq!(memory_budget_mb(Some(32), Some(16)), 64);
         assert_eq!(memory_budget_mb(None, None), FALLBACK_MEMORY_BUDGET_MB);
-        assert_eq!(memory_budget_mb_for(&hw(8, Some(1000), Some(0))), 1000);
+        assert_eq!(memory_budget_mb_for(&hw(8, Some(1000), Some(0))), 64);
+        assert_eq!(safe_training_memory_budget(Some(8192), 1024), 4300);
+        assert_eq!(safe_training_memory_budget(Some(512), 1024), 64);
     }
 
     #[test]

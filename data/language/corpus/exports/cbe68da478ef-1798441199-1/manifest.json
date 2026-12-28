@@ -1,0 +1,41 @@
+{
+  "corpus_id": "hana-corpus-1798363499-1",
+  "counts": {
+    "test": 0,
+    "train": 0,
+    "validation": 0
+  },
+  "created_at": 1798441199,
+  "export_id": "cbe68da478ef-1798441199-1",
+  "files_sha256": {
+    "pretrain_sidecar.jsonl": "eacedf818dc769fcad7e6cfbe00255cccf7c9a049f44bd822b68bf64707f4b59",
+    "pretrain_test.jsonl": "42f07fd2187781919f2e3b6a1be9907fb579fb0a2d49660619d3ed836f0a32e4",
+    "pretrain_train.jsonl": "dae795e4991246f097045f82201c805d209b4334ae344f2da83f2c6a5340b082",
+    "pretrain_validation.jsonl": "d87e393705320da7734e8358fd31b34b8dcc233a04313be9621941b7b5049f12",
+    "sidecar.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "test.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "train.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "validation.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "format": {
+    "input": "string",
+    "instruction": "string",
+    "response": "string"
+  },
+  "pretraining_counts": {
+    "test": 5,
+    "train": 35,
+    "validation": 4
+  },
+  "pretraining_format": {
+    "text": "string"
+  },
+  "pretraining_sidecar": "pretrain_sidecar.jsonl",
+  "pretraining_total_documents": 44,
+  "seed": 42,
+  "sidecar": "sidecar.jsonl",
+  "skipped_not_approved": 0,
+  "source_sha256": "cbe68da478ef0657722c98a9c004f390386e5304afe6523f7a952d79c6c90379",
+  "split_strategy": "stable hash of split_group; 80/10/10 buckets",
+  "total_examples": 0
+}

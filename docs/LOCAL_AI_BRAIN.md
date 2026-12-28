@@ -1,66 +1,36 @@
-# Hana Local AI Brain
+# Hana Native Language Model - From Scratch
 
-## What is implemented
+## Architecture policy
 
-Hana's dashboard chat can call a local Ollama chat model through the Hana Axum API.
+Hana Chat is generated only by Hana's own decoder-only Transformer checkpoint. The model parameters are initialized randomly by `TransformerDecoderLanguageModel::init`, pretrained by next-token prediction on an approved corpus export, then instruction-tuned (assistant-response tokens only) from that exact Hana checkpoint.
 
-- `GET /api/ai/status` checks whether the local Ollama HTTP API is reachable and whether the configured model is installed.
-- `POST /api/ai/chat` sends the recent conversation and a compact workspace snapshot to Ollama.
-- The workspace snapshot contains prepared dataset metadata/quality, the latest legacy train/test summaries, recent experiment reports, and the currently served model.
-- The system prompt requires Vietnamese answers to distinguish evidence, hypotheses, and recommendations; it also warns against claiming causation from correlation.
-- The API accepts only `user` and `assistant` roles, limits conversation length, and does not accept a caller-supplied system prompt.
+- No Ollama runtime or Ollama HTTP endpoint is part of the Chat request path.
+- No Qwen, Llama, cloud LLM, OpenAI-compatible endpoint, or third-party base checkpoint is used.
+- RAG may retrieve local Hana documents as evidence; it does not generate the answer.
+- Conversation history and approved memories are formatted as context; the Hana Transformer generates the assistant response.
+- Image generation (ComfyUI) and image embeddings (MobileCLIP) are separate image subsystems, not text-chat model providers.
 
-This is a grounded conversational assistant, not an autonomous agent yet. It can reason over the workspace snapshot supplied with each request, but it does not currently execute arbitrary tools, query the internet, train a new model from chat, or process raw image/audio/video assets.
+## Training sequence
 
-## Local setup on Windows
+1. Build source documents and evidence-anchored instruction records in `data/language/corpus/`.
+2. Keep every record pending until a qualified human reviewer checks source rights, privacy, factuality, safety, prompt quality and answer evidence.
+3. Export the approved corpus once. Train/validation/test partitions are grouped by source `split_group`; test is never used for gradient updates.
+4. Train a randomly initialized Hana Transformer from that export using next-token prediction. Record the export ID, corpus hash, partition hashes, architecture, seed and checkpoint hash.
+5. Run Instruction SFT only against the exact same export and exact pretraining checkpoint. Loss is applied to assistant response tokens, not prompt tokens.
+6. Run held-out evaluations, including the independent six-scenario conversation benchmark. Human-review the results before promotion.
 
-Install or repair Ollama, then open a new PowerShell window and run:
+## Run the native API
 
-```powershell
-ollama pull qwen2.5:3b
-ollama list
-```
-
-Ollama normally exposes its local API at `http://127.0.0.1:11434`. If the background service is not running, start it with:
-
-```powershell
-ollama serve
-```
-
-Configure Hana before starting the API if a different local model or host is needed:
+From the Hana project root in PowerShell:
 
 ```powershell
-$env:HANA_LLM_MODEL = "qwen2.5:3b"
-$env:HANA_OLLAMA_URL = "http://127.0.0.1:11434"
+$env:HANA_ROOT = (Get-Location).Path
+$env:BIND_ADDR = '127.0.0.1:8000'
 cargo run -p hana-api
 ```
 
-No external AI-provider API key is required. `HANA_API_KEY`, if configured, is only Hana's optional server-access key.
+Open `http://127.0.0.1:8000/#chat`. The Chat interface remains locked until a production-approved Hana SFT checkpoint passes provenance and benchmark checks.
 
-## Verify
+## Important limitation
 
-```powershell
-Invoke-RestMethod http://127.0.0.1:8000/api/ai/status
-```
-
-Open `http://127.0.0.1:8000/#chat`. The Send button is enabled only when Ollama is reachable and the configured model is installed.
-
-## API example
-
-```powershell
-$body = @{
-  messages = @(
-    @{ role = "user"; content = "Phân tích tình trạng dữ liệu và các báo cáo hiện có." }
-  )
-} | ConvertTo-Json -Depth 8
-
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/ai/chat `
-  -ContentType "application/json" -Body $body
-```
-
-## Current limitations
-
-- Workspace context is a bounded snapshot of metadata and reports, not a full scan of all raw files.
-- Model answers must still be checked; the LLM can make mistakes. Hana includes explicit instructions to disclose missing evidence.
-- Raw images, audio, and video are currently stored separately and are not passed to this text model as multimodal input.
-- No agentic tool execution or automatic corrective actions are enabled by this integration.
+The current Transformer is a small educational implementation, not a large foundation model. Training from random initialization means it starts with no pretrained linguistic knowledge. It must learn language patterns from the supplied, licensed corpus. A valid build or falling training loss does not prove conversational quality; held-out tests and human ratings are required.

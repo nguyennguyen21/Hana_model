@@ -2037,7 +2037,16 @@ async fn conversation_pipeline_readiness_reports_corpus_blockers_without_trainin
     let status = json_body(response).await;
     let pipeline = &status["conversation_pipeline"];
     assert_eq!(pipeline["chat_ready"], false);
+    assert_eq!(pipeline["generation_backend"], "hana_native_transformer_checkpoint");
+    assert_eq!(pipeline["trained_from_scratch"], true);
+    assert_eq!(pipeline["external_llm_provider"], false);
+    assert_eq!(status["ollama_required"], false);
+    assert_eq!(status["model_origin"], "hana_random_initialization");
+    assert_eq!(status["model_type"], "hana_native_language_model_suite");
+    assert_eq!(status["primary_chat_model_type"], "hana_decoder_only_transformer");
     assert_eq!(pipeline["latest_transformer_available"], false);
+    assert_eq!(pipeline["latest_transformer_provenance_valid"], false);
+    assert_eq!(pipeline["latest_transformer_eligible_for_sft"], false);
     assert_eq!(pipeline["latest_instruction_available"], false);
     assert_eq!(pipeline["corpora"][0]["corpus_id"], corpus_id);
     assert_eq!(pipeline["corpora"][0]["integrity_verified"], true);
@@ -3021,7 +3030,7 @@ async fn image_lab_requires_auth_and_reports_missing_artifacts() {
     assert!(!body["limitations"].as_array().unwrap().is_empty());
     assert_eq!(
         body["supported_decode_formats"],
-        json!(["png", "jpeg", "bmp"])
+        json!(["png", "jpeg", "bmp", "gif", "webp"])
     );
 
     // Missing dataset / checkpoint errors are explicit 404s, not fake results.
@@ -3612,7 +3621,7 @@ async fn image_lab_uploaded_images_feed_training_and_prediction() {
     // Classify an uploaded probe image without writing into the dataset folder.
     for uri in [
         "/api/images/classifier/predict-upload?filename=../probe.png",
-        "/api/images/classifier/predict-upload?filename=probe.gif",
+        "/api/images/classifier/predict-upload?filename=probe.tiff",
         "/api/images/classifier/predict-upload?filename=probe.png&top_k=0",
         "/api/images/classifier/predict-upload?filename=probe.png&top_k=257",
     ] {
@@ -3623,6 +3632,17 @@ async fn image_lab_uploaded_images_feed_training_and_prediction() {
             "uri {uri} should be rejected"
         );
     }
+    // GIF is an accepted upload extension now; the stored format is sniffed
+    // from the actual PNG bytes, so a ".gif"-named PNG upload succeeds.
+    let response = send_raw_upload(
+        &app,
+        "/api/images/classifier/predict-upload?filename=probe.gif",
+        circle_bytes.clone(),
+        Some("image-secret"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
     let response = send_raw_upload(
         &app,
         "/api/images/classifier/predict-upload?filename=probe.png",
@@ -3868,6 +3888,38 @@ async fn comfyui_adapter_is_local_only_and_validates_api_workflows() {
 }
 
 #[tokio::test]
+async fn comfyui_multi_reference_requires_load_image_node_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(image_state(dir.path()));
+    let key = [("x-api-key", "image-secret")];
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/comfyui/generate",
+        Some(r#"{"workflow":{"1":{"class_type":"LoadImage","inputs":{"image":""}}},"reference_query":"a red sports car","reference_limit":1,"reference_node_ids":[]}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn comfyui_ipadapter_graph_requires_mobileclip_reference_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(image_state(dir.path()));
+    let key = [("x-api-key", "image-secret")];
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/comfyui/generate",
+        Some(r#"{"workflow":{"1":{"class_type":"KSampler","inputs":{"model":["9",0]}}},"multi_reference_graph":{"adapter_node_ids":["2"],"sampler_node_id":"1"}}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn mobileclip_sidecar_status_is_local_and_empty_semantic_batch_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let app = build_router(image_state(dir.path()));
@@ -3888,6 +3940,85 @@ async fn mobileclip_sidecar_status_is_local_and_empty_semantic_batch_is_rejected
     )
     .await;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn image_prompt_composer_builds_positive_and_negative_prompts() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(image_state(dir.path()));
+    let key = [("x-api-key", "image-secret")];
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/prompt/compose",
+        Some(r#"{"description":"Một chú mèo cam bên cửa sổ","style":"3D illustration","aspect_ratio":"16:9"}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = json_body(response).await;
+    assert!(result["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("Một chú mèo cam"));
+    assert!(result["negative_prompt"]
+        .as_str()
+        .unwrap()
+        .contains("blurry"));
+    assert_eq!(result["aspect_ratio"], "16:9");
+
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/prompt/compose",
+        Some(r#"{"description":"x"}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn image_memory_endpoint_starts_with_empty_local_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(image_state(dir.path()));
+    let key = [("x-api-key", "image-secret")];
+    let response = send_with_headers(&app, "GET", "/api/images/memory", None, &key).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let memory = json_body(response).await;
+    assert_eq!(memory["items"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn mobileclip_image_text_match_rejects_empty_candidate_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(image_state(dir.path()));
+    let key = [("x-api-key", "image-secret")];
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/mobileclip/match-text",
+        Some(r#"{"query_path":"data/raw/images/uploads/sample.png","candidates":[]}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn mobileclip_batch_classification_rejects_empty_candidate_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(image_state(dir.path()));
+    let key = [("x-api-key", "image-secret")];
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/mobileclip/classify-batch",
+        Some(r#"{"candidates":[]}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -4019,4 +4150,17 @@ async fn cluster_node_list_and_scheduler_preview_are_read_only_and_removal_requi
     assert_eq!(response.status(), StatusCode::OK);
     let removed = json_body(response).await;
     assert_eq!(removed["removed"], false);
+}
+
+#[tokio::test]
+async fn system_resources_endpoint_reports_safety_policy_without_claiming_enforcement() {
+    let app = build_router(demo_state(false));
+    let response = send(&app, get_request("/api/system/resources")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = json_body(response).await;
+    assert_eq!(value["monitor"], "best_effort_live_telemetry");
+    assert_eq!(value["automatic_enforcement"], false);
+    assert!(value["snapshot"]["training_action"].is_string());
+    assert!(value["snapshot"]["memory_pressure"].is_string());
+    assert!(value["policy"]["critical_ram"].is_string());
 }

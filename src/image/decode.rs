@@ -2,7 +2,8 @@
 //!
 //! `inspect` only trusts file signatures and header fields. Every function here
 //! runs that preflight first, then allows the `image` crate to decode only the
-//! formats compiled into this build (PNG, JPEG, BMP) under explicit size limits.
+//! formats compiled into this build (PNG, JPEG, BMP, GIF, WebP) under explicit
+//! size limits. Animated GIF/WebP decode as their first frame only.
 
 use std::path::Path;
 
@@ -24,8 +25,10 @@ fn decoder_format(format: ImageFormat) -> Result<DecoderFormat> {
         ImageFormat::Png => Ok(DecoderFormat::Png),
         ImageFormat::Jpeg => Ok(DecoderFormat::Jpeg),
         ImageFormat::Bmp => Ok(DecoderFormat::Bmp),
+        ImageFormat::Gif => Ok(DecoderFormat::Gif),
+        ImageFormat::Webp => Ok(DecoderFormat::WebP),
         other => bail!(
-            "IMAGE_DECODER_UNSUPPORTED: preflight recognizes {other:?}, but pixel decoding is only enabled for PNG, JPEG and BMP"
+            "IMAGE_DECODER_UNSUPPORTED: preflight recognizes {other:?}, but pixel decoding is only enabled for PNG, JPEG, BMP, GIF and WebP"
         ),
     }
 }

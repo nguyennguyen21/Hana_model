@@ -9,22 +9,22 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use hana::image::{
-    classify_image, cluster_images, decode_image, generate_images, generate_synthetic_images,
-    inspect_image, load_image_dataset, load_image_dataset_rgb, train_image_classifier, train_vae,
-    ImageClassifierCheckpoint, ImageClassifierConfig, ImageFormat, ImageLimits,
-    SyntheticImageConfig, VaeCheckpoint, VaeGenerateConfig, VaeTrainConfig, SYNTHETIC_CLASSES,
+    ImageClassifierCheckpoint, ImageClassifierConfig, ImageFormat, ImageLimits, SYNTHETIC_CLASSES,
+    SyntheticImageConfig, VaeCheckpoint, VaeGenerateConfig, VaeTrainConfig, classify_image,
+    cluster_images, decode_image, generate_images, generate_synthetic_images, inspect_image,
+    load_image_dataset, load_image_dataset_rgb, train_image_classifier, train_vae,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{ApiError, AppState};
@@ -125,9 +125,9 @@ fn parse_upload_filename(raw: &str) -> Result<String, ApiError> {
         .and_then(|value| value.to_str())
         .map(|value| value.to_ascii_lowercase())
         .unwrap_or_default();
-    if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "bmp") {
+    if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp") {
         return Err(ApiError::bad_request(
-            "Only PNG, JPEG and BMP image uploads are supported",
+            "Only PNG, JPEG, BMP, GIF and WebP image uploads are supported",
         ));
     }
     let raw_stem = path
@@ -210,9 +210,11 @@ fn store_image_upload(
             Some(ImageFormat::Png) => "png",
             Some(ImageFormat::Jpeg) => "jpg",
             Some(ImageFormat::Bmp) => "bmp",
+            Some(ImageFormat::Gif) => "gif",
+            Some(ImageFormat::Webp) => "webp",
             _ => {
                 return Err(ApiError::bad_request(
-                    "Only decodable PNG, JPEG and BMP image uploads are supported",
+                    "Only decodable PNG, JPEG, BMP, GIF and WebP image uploads are supported",
                 ));
             }
         };
@@ -282,6 +284,8 @@ fn image_content_type(path: &Path) -> Option<&'static str> {
         "png" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
         "bmp" => Some("image/bmp"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
         _ => None,
     }
 }
@@ -304,11 +308,11 @@ fn image_response(
 
 fn limitations() -> Value {
     json!([
-        "Chỉ giải mã pixel PNG/JPEG/BMP (tối đa 64 MiB, 20.000 px mỗi chiều). GIF/WebP/TIFF hiện chỉ được preflight header.",
+        "Chỉ giải mã pixel PNG/JPEG/BMP/GIF/WebP (tối đa 64 MiB, 20.000 px mỗi chiều; GIF/WebP động chỉ lấy khung hình đầu). TIFF hiện chỉ được preflight header.",
         "Classifier ảnh là MLP một lớp ẩn học trực tiếp 3 kênh RGB ở 8–64 px; VAE sinh ảnh vẫn dùng ảnh xám. Mô hình chưa phải CNN và không dùng pretrained weights.",
         "Generator là class-conditional VAE nhỏ viết từ đầu: ảnh sinh ra ở độ phân giải thấp (mặc định 16x16, phóng nearest-neighbor khi lưu), thường mờ/đơn giản và chỉ phản ánh phân bố của thư mục huấn luyện.",
         "Đây không phải text-to-image hay photo generator; chưa có dataset ảnh thật, dataset mặc định là ảnh hình học tổng hợp circle/square/cross.",
-        "Ảnh tải lên (tối đa 16 MiB/ảnh, chỉ PNG/JPEG/BMP) được decode kiểm tra rồi lưu trong workspace; hệ thống không kiểm duyệt nội dung ảnh, không xóa ảnh cũ và không tự tách dữ liệu theo nguồn gốc.",
+        "Ảnh tải lên (tối đa 16 MiB/ảnh, chỉ PNG/JPEG/BMP/GIF/WebP) được decode kiểm tra rồi lưu trong workspace; hệ thống không kiểm duyệt nội dung ảnh, không xóa ảnh cũ và không tự tách dữ liệu theo nguồn gốc.",
         "Smart Auto Labeler chỉ tự đưa ảnh vào dataset khi checkpoint đạt quality gate, confidence và margin top-2 đủ cao; softmax vẫn chưa được calibration nên ảnh không chắc chắn được cách ly thay vì xem là nhãn đúng tuyệt đối."
     ])
 }
@@ -453,7 +457,7 @@ pub async fn status(State(state): State<AppState>) -> Json<Value> {
             "generate": super::auto_tune::preview_value(super::auto_tune::WORKLOAD_IMAGE_GENERATE, &hardware, Some(&hint)),
         },
         "limitations": limitations(),
-        "supported_decode_formats": ["png", "jpeg", "bmp"],
+        "supported_decode_formats": ["png", "jpeg", "bmp", "gif", "webp"],
         "preflight_only_formats": ["gif", "webp", "tiff"],
     }))
 }
@@ -1137,7 +1141,7 @@ pub async fn dataset_file(
     let path = dataset_root.join(&relative);
     let Some(content_type) = image_content_type(&path) else {
         return Err(ApiError::bad_request(
-            "dataset preview supports only png, jpg, jpeg and bmp files",
+            "dataset preview supports only png, jpg, jpeg, bmp, gif and webp files",
         ));
     };
     let bytes = match fs::read(&path) {
@@ -1265,7 +1269,7 @@ fn collect_inbox_images(dir: &Path, output: &mut Vec<std::path::PathBuf>) -> Res
                 .is_some_and(|ext| {
                     matches!(
                         ext.to_ascii_lowercase().as_str(),
-                        "png" | "jpg" | "jpeg" | "bmp"
+                        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp"
                     )
                 })
         {
@@ -1295,7 +1299,7 @@ fn collect_dataset_hashes(dir: &Path, hashes: &mut BTreeSet<String>) -> Result<(
                     .unwrap_or("")
                     .to_ascii_lowercase()
                     .as_str(),
-                "png" | "jpg" | "jpeg" | "bmp"
+                "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp"
             )
         {
             if let Ok(bytes) = fs::read(&path) {
@@ -1322,7 +1326,10 @@ pub async fn cluster_inbox(
         ));
     }
     if paths.len() > 5_000 {
-        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "Image inbox exceeds the 5000-image clustering batch limit; split it into smaller collections"));
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Image inbox exceeds the 5000-image clustering batch limit; split it into smaller collections",
+        ));
     }
     let feature_size = payload.feature_size.unwrap_or(16);
     let limits = upload_limits();
@@ -1398,7 +1405,9 @@ pub async fn predict_inbox(
     if paths.len() > MAX_IMAGE_CLASSIFICATION_BATCH {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
-            format!("Image classification batch exceeds the {MAX_IMAGE_CLASSIFICATION_BATCH}-image limit"),
+            format!(
+                "Image classification batch exceeds the {MAX_IMAGE_CLASSIFICATION_BATCH}-image limit"
+            ),
         ));
     }
     let checkpoint =

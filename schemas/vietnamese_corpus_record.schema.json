@@ -38,7 +38,9 @@
         "notes": { "type": "string" },
         "license_evidence_url": { "type": "string", "format": "uri", "description": "Item-level page or rights-holder evidence checked by the reviewer." },
         "factuality_checked": { "type": "boolean" },
-        "safety_checked": { "type": "boolean" }
+        "safety_checked": { "type": "boolean" },
+        "identity_verified": { "type": "boolean", "description": "Server-managed reviewer identity verification; imported values are always reset to false." },
+        "authenticated_reviewer_id": { "type": "string", "minLength": 1, "description": "Server-managed authenticated reviewer subject; never trusted from uploaded JSONL." }
       }
     },
     "common": {
@@ -68,7 +70,7 @@
         { "$ref": "#/$defs/common" },
         {
           "type": "object",
-          "required": ["instruction", "input", "response"],
+          "required": ["instruction", "input", "response", "evidence"],
           "properties": {
             "sample_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$" },
             "language": { "const": "vi" },
@@ -82,7 +84,18 @@
             "split_group": { "type": "string" },
             "instruction": { "type": "string", "minLength": 1 },
             "input": { "type": "string" },
-            "response": { "type": "string", "minLength": 1 }
+            "response": { "type": "string", "minLength": 1 },
+            "evidence": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["quote", "start_char", "end_char", "source_text_sha256"],
+              "properties": {
+                "quote": { "type": "string", "minLength": 20 },
+                "start_char": { "type": "integer", "minimum": 0 },
+                "end_char": { "type": "integer", "minimum": 1 },
+                "source_text_sha256": { "type": "string", "pattern": "^[a-fA-F0-9]{64}$" }
+              }
+            }
           }
         }
       ]

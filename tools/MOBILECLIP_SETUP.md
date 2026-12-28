@@ -47,6 +47,14 @@ report records cluster membership and cosine distances, not human labels.
 Review images before confirming any class label. The grayscale K-means option
 remains available as a lightweight fallback when the sidecar is offline.
 
-The API protocol is `GET /health` and `POST /embed` (raw image bytes). Hana
-validates model identity, 512-dimensional finite embeddings, and normalizes
-vectors before cosine K-means.
+The API protocol is `GET /health`, `POST /embed` (raw image bytes), and
+`POST /text-embed` (`{"texts":["a red car", "a brown dog"]}`). The text route
+uses the model's official tokenizer and `encode_text`, returning normalized
+512-dimensional vectors. Hana compares image and text vectors using cosine
+similarity. Scores are relative rankings for the supplied candidate descriptions,
+not calibrated probabilities or verified labels. This supports candidate
+classification and retrieval workflows, but does not itself invent a complete
+set of labels or guarantee object recognition.
+
+The Image Lab **Image–Text Matching** form accepts one inbox image path and up
+to 64 candidate descriptions (one per line), then ranks those descriptions.

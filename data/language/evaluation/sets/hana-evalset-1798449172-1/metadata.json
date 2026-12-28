@@ -1,0 +1,20 @@
+{
+  "benchmark_version": 1,
+  "case_count": 6,
+  "cases_sha256": "3754b5e71e0b5709ee322defdf2543ab4b5586ca9e8ad11691cfdb22209e0a6e",
+  "category_counts": {
+    "coding": 1,
+    "conversation": 1,
+    "general_knowledge": 1,
+    "multi_turn_memory": 1,
+    "rag_citations": 1,
+    "reasoning": 1
+  },
+  "created_at": 1798449172,
+  "evaluation_set_id": "hana-evalset-1798449172-1",
+  "grounded_case_count": 1,
+  "name": "Hana Chat - 6 tinh huong final test",
+  "partition": "test",
+  "purpose": "held_out_evaluation_only",
+  "training_eligible": false
+}

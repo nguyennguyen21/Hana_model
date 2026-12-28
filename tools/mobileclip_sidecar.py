@@ -33,6 +33,7 @@ if not CHECKPOINT.is_file():
 model, _, preprocess = mobileclip.create_model_and_transforms(
     "mobileclip_s0", pretrained=str(CHECKPOINT)
 )
+tokenizer = mobileclip.get_tokenizer("mobileclip_s0")
 model = model.to(DEVICE)
 model.eval()
 
@@ -66,6 +67,38 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self) -> None:  # noqa: N802
+        if self.path == "/text-embed":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._json(400, {"error": "invalid_content_length"})
+                return
+            if length <= 0 or length > 64 * 1024:
+                self._json(413, {"error": "text_payload_out_of_range"})
+                return
+            try:
+                payload = json.loads(self.rfile.read(length))
+                texts = payload.get("texts") if isinstance(payload, dict) else None
+                if not isinstance(texts, list) or not 1 <= len(texts) <= 64:
+                    self._json(400, {"error": "texts_must_contain_1_to_64_strings"})
+                    return
+                if any(not isinstance(text, str) or not text.strip() or len(text) > 500 for text in texts):
+                    self._json(400, {"error": "each_text_must_contain_1_to_500_characters"})
+                    return
+                tokens = tokenizer(texts).to(DEVICE)
+                with torch.inference_mode():
+                    features = model.encode_text(tokens).float()
+                    features = features / features.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                vectors = features.cpu().tolist()
+                if any(len(vector) != 512 for vector in vectors):
+                    self._json(500, {"error": "unexpected_embedding_dimension"})
+                    return
+                self._json(200, {"model": "MobileCLIP-S0", "embeddings": vectors})
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as error:
+                self._json(400, {"error": f"invalid_text_payload: {error}"})
+            except Exception as error:
+                self._json(500, {"error": f"text_inference_failed: {type(error).__name__}"})
+            return
         if self.path != "/embed":
             self._json(404, {"error": "not_found"})
             return

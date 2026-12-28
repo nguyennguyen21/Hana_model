@@ -1,0 +1,305 @@
+{
+  "image_size": 16,
+  "classes": [
+    "circle",
+    "cross",
+    "square"
+  ],
+  "hidden_size": 48,
+  "latent_dim": 6,
+  "epochs": 25,
+  "epochs_run": 25,
+  "learning_rate": 0.01,
+  "beta": 0.02,
+  "batch_size": 16,
+  "seed": 42,
+  "train_count": 96,
+  "val_count": 24,
+  "best_epoch": 25,
+  "best_val_loss": 0.440669,
+  "final_train_loss": 0.434855,
+  "final_val_loss": 0.440669,
+  "final_val_mse": 0.021352,
+  "final_val_kl": 0.24125,
+  "feature_fingerprint": "11d7d473940c3bd0bd793dd89c23c9046fd80ea64b083b0c71031b9f2c073272",
+  "model_type": "image_vae",
+  "architecture": "class-conditional VAE: grayscale 16x16 (256 pixels) + 3 one-hot -> dense 48 ReLU -> latent 6 (mu/logvar) -> dense 48 ReLU -> 256 Bernoulli pixels",
+  "dataset": {
+    "channels": 1,
+    "class_counts": {
+      "circle": 40,
+      "cross": 40,
+      "square": 40
+    },
+    "classes": [
+      "circle",
+      "cross",
+      "square"
+    ],
+    "data_dir": "data/raw/images/shapes",
+    "feature_fingerprint": "11d7d473940c3bd0bd793dd89c23c9046fd80ea64b083b0c71031b9f2c073272",
+    "image_size": 16,
+    "preprocessing": "bounded decode -> RGB -> grayscale luma -> triangle resize -> [0,1]",
+    "seed": 42,
+    "train_count": 96,
+    "val_count": 24,
+    "val_fraction": 0.2
+  },
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.644934,
+      "train_reconstruction_loss": 0.638438,
+      "train_kl": 0.324803,
+      "val_loss": 0.533797,
+      "val_reconstruction_loss": 0.527732,
+      "val_mse": 0.058919,
+      "val_kl": 0.303273
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.512916,
+      "train_reconstruction_loss": 0.504857,
+      "train_kl": 0.402958,
+      "val_loss": 0.49011,
+      "val_reconstruction_loss": 0.484591,
+      "val_mse": 0.040398,
+      "val_kl": 0.275941
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.485636,
+      "train_reconstruction_loss": 0.48062,
+      "train_kl": 0.250771,
+      "val_loss": 0.472526,
+      "val_reconstruction_loss": 0.466385,
+      "val_mse": 0.033382,
+      "val_kl": 0.307057
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.474242,
+      "train_reconstruction_loss": 0.46714,
+      "train_kl": 0.355078,
+      "val_loss": 0.472904,
+      "val_reconstruction_loss": 0.464683,
+      "val_mse": 0.032527,
+      "val_kl": 0.41105
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.46773,
+      "train_reconstruction_loss": 0.460162,
+      "train_kl": 0.378391,
+      "val_loss": 0.466306,
+      "val_reconstruction_loss": 0.459626,
+      "val_mse": 0.030406,
+      "val_kl": 0.334003
+    },
+    {
+      "epoch": 6,
+      "train_loss": 0.461344,
+      "train_reconstruction_loss": 0.455537,
+      "train_kl": 0.290308,
+      "val_loss": 0.461199,
+      "val_reconstruction_loss": 0.455513,
+      "val_mse": 0.029082,
+      "val_kl": 0.284283
+    },
+    {
+      "epoch": 7,
+      "train_loss": 0.458027,
+      "train_reconstruction_loss": 0.451747,
+      "train_kl": 0.313988,
+      "val_loss": 0.458086,
+      "val_reconstruction_loss": 0.452881,
+      "val_mse": 0.028155,
+      "val_kl": 0.260259
+    },
+    {
+      "epoch": 8,
+      "train_loss": 0.455931,
+      "train_reconstruction_loss": 0.450797,
+      "train_kl": 0.256681,
+      "val_loss": 0.458621,
+      "val_reconstruction_loss": 0.453817,
+      "val_mse": 0.028343,
+      "val_kl": 0.240161
+    },
+    {
+      "epoch": 9,
+      "train_loss": 0.452821,
+      "train_reconstruction_loss": 0.448242,
+      "train_kl": 0.228929,
+      "val_loss": 0.457401,
+      "val_reconstruction_loss": 0.453629,
+      "val_mse": 0.02832,
+      "val_kl": 0.188634
+    },
+    {
+      "epoch": 10,
+      "train_loss": 0.452265,
+      "train_reconstruction_loss": 0.449184,
+      "train_kl": 0.154015,
+      "val_loss": 0.45428,
+      "val_reconstruction_loss": 0.451247,
+      "val_mse": 0.027515,
+      "val_kl": 0.151632
+    },
+    {
+      "epoch": 11,
+      "train_loss": 0.44997,
+      "train_reconstruction_loss": 0.446041,
+      "train_kl": 0.196446,
+      "val_loss": 0.455261,
+      "val_reconstruction_loss": 0.450537,
+      "val_mse": 0.027275,
+      "val_kl": 0.236197
+    },
+    {
+      "epoch": 12,
+      "train_loss": 0.449155,
+      "train_reconstruction_loss": 0.444644,
+      "train_kl": 0.225554,
+      "val_loss": 0.45301,
+      "val_reconstruction_loss": 0.449231,
+      "val_mse": 0.026818,
+      "val_kl": 0.188948
+    },
+    {
+      "epoch": 13,
+      "train_loss": 0.44659,
+      "train_reconstruction_loss": 0.442982,
+      "train_kl": 0.180411,
+      "val_loss": 0.449605,
+      "val_reconstruction_loss": 0.44621,
+      "val_mse": 0.025572,
+      "val_kl": 0.16974
+    },
+    {
+      "epoch": 14,
+      "train_loss": 0.44446,
+      "train_reconstruction_loss": 0.440698,
+      "train_kl": 0.188072,
+      "val_loss": 0.450163,
+      "val_reconstruction_loss": 0.446025,
+      "val_mse": 0.02536,
+      "val_kl": 0.20691
+    },
+    {
+      "epoch": 15,
+      "train_loss": 0.442023,
+      "train_reconstruction_loss": 0.4377,
+      "train_kl": 0.216173,
+      "val_loss": 0.447373,
+      "val_reconstruction_loss": 0.443962,
+      "val_mse": 0.024431,
+      "val_kl": 0.170552
+    },
+    {
+      "epoch": 16,
+      "train_loss": 0.441362,
+      "train_reconstruction_loss": 0.437726,
+      "train_kl": 0.181795,
+      "val_loss": 0.444907,
+      "val_reconstruction_loss": 0.440764,
+      "val_mse": 0.023305,
+      "val_kl": 0.20712
+    },
+    {
+      "epoch": 17,
+      "train_loss": 0.441494,
+      "train_reconstruction_loss": 0.436308,
+      "train_kl": 0.259276,
+      "val_loss": 0.448089,
+      "val_reconstruction_loss": 0.442054,
+      "val_mse": 0.023834,
+      "val_kl": 0.301778
+    },
+    {
+      "epoch": 18,
+      "train_loss": 0.439844,
+      "train_reconstruction_loss": 0.433928,
+      "train_kl": 0.295761,
+      "val_loss": 0.444625,
+      "val_reconstruction_loss": 0.439682,
+      "val_mse": 0.02287,
+      "val_kl": 0.247146
+    },
+    {
+      "epoch": 19,
+      "train_loss": 0.439352,
+      "train_reconstruction_loss": 0.435361,
+      "train_kl": 0.199564,
+      "val_loss": 0.444553,
+      "val_reconstruction_loss": 0.440913,
+      "val_mse": 0.023392,
+      "val_kl": 0.182001
+    },
+    {
+      "epoch": 20,
+      "train_loss": 0.437516,
+      "train_reconstruction_loss": 0.432576,
+      "train_kl": 0.246979,
+      "val_loss": 0.444902,
+      "val_reconstruction_loss": 0.439155,
+      "val_mse": 0.022679,
+      "val_kl": 0.287344
+    },
+    {
+      "epoch": 21,
+      "train_loss": 0.437883,
+      "train_reconstruction_loss": 0.432327,
+      "train_kl": 0.277802,
+      "val_loss": 0.443643,
+      "val_reconstruction_loss": 0.439426,
+      "val_mse": 0.022842,
+      "val_kl": 0.210842
+    },
+    {
+      "epoch": 22,
+      "train_loss": 0.436729,
+      "train_reconstruction_loss": 0.431909,
+      "train_kl": 0.241006,
+      "val_loss": 0.443695,
+      "val_reconstruction_loss": 0.438664,
+      "val_mse": 0.022495,
+      "val_kl": 0.251567
+    },
+    {
+      "epoch": 23,
+      "train_loss": 0.435815,
+      "train_reconstruction_loss": 0.430022,
+      "train_kl": 0.289613,
+      "val_loss": 0.443022,
+      "val_reconstruction_loss": 0.437858,
+      "val_mse": 0.022202,
+      "val_kl": 0.258225
+    },
+    {
+      "epoch": 24,
+      "train_loss": 0.435542,
+      "train_reconstruction_loss": 0.430367,
+      "train_kl": 0.258726,
+      "val_loss": 0.441597,
+      "val_reconstruction_loss": 0.437154,
+      "val_mse": 0.021888,
+      "val_kl": 0.222149
+    },
+    {
+      "epoch": 25,
+      "train_loss": 0.434855,
+      "train_reconstruction_loss": 0.429467,
+      "train_kl": 0.269421,
+      "val_loss": 0.440669,
+      "val_reconstruction_loss": 0.435845,
+      "val_mse": 0.021352,
+      "val_kl": 0.24125
+    }
+  ],
+  "limitations": [
+    "Tiny from-scratch MLP VAE on low-resolution grayscale pixels; samples are blurry and only learn the training folder's distribution.",
+    "No convolutional/U-Net encoder, perceptual loss, diffusion process, text conditioning or pretrained weights.",
+    "Generated files are real decoded pixel samples saved as PNG, but should be reviewed before any official use."
+  ]
+}
