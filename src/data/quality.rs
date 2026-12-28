@@ -53,6 +53,7 @@ pub struct QualityReport {
     pub n_rows: usize,
     pub n_features: usize,
     pub missing_total: usize,
+    pub non_finite_total: usize,
     pub missing_by_column: BTreeMap<String, usize>,
     pub duplicate_rows: usize,
     pub features: BTreeMap<String, FeatureStats>,
@@ -76,6 +77,9 @@ pub struct QualityAssessment {
     pub findings: Vec<QualityFinding>,
     pub automatic_repairs_performed: Vec<String>,
     pub requires_human_review: bool,
+    pub repair_findings_applied: usize,
+    pub repair_findings_requires_review: usize,
+    pub repair_manifest_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -134,7 +138,14 @@ pub fn diagnose_table(
         let duplicate = !duplicate_keys.insert(key);
         for (column_index, header) in table.headers.iter().enumerate() {
             let value = row.get(column_index).copied().flatten();
-            let issue = if value.is_none() {
+            let issue = if value.is_some_and(|v| !v.is_finite()) {
+                Some((
+                    "non_finite_value",
+                    "error",
+                    "Thay bằng giá trị hữu hạn đã được xác minh từ nguồn; không tự suy đoán.",
+                    "requires_review",
+                ))
+            } else if value.is_none() {
                 Some((
                     "missing_value",
                     if header == "target" {
@@ -192,7 +203,15 @@ pub fn diagnose_table(
             if let Some((code, severity, action, status)) = issue {
                 diagnostics.push(RowDiagnostic {
                     record_index: index + 1,
-                    source_line: is_csv.then_some(index + 2),
+                    source_line: if is_csv {
+                        table
+                            .source_lines
+                            .as_ref()
+                            .and_then(|lines| lines.get(index).copied())
+                            .or(Some(index + 2))
+                    } else {
+                        None
+                    },
                     column: Some(header.clone()),
                     issue_code: code.into(),
                     severity: severity.into(),
@@ -205,7 +224,15 @@ pub fn diagnose_table(
         if duplicate {
             diagnostics.push(RowDiagnostic {
                 record_index: index + 1,
-                source_line: is_csv.then_some(index + 2),
+                source_line: if is_csv {
+                    table
+                        .source_lines
+                        .as_ref()
+                        .and_then(|lines| lines.get(index).copied())
+                        .or(Some(index + 2))
+                } else {
+                    None
+                },
                 column: None,
                 issue_code: "possible_duplicate".into(),
                 severity: "warning".into(),
@@ -253,6 +280,20 @@ pub fn assess_quality(report: &QualityReport) -> QualityAssessment {
             message: format!("Phát hiện {} ô dữ liệu bị thiếu.", report.missing_total),
             recommended_action: "Chọn chính sách drop/mean/median cho feature; nhãn target phải được bổ sung thủ công.".into(),
             automatic_repair: true,
+        });
+    }
+    if report.non_finite_total > 0 {
+        findings.push(QualityFinding {
+            code: "non_finite_values".into(),
+            severity: "error".into(),
+            message: format!(
+                "Phát hiện {} giá trị NaN hoặc vô cực.",
+                report.non_finite_total
+            ),
+            recommended_action:
+                "Kiểm tra và thay bằng giá trị hữu hạn đã được xác minh; không tự impute hoặc clip."
+                    .into(),
+            automatic_repair: false,
         });
     }
     if report.duplicate_rows > 0 {
@@ -312,6 +353,9 @@ pub fn assess_quality(report: &QualityReport) -> QualityAssessment {
         findings,
         automatic_repairs_performed: Vec::new(),
         requires_human_review,
+        repair_findings_applied: 0,
+        repair_findings_requires_review: 0,
+        repair_manifest_sha256: None,
     }
 }
 
@@ -346,6 +390,7 @@ pub fn project_required(table: &RawTable, n_features: usize) -> Result<RawTable>
     Ok(RawTable {
         headers: required,
         rows,
+        source_lines: table.source_lines.clone(),
     })
 }
 
@@ -407,7 +452,11 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
 }
 
 pub fn feature_stats(values: &[Option<f64>]) -> FeatureStats {
-    let mut present: Vec<f64> = values.iter().filter_map(|value| *value).collect();
+    let mut present: Vec<f64> = values
+        .iter()
+        .filter_map(|value| *value)
+        .filter(|value| value.is_finite())
+        .collect();
     if present.is_empty() {
         return FeatureStats {
             count: 0,
@@ -464,6 +513,7 @@ pub fn analyze_table(
 ) -> Result<QualityReport> {
     let mut missing_by_column = BTreeMap::new();
     let mut missing_total = 0usize;
+    let mut non_finite_total = 0usize;
     for (col, header) in table.headers.iter().enumerate() {
         let missing = table
             .rows
@@ -471,6 +521,16 @@ pub fn analyze_table(
             .filter(|row| row.get(col).copied().flatten().is_none())
             .count();
         missing_total += missing;
+        non_finite_total += table
+            .rows
+            .iter()
+            .filter(|row| {
+                row.get(col)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|value| !value.is_finite())
+            })
+            .count();
         missing_by_column.insert(header.clone(), missing);
     }
 
@@ -519,6 +579,7 @@ pub fn analyze_table(
         n_rows: table.n_rows(),
         n_features,
         missing_total,
+        non_finite_total,
         missing_by_column,
         duplicate_rows: duplicates,
         features,
@@ -556,6 +617,21 @@ pub fn clean_table(
     missing: MissingPolicy,
     outliers: OutlierPolicy,
 ) -> Result<(usize, usize)> {
+    if let Some((row, column)) = table.rows.iter().enumerate().find_map(|(row_index, row)| {
+        row.iter()
+            .position(|cell| cell.is_some_and(|value| !value.is_finite()))
+            .map(|column_index| (row_index, column_index))
+    }) {
+        bail!(
+            "Record {}: column '{}' contains a non-finite value; manual review is required",
+            row + 1,
+            table
+                .headers
+                .get(column)
+                .map(String::as_str)
+                .unwrap_or("unknown")
+        );
+    }
     let rows_before = table.n_rows();
     match missing {
         MissingPolicy::Error => {
@@ -641,6 +717,7 @@ mod tests {
         RawTable {
             headers: vec!["f0".into(), "f1".into(), "target".into()],
             rows,
+            source_lines: None,
         }
     }
 
@@ -832,5 +909,66 @@ mod tests {
             OutlierPolicy::Keep,
         )
         .is_err());
+
+        let invalid_label = table(vec![vec![Some(1.0), Some(2.0), Some(7.0)]]);
+        let invalid_report = diagnose_table(
+            &invalid_label,
+            2,
+            2,
+            true,
+            MissingPolicy::Mean,
+            OutlierPolicy::Clip,
+        );
+        assert!(invalid_report.diagnostics.iter().any(|finding| {
+            finding.issue_code == "invalid_label"
+                && finding.column.as_deref() == Some("target")
+                && finding.repair_status == "requires_review"
+        }));
+
+        let mut duplicates = table(vec![
+            vec![Some(1.0), Some(2.0), Some(0.0)],
+            vec![Some(1.0), Some(2.0), Some(0.0)],
+        ]);
+        clean_table(
+            &mut duplicates,
+            2,
+            MissingPolicy::Error,
+            OutlierPolicy::Keep,
+        )
+        .unwrap();
+        assert_eq!(
+            duplicates.n_rows(),
+            2,
+            "duplicate observations are never silently deleted"
+        );
+    }
+
+    #[test]
+    fn non_finite_values_are_not_misclassified_as_missing_and_use_csv_source_lines() {
+        let t = RawTable {
+            headers: vec!["f0".into(), "f1".into(), "target".into()],
+            rows: vec![
+                vec![Some(f64::NAN), Some(2.0), Some(0.0)],
+                vec![Some(f64::INFINITY), Some(3.0), Some(1.0)],
+            ],
+            source_lines: Some(vec![2, 4]),
+        };
+        let quality = analyze_table(&t, 2, 2).unwrap();
+        assert_eq!(quality.missing_total, 0);
+        let diagnostics =
+            diagnose_table(&t, 2, 2, true, MissingPolicy::Median, OutlierPolicy::Keep);
+        let non_finite = diagnostics
+            .diagnostics
+            .iter()
+            .filter(|finding| finding.issue_code == "non_finite_value")
+            .collect::<Vec<_>>();
+        assert_eq!(non_finite.len(), 2);
+        assert_eq!(non_finite[0].source_line, Some(2));
+        assert_eq!(non_finite[1].source_line, Some(4));
+        assert!(non_finite
+            .iter()
+            .all(|finding| finding.repair_status == "requires_review"));
+        let mut copy = t.clone();
+        assert!(clean_table(&mut copy, 2, MissingPolicy::Median, OutlierPolicy::Keep,).is_err());
     }
 }

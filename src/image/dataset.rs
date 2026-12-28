@@ -16,7 +16,7 @@ use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::decode::decode_grayscale_features;
+use super::decode::{decode_grayscale_features, decode_rgb_features};
 use super::inspect::ImageLimits;
 
 const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "bmp"];
@@ -35,6 +35,7 @@ pub struct ImageRecord {
 pub struct ImageDataset {
     pub data_dir: PathBuf,
     pub image_size: usize,
+    pub channels: usize,
     pub classes: Vec<String>,
     pub train_x: Array2<f64>,
     pub val_x: Array2<f64>,
@@ -51,6 +52,10 @@ pub struct ImageDataset {
 impl ImageDataset {
     pub fn n_pixels(&self) -> usize {
         self.image_size * self.image_size
+    }
+
+    pub fn n_features(&self) -> usize {
+        self.n_pixels() * self.channels
     }
 
     pub fn train_count(&self) -> usize {
@@ -73,6 +78,7 @@ impl ImageDataset {
         serde_json::json!({
             "data_dir": self.data_dir.display().to_string(),
             "image_size": self.image_size,
+            "channels": self.channels,
             "classes": self.classes,
             "class_counts": self.class_counts_json(),
             "train_count": self.train_count(),
@@ -80,7 +86,7 @@ impl ImageDataset {
             "val_fraction": self.val_fraction,
             "seed": self.seed,
             "feature_fingerprint": self.feature_fingerprint,
-            "preprocessing": "bounded decode -> RGB -> grayscale luma -> triangle resize -> [0,1]",
+            "preprocessing": if self.channels == 3 { "bounded decode -> RGB -> triangle resize -> channel-first RGB [0,1]" } else { "bounded decode -> RGB -> grayscale luma -> triangle resize -> [0,1]" },
         })
     }
 }
@@ -176,6 +182,28 @@ pub fn load_image_dataset(
     val_fraction: f64,
     seed: u64,
 ) -> Result<ImageDataset> {
+    load_image_dataset_with_channels(data_dir, image_size, limits, val_fraction, seed, 1)
+}
+
+/// Load a color image dataset using three independent RGB feature planes.
+pub fn load_image_dataset_rgb(
+    data_dir: &Path,
+    image_size: usize,
+    limits: ImageLimits,
+    val_fraction: f64,
+    seed: u64,
+) -> Result<ImageDataset> {
+    load_image_dataset_with_channels(data_dir, image_size, limits, val_fraction, seed, 3)
+}
+
+fn load_image_dataset_with_channels(
+    data_dir: &Path,
+    image_size: usize,
+    limits: ImageLimits,
+    val_fraction: f64,
+    seed: u64,
+    channels: usize,
+) -> Result<ImageDataset> {
     if !(8..=64).contains(&image_size) {
         bail!("image_size must be between 8 and 64 pixels");
     }
@@ -197,7 +225,7 @@ pub fn load_image_dataset(
         is_val: bool,
     }
 
-    let n_pixels = image_size * image_size;
+    let n_pixels = image_size * image_size * channels;
     let mut rng = StdRng::seed_from_u64(seed);
     let mut loaded = Vec::new();
     let mut class_counts = BTreeMap::new();
@@ -214,8 +242,12 @@ pub fn load_image_dataset(
         paths.shuffle(&mut rng);
         let val_count = ((n as f64 * val_fraction).round() as usize).clamp(1, n - 1);
         for (position, path) in paths.into_iter().enumerate() {
-            let pixels = decode_grayscale_features(&path, limits, image_size)
-                .with_context(|| format!("Cannot prepare image {}", path.display()))?;
+            let pixels = if channels == 3 {
+                decode_rgb_features(&path, limits, image_size)
+            } else {
+                decode_grayscale_features(&path, limits, image_size)
+            }
+            .with_context(|| format!("Cannot prepare image {}", path.display()))?;
             if pixels.len() != n_pixels {
                 bail!(
                     "Prepared image feature length mismatch for {}",
@@ -240,7 +272,11 @@ pub fn load_image_dataset(
     // Content fingerprint: hashes the loaded downsampled pixels and split assignment,
     // so it identifies exactly what training sees (not only the raw folder bytes).
     let mut hasher = Sha256::new();
-    hasher.update(b"hana-image-dataset-v1");
+    hasher.update(if channels == 3 {
+        &b"hana-image-dataset-rgb-v1"[..]
+    } else {
+        &b"hana-image-dataset-gray-v1"[..]
+    });
     hasher.update((image_size as u64).to_le_bytes());
     hasher.update((classes.len() as u64).to_le_bytes());
     for class in &classes {
@@ -292,6 +328,7 @@ pub fn load_image_dataset(
     Ok(ImageDataset {
         data_dir: data_dir.to_path_buf(),
         image_size,
+        channels,
         classes,
         train_x,
         val_x,

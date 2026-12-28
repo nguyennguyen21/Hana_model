@@ -60,9 +60,9 @@ Hana/
 │   │   ├── mod.rs
 │   │   ├── decode.rs           # decoder pixel PNG/JPEG/BMP có giới hạn byte/kích thước/số pixel
 │   │   ├── synthetic.rs        # sinh dataset PNG tổng hợp circle/square/cross + manifest.json
-│   │   ├── dataset.rs          # nạp thư mục <class>/*.png|jpg|jpeg|bmp, ảnh xám resize, chia train/val
+│   │   ├── dataset.rs          # nạp dataset, RGB 3 kênh cho classifier và grayscale cho VAE
 │   │   ├── optim.rs            # Adam + RNG có seed cho MLP/VAE viết từ đầu
-│   │   ├── classifier.rs       # MLP 1 lớp ẩn phân loại ảnh xám, checkpoint/report JSON
+│   │   ├── classifier.rs       # MLP 1 lớp ẩn phân loại ảnh RGB, tương thích checkpoint grayscale cũ
 │   │   ├── vae.rs              # class-conditional VAE nhỏ (MLP encoder/decoder), checkpoint/report
 │   │   ├── generate.rs         # sinh PNG từ latent N(0, I), phóng nearest-neighbor, manifest
 │   │   └── inspect.rs          # preflight chữ ký, kích thước, giới hạn và SHA-256; chưa decode pixel
@@ -181,15 +181,16 @@ cargo build --release
 
 ### Image Lab — dataset ảnh, classifier và VAE từ đầu
 
-Hana có pipeline ảnh nhỏ viết hoàn toàn bằng Rust (decode pixel PNG/JPEG/BMP có giới hạn, ảnh xám
-8–64 px, không dùng pretrained weights). Dataset mặc định là ảnh hình học tổng hợp; có thể thêm ảnh
+Hana có pipeline ảnh nhỏ viết hoàn toàn bằng Rust (decode pixel PNG/JPEG/BMP có giới hạn). Classifier
+đọc ảnh màu RGB đủ 3 kênh ở 8–64 px, không loại bỏ thông tin màu và không dùng pretrained weights.
+VAE sinh ảnh hiện vẫn dùng grayscale. Dataset mặc định là ảnh hình học tổng hợp; có thể thêm ảnh
 người dùng qua API/dashboard (PNG/JPEG/BMP, tối đa 16 MiB mỗi ảnh khi upload).
 
 ```powershell
 # 1. Tạo dataset PNG tổng hợp: data/raw/images/shapes/<class>/<index>.png + manifest.json
 cargo run --release -- image-make-dataset --out data/raw/images/shapes --classes circle,square,cross --per-class 40 --image-size 32 --seed 42
 
-# 2. Huấn luyện classifier MLP một lớp ẩn trên ảnh xám 16x16 (mặc định 30 epoch)
+# 2. Huấn luyện classifier MLP một lớp ẩn trên ảnh RGB 16x16 (mặc định 30 epoch)
 cargo run --release -- image-train --data-dir data/raw/images/shapes --checkpoint models/image/shapes-classifier.json --report reports/images/shapes-classifier.json --epochs 30 --image-size 16 --hidden-size 32 --learning-rate 0.01 --batch-size 16 --l2 0.0001 --val-fraction 0.2 --seed 42
 
 # 3. Dự đoán một ảnh bất kỳ (PNG/JPEG/BMP)

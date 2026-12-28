@@ -9,13 +9,14 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use serde::Serialize;
+use sha2::Digest;
 
 use crate::config::{resolve_path, Config};
 use crate::data::dataset::{save_split, DatasetSplit, StandardScaler};
 use crate::data::formats::{detect_format, load_table, DataFormat};
 use crate::data::quality::{
     analyze_table, assess_quality, clean_table, diagnose_table, project_required, table_to_xy,
-    DataRepairReport, QualityAssessment, QualityReport,
+    DataRepairReport, QualityAssessment, QualityFinding, QualityReport,
 };
 use crate::data::versioning::{
     compute_version_id, file_sha256, save_manifest, unix_timestamp, DatasetManifest,
@@ -51,8 +52,29 @@ struct RepairManifest {
     outlier_policy: String,
     dropped_source_record_indices: Vec<usize>,
     retained_source_record_indices: Vec<usize>,
+    source_to_cleaned_record_mapping: Vec<SourceRecordMapping>,
+    applied_repair_mapping: Vec<AppliedRepairMapping>,
     applied_repairs: usize,
     requires_review: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct SourceRecordMapping {
+    source_record_index: usize,
+    source_line: Option<usize>,
+    source_row_sha256: String,
+    cleaned_record_index: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct AppliedRepairMapping {
+    source_record_index: usize,
+    source_line: Option<usize>,
+    cleaned_record_index: Option<usize>,
+    column: Option<String>,
+    issue_code: String,
+    action: String,
+    source_row_sha256: String,
 }
 
 /// Load a raw CSV and reject missing columns, missing/non-numeric/NaN values and invalid labels.
@@ -178,21 +200,78 @@ pub fn prepare_data(cfg: &Config, root: &Path) -> Result<PreparedData> {
         cfg.data.outliers,
     );
 
+    if repair_report
+        .diagnostics
+        .iter()
+        .any(|finding| finding.issue_code == "non_finite_value")
+    {
+        quality_assessment.status = "blocked".into();
+        quality_assessment.requires_human_review = true;
+        quality_assessment.repair_findings_requires_review = repair_report
+            .diagnostics
+            .iter()
+            .filter(|finding| finding.repair_status == "requires_review")
+            .count();
+        write_json(
+            &processed_dir.join("data_repair_report.json"),
+            &repair_report,
+        )?;
+        write_json(
+            &processed_dir.join("quality_assessment.json"),
+            &quality_assessment,
+        )?;
+        bail!("Dataset contains non-finite numeric values; inspect data_repair_report.json and correct the source before training");
+    }
+
     let (dropped_missing_rows, clipped_values) = clean_table(
         &mut table,
         cfg.data.n_features,
         cfg.data.missing,
         cfg.data.outliers,
     )?;
+    let cleaned_quality = analyze_table(&table, cfg.data.n_features, cfg.data.n_classes)?;
+    if table.n_rows() == 0
+        || cleaned_quality.class_counts.len() < 2
+        || cleaned_quality.missing_total > 0
+    {
+        quality_assessment.status = "blocked".into();
+        quality_assessment.requires_human_review = true;
+        quality_assessment.findings.push(QualityFinding {
+            code: "unresolved_data_after_repair".into(),
+            severity: "error".into(),
+            message: "Sau khi áp dụng policy, dữ liệu vẫn còn missing hoặc không đủ ít nhất hai lớp để huấn luyện.".into(),
+            recommended_action: "Kiểm tra lại missing policy và bổ sung dữ liệu/nhãn hợp lệ; Hana không tự tạo hoặc cân bằng lớp.".into(),
+            automatic_repair: false,
+        });
+    }
     let mut retained_source_record_indices = Vec::new();
     let mut dropped_source_record_indices = Vec::new();
+    let mut source_to_cleaned_record_mapping = Vec::with_capacity(original_table.n_rows());
+    let mut cleaned_record_index = 0usize;
     for (index, row) in original_table.rows.iter().enumerate() {
         let has_missing_feature = row.iter().take(cfg.data.n_features).any(Option::is_none);
-        if cfg.data.missing == crate::data::quality::MissingPolicy::Drop && has_missing_feature {
+        let dropped =
+            cfg.data.missing == crate::data::quality::MissingPolicy::Drop && has_missing_feature;
+        let row_hash = format!(
+            "{:x}",
+            sha2::Sha256::digest(serde_json::to_vec(row).unwrap_or_default())
+        );
+        let source_line = original_table
+            .source_lines
+            .as_ref()
+            .and_then(|lines| lines.get(index).copied());
+        if dropped {
             dropped_source_record_indices.push(index + 1);
         } else {
             retained_source_record_indices.push(index + 1);
+            cleaned_record_index += 1;
         }
+        source_to_cleaned_record_mapping.push(SourceRecordMapping {
+            source_record_index: index + 1,
+            source_line,
+            source_row_sha256: row_hash,
+            cleaned_record_index: (!dropped).then_some(cleaned_record_index),
+        });
     }
     for finding in &mut repair_report.diagnostics {
         if finding.repair_status != "eligible_by_policy" {
@@ -222,7 +301,27 @@ pub fn prepare_data(cfg: &Config, root: &Path) -> Result<PreparedData> {
                             })
                 }
             }
-            "iqr_outlier" => cfg.data.outliers == crate::data::quality::OutlierPolicy::Clip,
+            "iqr_outlier" => {
+                if cfg.data.outliers != crate::data::quality::OutlierPolicy::Clip {
+                    false
+                } else {
+                    let source_column = finding
+                        .column
+                        .as_ref()
+                        .and_then(|column| original_table.column_index(column));
+                    let cleaned_row = source_to_cleaned_record_mapping
+                        .get(finding.record_index.saturating_sub(1))
+                        .and_then(|mapping| mapping.cleaned_record_index)
+                        .and_then(|index| table.rows.get(index.saturating_sub(1)));
+                    match (source_column, cleaned_row) {
+                        (Some(column), Some(cleaned_row)) => {
+                            row.get(column).copied().flatten()
+                                != cleaned_row.get(column).copied().flatten()
+                        }
+                        _ => false,
+                    }
+                }
+            }
             _ => false,
         };
         finding.repair_status = if applied { "applied" } else { "not_applied" }.into();
@@ -237,6 +336,22 @@ pub fn prepare_data(cfg: &Config, root: &Path) -> Result<PreparedData> {
         .iter()
         .filter(|finding| finding.repair_status == "requires_review")
         .count();
+    let applied_repair_mapping = repair_report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.repair_status == "applied")
+        .map(|finding| AppliedRepairMapping {
+            source_record_index: finding.record_index,
+            source_line: finding.source_line,
+            cleaned_record_index: source_to_cleaned_record_mapping
+                .get(finding.record_index.saturating_sub(1))
+                .and_then(|mapping| mapping.cleaned_record_index),
+            column: finding.column.clone(),
+            issue_code: finding.issue_code.clone(),
+            action: finding.recommended_action.clone(),
+            source_row_sha256: finding.source_row_sha256.clone(),
+        })
+        .collect::<Vec<_>>();
     if repair_report
         .diagnostics
         .iter()
@@ -276,6 +391,8 @@ pub fn prepare_data(cfg: &Config, root: &Path) -> Result<PreparedData> {
         outlier_policy: format!("{:?}", cfg.data.outliers),
         dropped_source_record_indices,
         retained_source_record_indices,
+        source_to_cleaned_record_mapping,
+        applied_repair_mapping,
         applied_repairs: repair_report.applied_count,
         requires_review: repair_report.review_count,
     };
@@ -283,6 +400,7 @@ pub fn prepare_data(cfg: &Config, root: &Path) -> Result<PreparedData> {
         &processed_dir.join("repair_manifest.json"),
         &repair_manifest,
     )?;
+    let repair_manifest_sha256 = file_sha256(&processed_dir.join("repair_manifest.json"))?;
     if dropped_missing_rows > 0 {
         quality_assessment.automatic_repairs_performed.push(format!(
             "Đã loại {dropped_missing_rows} dòng thiếu dữ liệu theo chính sách cấu hình."
@@ -316,10 +434,16 @@ pub fn prepare_data(cfg: &Config, root: &Path) -> Result<PreparedData> {
             "Đã giới hạn {clipped_values} giá trị ngoại lệ theo quy tắc IQR."
         ));
     }
+    quality_assessment.repair_findings_applied = repair_report.applied_count;
+    quality_assessment.repair_findings_requires_review = repair_report.review_count;
+    quality_assessment.repair_manifest_sha256 = Some(repair_manifest_sha256);
     write_json(
         &processed_dir.join("quality_assessment.json"),
         &quality_assessment,
     )?;
+    if quality_assessment.status == "blocked" {
+        bail!("Prepared dataset is blocked by quality assessment; inspect quality_assessment.json and data_repair_report.json");
+    }
     let (rows, y) = table_to_xy(&table, cfg.data.n_features, cfg.data.n_classes)?;
     let n_rows_used = rows.len();
     let flat: Vec<f64> = rows.into_iter().flatten().collect();

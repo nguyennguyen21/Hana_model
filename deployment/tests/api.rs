@@ -261,6 +261,7 @@ async fn uploaded_tabular_dataset_is_prepared_and_trained_in_isolated_workspace(
             4.0 + index as f64 * 0.02
         ));
     }
+    let original_csv_bytes = csv.as_bytes().to_vec();
 
     let state = demo_state(false).with_root(dir.path());
     let app = build_router(state);
@@ -283,6 +284,11 @@ async fn uploaded_tabular_dataset_is_prepared_and_trained_in_isolated_workspace(
         false
     );
     let dataset_id = prepared["dataset_id"].as_str().unwrap();
+    assert_eq!(
+        fs::read(prepared["raw_file"].as_str().unwrap()).unwrap(),
+        original_csv_bytes,
+        "uploaded source CSV must remain byte-for-byte unchanged"
+    );
     assert!(dir
         .path()
         .join("data/workspaces")
@@ -299,6 +305,47 @@ async fn uploaded_tabular_dataset_is_prepared_and_trained_in_isolated_workspace(
     assert!(processed.join("cleaned_dataset.csv").is_file());
     assert_eq!(prepared["data_repair"]["total_records"], 40);
     assert_eq!(prepared["data_repair"]["affected_records"], 0);
+    let repair_manifest_path = processed.join("repair_manifest.json");
+    let repair_manifest: Value =
+        serde_json::from_slice(&fs::read(&repair_manifest_path).unwrap()).unwrap();
+    let assessment: Value =
+        serde_json::from_slice(&fs::read(processed.join("quality_assessment.json")).unwrap())
+            .unwrap();
+    let manifest_bytes = fs::read(&repair_manifest_path).unwrap();
+    let manifest_hash = format!("{:x}", Sha256::digest(&manifest_bytes));
+    assert_eq!(assessment["repair_manifest_sha256"], manifest_hash);
+    assert_eq!(
+        assessment["repair_findings_applied"],
+        repair_manifest["applied_repairs"]
+    );
+    assert_eq!(
+        assessment["repair_findings_requires_review"],
+        repair_manifest["requires_review"]
+    );
+    assert_eq!(
+        repair_manifest["source_to_cleaned_record_mapping"]
+            .as_array()
+            .unwrap()
+            .len(),
+        40
+    );
+    assert!(repair_manifest["applied_repair_mapping"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let detail_response = send(
+        &app,
+        get_request(&format!(
+            "/api/datasets/{dataset_id}/repair-report?limit=1&offset=0"
+        )),
+    )
+    .await;
+    assert_eq!(detail_response.status(), StatusCode::OK);
+    let detail = json_body(detail_response).await;
+    assert_eq!(detail["findings_count"], 0);
+    assert_eq!(detail["returned"], 0);
+    assert_eq!(detail["limit"], 1);
 
     let response = send(&app, get_request("/api/training/status")).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -338,6 +385,13 @@ async fn uploaded_tabular_dataset_is_prepared_and_trained_in_isolated_workspace(
     assert_eq!(replay_response.status(), StatusCode::OK);
     let replayed = json_body(replay_response).await;
     assert_eq!(replayed["experiment_id"], trained["experiment_id"]);
+    let mismatched_replay = json_request(
+        "POST",
+        "/api/training/run",
+        &json!({ "dataset_id": dataset_id, "request_id": "test-training-idempotency-001", "model_kind": "softmax_regression", "auto": true, "epochs": 3 }).to_string(),
+    );
+    let mismatch_response = send(&app, mismatched_replay).await;
+    assert_eq!(mismatch_response.status(), StatusCode::CONFLICT);
     let jobs_dir = dir.path().join("data/training/jobs");
     assert_eq!(fs::read_dir(&jobs_dir).unwrap().count(), 1);
     let status_response = send(&app, get_request("/api/training/status")).await;
@@ -345,6 +399,17 @@ async fn uploaded_tabular_dataset_is_prepared_and_trained_in_isolated_workspace(
     assert_eq!(status["jobs"][0]["status"], "succeeded");
     assert_eq!(status["jobs"][0]["retry_count"], 0);
     assert_eq!(status["recovery_policy"]["resume_supported"], false);
+    assert_eq!(status["recovery_policy"]["http_retry"]["max_attempts"], 2);
+    assert_eq!(status["recovery_policy"]["http_retry"]["backoff_ms"], 2000);
+    assert_eq!(
+        status["recovery_policy"]["training_retry"]["enabled"],
+        false
+    );
+    let restarted_app = build_router(demo_state(false).with_root(dir.path()));
+    let restarted_status = send(&restarted_app, get_request("/api/training/status")).await;
+    assert_eq!(restarted_status.status(), StatusCode::OK);
+    let restarted_status = json_body(restarted_status).await;
+    assert_eq!(restarted_status["jobs"][0]["status"], "succeeded");
     let experiment_id = trained["experiment_id"].as_str().unwrap();
     assert!(Path::new(trained["checkpoint"].as_str().unwrap()).exists());
     let experiment_path = dir
@@ -382,6 +447,170 @@ async fn uploaded_tabular_dataset_is_prepared_and_trained_in_isolated_workspace(
         .unwrap()
         .iter()
         .any(|item| item["name"] == experiment_id));
+}
+
+#[tokio::test]
+async fn non_finite_upload_is_blocked_with_row_diagnostics_and_immutable_raw_source() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("configs")).unwrap();
+    fs::write(
+        dir.path().join("configs/train.json"),
+        r#"{
+          "seed": 42,
+          "data": {"n_samples": 10, "n_features": 1, "n_classes": 2, "val_size": 0.2, "test_size": 0.2, "raw_path": "data/raw/input.csv", "processed_dir": "data/processed", "missing": "median"},
+          "model": {"kind": "softmax_regression", "l2": 0.001},
+          "training": {"epochs": 2, "learning_rate": 0.1, "batch_size": 4},
+          "output": {"checkpoint": "models/checkpoints/best.json", "train_metrics": "reports/metrics/train_metrics.json"}
+        }"#,
+    )
+    .unwrap();
+    let mut csv = String::from("f0,target\nNaN,0\n");
+    for _ in 0..4 {
+        csv.push_str("1.0,0\n");
+    }
+    for _ in 0..5 {
+        csv.push_str("2.0,1\n");
+    }
+    let original = csv.as_bytes().to_vec();
+    let app = build_router(demo_state(false).with_root(dir.path()));
+    let upload = Request::builder()
+        .method("POST")
+        .uri("/api/datasets/upload?filename=non-finite.csv&n_features=1&n_classes=2")
+        .header("content-type", "text/csv")
+        .body(Body::from(csv))
+        .unwrap();
+    let response = send(&app, upload).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let error_body = json_body(response).await;
+
+    let workspace_root = dir.path().join("data/workspaces");
+    let workspace = fs::read_dir(&workspace_root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let dataset_id = workspace.file_name().unwrap().to_string_lossy();
+    assert!(error_body["detail"]
+        .as_str()
+        .unwrap()
+        .contains(dataset_id.as_ref()));
+    assert!(error_body["detail"]
+        .as_str()
+        .unwrap()
+        .contains("repair-report"));
+    let raw_file = fs::read_dir(dir.path().join("data/raw/tabular/none/general/uploads"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read(raw_file).unwrap(), original);
+    let processed = workspace.join("processed");
+    let report: Value =
+        serde_json::from_slice(&fs::read(processed.join("data_repair_report.json")).unwrap())
+            .unwrap();
+    assert!(report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|finding| {
+            finding["issue_code"] == "non_finite_value"
+                && finding["record_index"] == 1
+                && finding["source_line"] == 2
+                && finding["column"] == "f0"
+                && finding["repair_status"] == "requires_review"
+        }));
+    let assessment: Value =
+        serde_json::from_slice(&fs::read(processed.join("quality_assessment.json")).unwrap())
+            .unwrap();
+    assert_eq!(assessment["status"], "blocked");
+    assert_eq!(assessment["requires_human_review"], true);
+    assert_eq!(assessment["repair_findings_applied"], 0);
+}
+
+#[tokio::test]
+async fn median_repair_creates_auditable_cleaned_copy_and_paginated_report() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("configs")).unwrap();
+    fs::write(
+        dir.path().join("configs/train.json"),
+        r#"{
+          "seed": 42,
+          "data": {"n_samples": 10, "n_features": 1, "n_classes": 2, "val_size": 0.2, "test_size": 0.2, "raw_path": "data/raw/input.csv", "processed_dir": "data/processed", "missing": "median"},
+          "model": {"kind": "softmax_regression", "l2": 0.001},
+          "training": {"epochs": 2, "learning_rate": 0.1, "batch_size": 4},
+          "output": {"checkpoint": "models/checkpoints/best.json", "train_metrics": "reports/metrics/train_metrics.json"}
+        }"#,
+    )
+    .unwrap();
+    let csv = String::from(
+        "f0,target\n,0\n1.0,0\n3.0,0\n5.0,0\n7.0,0\n2.0,1\n4.0,1\n6.0,1\n8.0,1\n10.0,1\n",
+    );
+    let original = csv.as_bytes().to_vec();
+    let app = build_router(demo_state(false).with_root(dir.path()));
+    let upload = Request::builder()
+        .method("POST")
+        .uri("/api/datasets/upload?filename=repair.csv&n_features=1&n_classes=2")
+        .header("content-type", "text/csv")
+        .body(Body::from(csv.clone()))
+        .unwrap();
+    let response = send(&app, upload).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let prepared = json_body(response).await;
+    let dataset_id = prepared["dataset_id"].as_str().unwrap();
+    let raw_path = PathBuf::from(prepared["raw_file"].as_str().unwrap());
+    assert_eq!(fs::read(raw_path).unwrap(), original);
+    let workspace = dir.path().join("data/workspaces").join(dataset_id);
+    let processed = workspace.join("processed");
+    let cleaned = fs::read_to_string(processed.join("cleaned_dataset.csv")).unwrap();
+    assert!(cleaned.starts_with("f0,target\n5,0\n"));
+    let report: Value =
+        serde_json::from_slice(&fs::read(processed.join("data_repair_report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["applied_count"], 1);
+    assert_eq!(report["diagnostics"][0]["record_index"], 1);
+    assert_eq!(report["diagnostics"][0]["source_line"], 2);
+    assert_eq!(report["diagnostics"][0]["repair_status"], "applied");
+    let manifest_bytes = fs::read(processed.join("repair_manifest.json")).unwrap();
+    let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    assert_eq!(manifest["applied_repairs"], 1);
+    assert_eq!(
+        manifest["applied_repair_mapping"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        manifest["source_to_cleaned_record_mapping"][0]["cleaned_record_index"],
+        1
+    );
+    let assessment: Value =
+        serde_json::from_slice(&fs::read(processed.join("quality_assessment.json")).unwrap())
+            .unwrap();
+    assert_eq!(assessment["repair_findings_applied"], 1);
+    assert_eq!(
+        assessment["repair_manifest_sha256"],
+        format!("{:x}", Sha256::digest(&manifest_bytes))
+    );
+
+    let detail = send(
+        &app,
+        get_request(&format!(
+            "/api/datasets/{dataset_id}/repair-report?limit=1&offset=0"
+        )),
+    )
+    .await;
+    assert_eq!(detail.status(), StatusCode::OK);
+    let detail = json_body(detail).await;
+    assert_eq!(detail["returned"], 1);
+    assert_eq!(detail["diagnostics"][0]["issue_code"], "missing_value");
+    let invalid_limit = send(
+        &app,
+        get_request(&format!(
+            "/api/datasets/{dataset_id}/repair-report?limit=501"
+        )),
+    )
+    .await;
+    assert_eq!(invalid_limit.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -2840,6 +3069,15 @@ async fn image_lab_end_to_end_dataset_train_predict_train_vae_generate() {
     let root = dir.path();
     let app = build_router(image_state(root));
     let key = [("x-api-key", "image-secret")];
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/predict-batch",
+        Some(r#"{"top_k":2}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     // 1. Synthetic PNG dataset.
     let response = send_with_headers(
@@ -3467,6 +3705,189 @@ async fn image_lab_uploaded_images_feed_training_and_prediction() {
     assert_eq!(response.status(), StatusCode::OK);
     let from_path = json_body(response).await;
     assert_eq!(from_path["predicted_class"], prediction["predicted_class"]);
+}
+
+#[tokio::test]
+async fn image_inbox_accepts_multiple_unlabeled_images_and_persists_cluster_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = build_router(image_state(root));
+    let key = [("x-api-key", "image-secret")];
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/dataset",
+        Some(r#"{"classes":["circle","square"],"per_class":3,"image_size":16,"seed":31}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let circle = fs::read(root.join("data/raw/images/shapes/circle/0000.png")).unwrap();
+    let square = fs::read(root.join("data/raw/images/shapes/square/0000.png")).unwrap();
+    for (name, bytes) in [("circle.png", circle), ("square.png", square)] {
+        let response = send_raw_upload(
+            &app,
+            &format!("/api/images/inbox/upload?filename={name}"),
+            bytes,
+            Some("image-secret"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let path = body["path"].as_str().unwrap();
+        assert!(path.starts_with("data/raw/images/uploads/"));
+    }
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/cluster",
+        Some(r#"{"clusters":2,"feature_size":16}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let report = json_body(response).await;
+    assert_eq!(report["report"]["image_count"], 2);
+    assert_eq!(report["report"]["clusters"].as_array().unwrap().len(), 2);
+    assert!(root.join("reports/images/auto-clusters.json").is_file());
+    let status = send_with_headers(&app, "GET", "/api/images", None, &key).await;
+    assert_eq!(status.status(), StatusCode::OK);
+    let status = json_body(status).await;
+    assert_eq!(status["image_inbox_count"], 2);
+    assert_eq!(status["clustering"]["image_count"], 2);
+
+    // Train the existing small classifier, then batch-predict the inbox.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/train",
+        Some(r#"{"epochs":3,"image_size":16,"hidden_size":8,"batch_size":4,"seed":19}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // Simulate a damaged file appearing after upload; valid images must still succeed.
+    fs::write(
+        root.join("data/raw/images/uploads/broken.png"),
+        b"not a png",
+    )
+    .unwrap();
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/predict-batch",
+        Some(r#"{"top_k":2}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let batch = json_body(response).await;
+    assert_eq!(batch["report"]["image_count"], 3);
+    assert_eq!(batch["report"]["success_count"], 2);
+    assert_eq!(batch["report"]["failure_count"], 1);
+    assert_eq!(batch["report"]["label_status"], "automatically_triaged");
+    assert!(batch["report"]["model_quality_gate"]["passed"].is_boolean());
+    assert!(batch["report"]["auto_labeled_count"].is_number());
+    assert!(batch["report"]["quarantined_count"].is_number());
+    assert!(batch["report"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["status"] == "error"));
+    let report_path = batch["report_path"].as_str().unwrap();
+    assert!(root.join(report_path).is_file());
+    assert!(!root.join("data/raw/images/shapes/broken").exists());
+
+    // Invalid top_k is rejected before attempting prediction.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/predict-batch",
+        Some(r#"{"top_k":0}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Low-quality models must quarantine every prediction instead of polluting training data.
+    if batch["report"]["model_quality_gate"]["passed"] == false {
+        assert_eq!(batch["report"]["auto_labeled_count"], 0);
+        assert!(batch["report"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["status"] == "predicted")
+            .all(|item| item["label_status"] == "quarantined"));
+    }
+    // The former manual-review endpoint is removed; labeling is now automatic and gated.
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/review",
+        Some("{}"),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Empty inbox is reported clearly after the checkpoint exists.
+    for entry in fs::read_dir(root.join("data/raw/images/uploads")).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/classifier/predict-batch",
+        Some(r#"{"top_k":2}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn comfyui_adapter_is_local_only_and_validates_api_workflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(image_state(dir.path()));
+    let key = [("x-api-key", "image-secret")];
+    let response = send_with_headers(&app, "GET", "/api/images/comfyui/status", None, &key).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let status = json_body(response).await;
+    assert_eq!(status["privacy"], "local_only");
+    assert_eq!(status["configured"], true);
+
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/comfyui/generate",
+        Some(r#"{"workflow":{}}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn mobileclip_sidecar_status_is_local_and_empty_semantic_batch_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = build_router(image_state(dir.path()));
+    let key = [("x-api-key", "image-secret")];
+
+    let response =
+        send_with_headers(&app, "GET", "/api/images/mobileclip/status", None, &key).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let status = json_body(response).await;
+    assert_eq!(status["privacy"], "local_only");
+
+    let response = send_with_headers(
+        &app,
+        "POST",
+        "/api/images/mobileclip/cluster",
+        Some(r#"{"clusters":2}"#),
+        &key,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]

@@ -59,6 +59,11 @@
     experimentComparison: null,
     imageBlobUrls: [],
     imagePrediction: null,
+    imageBatchPrediction: null,
+    comfyuiJob: null,
+    comfyuiStatus: null,
+    mobileclipStatus: null,
+    mobileclipReport: null,
     imageProbeFile: null,
     imageUploadClass: "",
     uploadedDataset: readSessionJson("hana.uploadedDataset"),
@@ -1166,7 +1171,7 @@
       ["Phát hiện", fmtInt(report.findings_count)],
       ["Sửa đã áp dụng", fmtInt(report.applied_count)],
       ["Cần xem xét", fmtInt(report.review_count)],
-    ])}<p class="muted">Bản gốc được giữ nguyên. Bản đã chuẩn bị và manifest kiểm toán được lưu riêng trong workspace.</p>${preview ? `<details><summary>Xem nhanh chẩn đoán (${Math.min(diagnostics.length, 8)})</summary><ul>${preview}</ul></details>` : ""}${report.findings_count > diagnostics.length ? `<p class="muted">API chỉ hiển thị ${diagnostics.length} chẩn đoán đầu; toàn bộ báo cáo được lưu riêng.</p>` : ""}</section>`;
+    ])}<p class="muted">Bản gốc được giữ nguyên. Bản đã chuẩn bị và manifest kiểm toán được lưu riêng trong workspace.</p>${preview ? `<details><summary>Xem nhanh chẩn đoán (${Math.min(diagnostics.length, 8)})</summary><ul>${preview}</ul></details>` : ""}${report.findings_count > diagnostics.length ? `<p class="muted">API chỉ hiển thị ${diagnostics.length} chẩn đoán đầu; toàn bộ báo cáo được lưu riêng.</p>` : ""}${report.report_url ? `<p><a href="${esc(report.report_url)}" target="_blank" rel="noopener">Mở báo cáo chẩn đoán đầy đủ (phân trang API)</a></p>` : ""}</section>`;
   }
 
   function renderWorkflow(data) {
@@ -1588,6 +1593,39 @@
     const hardware = data.hardware || {};
     const datasetAuto = data.auto_previews?.dataset?.selected || dd;
     const generateAuto = data.auto_previews?.generate?.selected || dg;
+    const clustering = data.clustering || null;
+    const clusterGroups = clustering && Array.isArray(clustering.clusters) ? clustering.clusters : [];
+    const clusterBlock = clusterGroups.length
+      ? `<div class="image-cluster-grid">${clusterGroups.map((group) => `<article class="panel"><strong>Nhóm ${fmtInt(group.cluster_id + 1)}</strong><span class="meta">${fmtInt(group.image_count)} ảnh</span><p class="panel-note">Ảnh đại diện: ${esc((group.representative || "").split(/[\\/]/).pop() || "—")}</p><small>${(group.members || []).slice(0, 5).map((path) => esc(path.split(/[\\/]/).pop())).join(" · ")}${group.image_count > 5 ? " · …" : ""}</small></article>`).join("")}</div><p class="panel-note">${esc(clustering.limitation || "")}</p>`
+      : `<p class="panel-note">Chưa có kết quả gom nhóm. Tải ảnh vào kho chưa gán nhãn rồi chọn số nhóm.</p>`;
+    const batchPrediction = state.imageBatchPrediction || data.latest_batch_prediction || null;
+    const batchReport = batchPrediction?.report;
+    const batchItems = batchReport?.items || [];
+    const autoLabelCounts = batchItems.reduce((counts, item) => { const key = item.label_status || item.status || "unknown"; counts[key] = (counts[key] || 0) + 1; return counts; }, {});
+    const autoLabelRows = batchItems.slice(0, 100).map((item) => `<tr><td>${esc((item.path || "").split(/[\\/]/).pop())}</td><td>${esc(item.prediction?.predicted_class || item.error || "—")}</td><td>${item.prediction ? fmtPct(item.confidence ?? item.prediction.confidence) : "—"}</td><td>${item.top_two_margin == null ? "—" : fmtPct(item.top_two_margin)}</td><td><span class="tag ${item.label_status === "auto_labeled" ? "tag-good" : item.label_status === "duplicate" ? "tag-accent" : "tag-warn"}">${esc(item.label_status || "error")}</span><small>${esc(item.decision_reason || "")}</small></td></tr>`).join("");
+    const batchPredictionBlock = batchReport
+      ? `<div class="panel-head image-subhead"><h3>Bảng điều khiển tự động phân nhãn</h3><span class="meta">${fmtInt(batchReport.success_count)} dự đoán · ${fmtInt(batchReport.failure_count)} lỗi</span></div>
+        <div class="image-metrics"><div><small>Tự gán nhãn</small><strong>${fmtInt(batchReport.auto_labeled_count || 0)}</strong></div><div><small>Cách ly</small><strong>${fmtInt(batchReport.quarantined_count || 0)}</strong></div><div><small>Ảnh trùng</small><strong>${fmtInt(batchReport.duplicate_count || 0)}</strong></div><div><small>Quality gate</small><strong>${batchReport.model_quality_gate?.passed ? "Đạt" : "Không đạt"}</strong></div></div>
+        <p class="panel-note">${esc(batchReport.decision_policy?.note || "")} Ngưỡng hiện tại: confidence ≥ ${fmtPct(batchReport.decision_policy?.minimum_softmax_score)} và margin ≥ ${fmtPct(batchReport.decision_policy?.minimum_top_two_margin)}; validation accuracy ≥ ${fmtPct(batchReport.model_quality_gate?.minimum_validation_accuracy)} với ít nhất ${fmtInt(batchReport.model_quality_gate?.minimum_validation_count)} ảnh validation. Ảnh không đạt được giữ trong kho cách ly.</p>
+        <div class="table-wrap"><table><thead><tr><th>Tên ảnh</th><th>Nhãn dự đoán</th><th>Confidence</th><th>Margin top-2</th><th>Quyết định tự động / lý do</th></tr></thead><tbody>${autoLabelRows || "<tr><td colspan='5'>Không có kết quả.</td></tr>"}</tbody></table></div>
+        ${batchItems.length > 100 ? `<p class="panel-note">Bảng chỉ hiển thị 100/${fmtInt(batchItems.length)} ảnh đầu; toàn bộ kết quả nằm trong báo cáo JSON.</p>` : ""}
+        <p class="panel-note">Đã gán: ${fmtInt(autoLabelCounts.auto_labeled || 0)} · Cách ly: ${fmtInt(autoLabelCounts.quarantined || 0)} · Trùng: ${fmtInt(autoLabelCounts.duplicate || 0)} · Báo cáo: <code>${esc(batchPrediction.report_path || "")}</code></p>`
+      : `<p class="panel-note">Chưa có báo cáo tự động phân nhãn. Hana sẽ kiểm tra chất lượng checkpoint, độ tin cậy, khoảng cách top-2 và trùng lặp trước khi quyết định thêm ảnh vào dataset.</p>`;
+    const comfy = data.comfyui || state.comfyuiStatus || {};
+    const comfyOutputs = (state.comfyuiJob?.saved_outputs || []).map((item) => `<figure class="image-card"><img data-image-src="${esc(item.url)}" alt="ComfyUI output" width="160" height="160" loading="lazy"><figcaption><strong>ComfyUI output</strong><span>${esc(item.file)}</span></figcaption></figure>`).join("");
+    const comfyuiBlock = `<section class="panel image-section"><div class="panel-head"><h3>6 · ComfyUI · sinh ảnh và chỉnh sửa ảnh tham chiếu</h3><span class="tag ${comfy.online ? "tag-good" : "tag-warn"}">${comfy.online ? "Local service online" : "Local service offline"}</span></div>
+      <p class="panel-note">${comfy.online ? "ComfyUI đã phản hồi trên máy local. Hana gửi workflow API-format đến hàng đợi local." : `Chưa kết nối được ComfyUI tại ${esc(comfy.base_url || "http://127.0.0.1:8188")}. Cài và chạy ComfyUI local; Hana không tự tải checkpoint hoặc gửi ảnh ra Internet.`} Privacy: local-only.</p>
+      <form id="comfyui-generate-form" class="stack-form image-form"><label class="field"><span>ComfyUI API workflow JSON</span><textarea name="workflow" rows="7" placeholder="Dán workflow dạng API export từ ComfyUI (JSON object)" required></textarea></label>
+      <div class="form-grid"><label class="field"><span>Prompt (để trống nếu workflow đã có prompt)</span><input name="prompt" maxlength="8000" placeholder="Mô tả ảnh cần sinh hoặc chỉnh sửa"></label><label class="field"><span>Prompt node ID</span><input name="prompt_node_id" placeholder="Ví dụ: 6"></label><label class="field"><span>Prompt input key</span><input name="prompt_input" value="text"></label><label class="field"><span>Seed (tùy chọn)</span><input name="seed" type="number" min="0" step="1" placeholder="Để workflow tự chọn"></label><label class="field"><span>Seed node ID</span><input name="seed_node_id" placeholder="Ví dụ: 3"></label><label class="field"><span>Seed input key</span><input name="seed_input" value="seed"></label><label class="field field-wide"><span>Ảnh tham chiếu (bỏ trống để text-to-image)</span><input name="reference" type="file" accept=".png,.jpg,.jpeg,.bmp,image/png,image/jpeg,image/bmp"></label><label class="field"><span>LoadImage node ID</span><input name="image_node_id" placeholder="Ví dụ:  LoadImage node"></label><label class="field"><span>Image input key</span><input name="image_input" value="image"></label></div>
+      <button class="btn btn-primary" type="submit" ${!comfy.online ? "disabled" : ""}>Gửi workflow đến ComfyUI local</button><p class="panel-note">Cần workflow API-format hợp lệ. Chỉnh sửa ảnh yêu cầu workflow có node LoadImage và điền node ID. Ảnh tham chiếu chỉ được gửi tới ComfyUI local 127.0.0.1/localhost, không dùng API cloud.</p></form>
+      ${state.comfyuiJob ? `<div class="panel-head image-subhead"><h4>Job ${esc(state.comfyuiJob.prompt_id || "")}</h4><button class="btn btn-small" type="button" data-action="comfyui-refresh-job" data-prompt-id="${esc(state.comfyuiJob.prompt_id || "")}">Kiểm tra kết quả</button></div><p class="panel-note">${esc(state.comfyuiJob.note || (state.comfyuiJob.queued ? "Đang chờ ComfyUI thực thi." : ""))}</p>${comfyOutputs ? `<div class="image-grid">${comfyOutputs}</div>` : ""}` : ""}</section>`;
+    const mobileclip = data.mobileclip || state.mobileclipStatus || {};
+    const semanticReport = state.mobileclipReport?.report || mobileclip.latest_report || (data.mobileclip_report && data.mobileclip_report.report ? data.mobileclip_report.report : null);
+    const semanticGroups = semanticReport?.clusters || [];
+    const mobileclipBlock = `<section class="panel image-section"><div class="panel-head"><h3>7 · MobileCLIP-S0 · phân nhóm theo nội dung</h3><span class="tag ${mobileclip.online ? "tag-good" : "tag-warn"}">${mobileclip.online ? "Model local sẵn sàng" : "Chưa có model runtime"}</span></div>
+      <p class="panel-note">${mobileclip.online ? `MobileCLIP-S0 đang chạy trên ${esc(mobileclip.device || "local runtime")}, embedding ${esc(mobileclip.embedding_dim || 512)} chiều.` : `Chưa kết nối MobileCLIP-S0 tại ${esc(mobileclip.base_url || "http://127.0.0.1:8099")}. Cần cài sidecar và tải checkpoint local theo tools/MOBILECLIP_SETUP.md.`} Ảnh chỉ được gửi tới loopback; không dùng cloud API. Semantic embedding giúp nhóm ảnh có nội dung gần nhau, không tự tạo nhãn huấn luyện.</p>
+      <form id="mobileclip-cluster-form" class="stack-form image-form"><label class="field"><span>Số nhóm ngữ nghĩa (2–64)</span><input name="clusters" type="number" min="2" max="64" value="4" required></label><button class="btn btn-primary" type="submit" ${!mobileclip.online || data.job?.running ? "disabled" : ""}>Trích xuất embedding và phân nhóm MobileCLIP-S0</button><p class="panel-note">Tối đa 500 ảnh/lượt, tối đa 4 ảnh chạy inference đồng thời. Embedding được chuẩn hóa L2 rồi gom nhóm bằng cosine K-means. Nếu model chưa sẵn sàng, vẫn dùng được phương pháp grayscale K-means ở trên.</p></form>
+      ${semanticGroups.length ? `<div class="image-cluster-grid">${semanticGroups.map((group) => `<article class="panel"><strong>Nhóm ngữ nghĩa ${fmtInt(group.cluster_id + 1)}</strong><span class="meta">${fmtInt(group.image_count)} ảnh</span><p class="panel-note">Đại diện: ${esc((group.representative || "").split(/[\\/]/).pop() || "—")}</p><small>${(group.members || []).slice(0, 6).map((path) => esc(path.split(/[\\/]/).pop())).join(" · ")}${group.image_count > 6 ? " · …" : ""}</small></article>`).join("")}</div><p class="panel-note">${esc(semanticReport.algorithm || "")} · ${fmtInt(semanticReport.image_count)} ảnh · ${fmtInt(semanticReport.failed_count || 0)} lỗi · trạng thái nhãn: chưa duyệt. ${esc(semanticReport.limitation || "")}</p>` : `<p class="panel-note">Chưa có báo cáo phân nhóm ngữ nghĩa MobileCLIP-S0.</p>`}</section>`;
 
     const previewItems = [];
     const seenPerClass = {};
@@ -1651,11 +1689,11 @@
           ${imageMetric("Val loss", fmtFloat(classifierMeta.best_val_loss, 4))}
           ${imageMetric("Classes", esc((classifierMeta.classes || []).join(", ")))}
           ${imageMetric("Train / val", `${esc(classifierMeta.train_count)} / ${esc(classifierMeta.val_count)}`)}
-          ${imageMetric("Input", `${esc(classifierMeta.image_size)}×${esc(classifierMeta.image_size)} grayscale`)}
+          ${imageMetric("Input", `${esc(classifierMeta.image_size)}×${esc(classifierMeta.image_size)} ${Number(classifierMeta.input_channels || 1) === 3 ? "RGB màu (3 kênh)" : "grayscale (checkpoint cũ)"}`)}
           ${imageMetric("Hidden units", esc(classifierMeta.hidden_size))}
         </div>
         <p class="panel-note">Checkpoint: <code>${esc(classifier.checkpoint_path || "")}</code> · Fingerprint: <code>${esc(String(classifierMeta.feature_fingerprint || "").slice(0, 16))}…</code></p>`
-      : `<p class="panel-note">Chưa có classifier checkpoint. Huấn luyện MLP một lớp ẩn trên ảnh xám đã resize; không dùng CNN hay pretrained weights.</p>`;
+      : `<p class="panel-note">Chưa có classifier checkpoint. Bộ phân loại mới học ảnh màu RGB đủ 3 kênh; ảnh xám cũng được chuyển thành RGB khi nạp. Checkpoint grayscale cũ vẫn được đọc tương thích cho đến khi huấn luyện lại.</p>`;
 
     const generatorBlock = generatorMeta
       ? `<div class="image-metrics">
@@ -1686,7 +1724,7 @@
       <div class="section-intro">
         <span class="smart-input-kicker">HANA · IMAGE LAB</span>
         <h2>Train &amp; tạo ảnh từ đầu</h2>
-        <p>Tạo dataset PNG tổng hợp, huấn luyện classifier MLP và VAE nhỏ trên ảnh xám, rồi sinh ảnh mẫu thật dưới dạng PNG. Toàn bộ trọng số được khởi tạo và huấn luyện trong Rust; không gọi API AI bên ngoài.</p>
+        <p>Huấn luyện classifier MLP trên ảnh màu RGB đủ 3 kênh; VAE hiện vẫn sinh ảnh grayscale. Toàn bộ trọng số MLP được khởi tạo và huấn luyện trong Rust; không gọi API AI bên ngoài.</p>
       </div>
       <section class="panel auto-tune-overview"><div class="panel-head"><h3>Auto Tune đang bật · tự cấu hình theo máy và dataset</h3><span class="tag tag-good">Mặc định tự động</span></div><div class="image-metrics"><div><small>CPU logic</small><strong>${fmtInt(hardware.logical_cores)}</strong></div><div><small>Ngân sách RAM</small><strong>${fmtInt(hardware.memory_budget_mb)} MB</strong></div><div><small>Dataset</small><strong>${fmtInt(data.dataset?.image_count)} ảnh / ${fmtInt(data.dataset?.class_count)} class</strong></div><div><small>Backend</small><strong>${esc(hardware.accelerator || "CPU").toUpperCase()} · ${esc(hardware.training_parallelism || "unknown")}</strong></div></div><p class="panel-note">Hana tự chọn epochs, kích thước ảnh, hidden units, batch size, learning rate và các tham số phù hợp. Chỉ cần nhấn nút huấn luyện. Không cần nhập thông số. Cấu hình được lưu cùng báo cáo để kiểm tra lại.</p></section>
       <div class="notice notice-warn"><strong>Giới hạn đã biết</strong><ul class="image-limits">${limitations}</ul></div>
@@ -1721,7 +1759,28 @@
       </section>
 
       <section class="panel image-section">
-        <div class="panel-head"><h3>3 · Image VAE · sinh ảnh từ đầu</h3><span class="meta">encoder/decoder MLP · ELBO · latent N(0, I)</span></div>
+        <div class="panel-head"><h3>3 · Smart Auto Labeler · tự động phân nhãn</h3><span class="meta">Batch · confidence gate · margin gate · SHA-256</span></div>
+        <form id="image-inbox-form" class="stack-form image-form">
+          <label class="field"><span>Chọn nhiều ảnh PNG / JPEG / BMP (mỗi ảnh tối đa 16 MiB)</span><input name="files" type="file" accept=".png,.jpg,.jpeg,.bmp,image/png,image/jpeg,image/bmp" multiple required></label>
+          <button class="btn btn-primary" type="submit">Tải ảnh vào kho chưa gán nhãn</button>
+          <p class="panel-note">Ảnh được lưu riêng trong <code>data/raw/images/uploads/</code>, không tự đưa vào tập huấn luyện và không bị đổi nhãn.</p>
+        </form>
+        <form id="image-cluster-form" class="stack-form image-form">
+          <label class="field"><span>Số nhóm cần tạo (2–64)</span><input name="clusters" type="number" min="2" max="64" value="4" required></label>
+          <button class="btn btn-primary" type="submit" ${data.job?.running ? "disabled" : ""}>Phân tích và gom nhóm toàn bộ ảnh trong kho</button>
+          <p class="panel-note">Kho hiện có ${fmtInt(data.image_inbox_count || 0)} ảnh. Mỗi lượt tối đa 5.000 ảnh; có thể chia tập lớn thành các lô. Thuật toán hiện tại dùng đặc trưng ảnh xám để gom nhóm sơ bộ, chưa hiểu ngữ nghĩa như mô hình vision pretrained.</p>
+        </form>
+        <form id="image-batch-predict-form" class="stack-form image-form">
+          <label class="field"><span>Số xác suất class hiển thị mỗi ảnh (1–64)</span><input name="top_k" type="number" min="1" max="64" value="8" required></label>
+          <button class="btn btn-primary" type="submit" ${data.job?.running || !classifierMeta ? "disabled" : ""}>Phân loại hàng loạt ảnh trong kho</button>
+          <p class="panel-note">Tối đa 500 ảnh/lượt. Hana tự gán nhãn khi checkpoint đạt validation gate, confidence ≥ 90%, margin top-2 ≥ 30% và ảnh chưa tồn tại trong dataset. Các trường hợp còn lại tự động cách ly; không cần duyệt từng ảnh.</p>
+        </form>
+        ${batchPredictionBlock}
+        ${clusterBlock}
+      </section>
+
+      <section class="panel image-section">
+        <div class="panel-head"><h3>4 · Image VAE · sinh ảnh từ đầu</h3><span class="meta">encoder/decoder MLP · ELBO · latent N(0, I)</span></div>
         ${generatorBlock}
         <div class="auto-config-preview"><strong>Cấu hình Hana dự kiến</strong><span>${vaeAuto.epochs} epochs · ${vaeAuto.image_size}px · hidden ${vaeAuto.hidden_size} · latent ${vaeAuto.latent_dim} · batch ${vaeAuto.batch_size} · LR ${vaeAuto.learning_rate} · β ${vaeAuto.beta}</span><small>Tự cân đối theo quy mô dữ liệu và ngân sách RAM.</small></div>
         <form id="image-vae-form" class="stack-form image-form">
@@ -1730,7 +1789,7 @@
       </section>
 
       <section class="panel image-section">
-        <div class="panel-head"><h3>4 · Sinh ảnh PNG từ VAE</h3><span class="meta">latent ~ N(0, I) · nearest-neighbor upscale</span></div>
+        <div class="panel-head"><h3>5 · Sinh ảnh PNG từ VAE</h3><span class="meta">latent ~ N(0, I) · nearest-neighbor upscale</span></div>
         <div class="auto-config-preview"><strong>Thông số sinh ảnh do Hana tự tính</strong><span>${generateAuto.samples_per_class} mẫu/class · scale ${generateAuto.scale} · seed ${generateAuto.seed}</span><small>Giữ mức sinh mẫu phù hợp với bộ nhớ và VAE hiện có.</small></div>
         <form id="image-generate-form" class="stack-form">
           <label class="field"><span>Chỉ sinh một số class (để trống = tất cả)</span><input name="classes" placeholder="circle,square"></label>
@@ -1738,6 +1797,8 @@
         </form>
         ${generatedBlock}
       </section>
+      ${comfyuiBlock}
+      ${mobileclipBlock}
     </div>`;
   }
 
@@ -1761,7 +1822,10 @@
   }
 
   async function refreshImageLab() {
-    state.lastData = await api("/api/images");
+    const [images, comfyui, mobileclip] = await Promise.all([api("/api/images"), api("/api/images/comfyui/status"), api("/api/images/mobileclip/status")]);
+    state.comfyuiStatus = comfyui;
+    state.mobileclipStatus = mobileclip;
+    state.lastData = { ...images, comfyui, mobileclip };
     renderImageView();
   }
 
@@ -1819,7 +1883,7 @@
       case "language":
         return api("/api/language");
       case "images":
-        return api("/api/images");
+        return Promise.all([api("/api/images"), api("/api/images/comfyui/status"), api("/api/images/mobileclip/status")]).then(([images, comfyui, mobileclip]) => ({ ...images, comfyui, mobileclip }));
       case "evaluation":
         return api("/api/evaluation");
       case "experiments": {
@@ -1910,8 +1974,8 @@
     const rawAssets = data.assets?.assets || [];
     const rawAssetRows = rawAssets.slice(-12).reverse().map((asset) => ({cells:cells([asset.source_filename || asset.asset_id, asset.modality, asset.status || "stored_unprocessed", fmtInt(asset.size_bytes)])}));
     const assetQueuePanel = `<section class="panel"><div class="panel-head"><h3>Dữ liệu đang chờ pipeline chuyên biệt</h3><span class="meta">${fmtInt(rawAssets.length)} tệp</span></div><p class="panel-note">Tệp được tiếp nhận nhưng chưa có bộ giải mã/huấn luyện tương ứng sẽ ở trạng thái chờ. Hana không tự gán nhãn hoặc tuyên bố đã train khi chưa xử lý được dữ liệu.</p>${rawAssetRows.length ? table([{label:"Tệp"},{label:"Loại"},{label:"Trạng thái"},{label:"Bytes",num:true}], rawAssetRows) : emptyState("Chưa có dữ liệu chờ", "Tệp mới sẽ xuất hiện tại đây sau khi tiếp nhận.")}</section>`;
-    const lastFailure = state.lastAutomationError;
-    const failurePanel = lastFailure ? `<section class="panel"><div class="panel-head"><h3>Lần xử lý cần chú ý</h3><span class="tag tag-warn">${esc(lastFailure.stage || "failed")}</span></div><p>${esc(lastFailure.message || "Tác vụ chưa hoàn tất.")}</p><small>${esc(lastFailure.dataset_id || "")} · ${esc(lastFailure.at || "")}</small><p class="panel-note">Hana không tự lặp vô hạn. Lỗi dữ liệu cần sửa ở nguồn; lỗi tạm thời chỉ được thử lại trong giới hạn an toàn.</p></section>` : "";
+    const lastFailure = state.lastAutomationError || train.status?.last_failure;
+    const failurePanel = lastFailure ? `<section class="panel"><div class="panel-head"><h3>Lần xử lý cần chú ý</h3><span class="tag tag-warn">${esc(lastFailure.stage || "failed")}</span></div><p>${esc(lastFailure.message || lastFailure.error || "Tác vụ chưa hoàn tất.")}</p><small>${esc(lastFailure.dataset_id || "")} · ${esc(lastFailure.failure_classification || "unclassified")} · ${esc(lastFailure.at || fmtTimeShort(lastFailure.updated_at))}</small><p class="panel-note">Hana chỉ thử lại tối đa một lần cho lỗi HTTP 429/503. Lỗi nội bộ chưa được retry tự động; cần phân loại và xác minh checkpoint trước khi khởi động lại.</p></section>` : "";
     const trainingJobs = Array.isArray(train.status?.jobs) ? train.status.jobs : [];
     const trainingJobRows = trainingJobs.slice(0, 8).map((job) => ({cells:cells([
       {html:`<strong>${esc(job.dataset_id || "Dataset")}</strong><small class="muted mono">${esc(job.request_id || "")}</small>`},
@@ -2171,7 +2235,20 @@
     if (!actionEl) return;
     const action = actionEl.dataset.action;
 
-    if (action === "image-predict") {
+    if (action === "comfyui-refresh-job") {
+      const promptId = actionEl.dataset.promptId;
+      if (!promptId) return;
+      actionEl.disabled = true;
+      try {
+        state.comfyuiJob = await api(`/api/images/comfyui/jobs/${encodeURIComponent(promptId)}`);
+        renderImageView();
+        toast(state.comfyuiJob.completed ? `ComfyUI hoàn tất; đã lưu ${state.comfyuiJob.saved_outputs?.length || 0} ảnh vào Hana.` : "ComfyUI vẫn đang xử lý hoặc chưa có history.");
+      } catch (err) {
+        actionEl.disabled = false;
+        toast(err.message || "Không thể kiểm tra ComfyUI job.", true);
+      }
+      return;
+    } else if (action === "image-predict") {
       const image = actionEl.dataset.imagePath;
       if (!image) return;
       actionEl.disabled = true;
@@ -2677,6 +2754,106 @@
         renderImageView();
         document.querySelector(".image-prediction")?.scrollIntoView({ behavior: "smooth", block: "center" });
         toast(`Dự đoán: ${result.predicted_class} (${fmtPct(result.confidence)} tin cậy).`);
+      });
+      return;
+    }
+
+    const imageInboxForm = event.target.closest("#image-inbox-form");
+    if (imageInboxForm) {
+      event.preventDefault();
+      const values = new FormData(imageInboxForm);
+      const files = values.getAll("files").filter((item) => item instanceof File && item.size > 0);
+      if (!files.length) { toast("Chọn ít nhất một ảnh PNG/JPEG/BMP.", true); return; }
+      const invalid = files.find((file) => file.size > 16 * 1024 * 1024);
+      if (invalid) { toast(`${invalid.name}: vượt giới hạn 16 MiB.`, true); return; }
+      await runImageAction(imageInboxForm, "Đang đưa ảnh vào kho…", async () => {
+        let ok = 0;
+        const errors = [];
+        for (const file of files) {
+          try {
+            await uploadImageFile(`/api/images/inbox/upload?filename=${encodeURIComponent(file.name || "image.png")}`, file);
+            ok += 1;
+          } catch (err) { errors.push(`${file.name}: ${err.message}`); }
+        }
+        await refreshImageLab();
+        toast(errors.length ? `Đã lưu ${ok}/${files.length} ảnh. Lỗi: ${errors.slice(0, 2).join("; ")}` : `Đã lưu ${ok} ảnh vào kho chưa gán nhãn.` , errors.length > 0);
+      });
+      return;
+    }
+
+    const imageClusterForm = event.target.closest("#image-cluster-form");
+    if (imageClusterForm) {
+      event.preventDefault();
+      const clusters = Number(new FormData(imageClusterForm).get("clusters"));
+      if (!Number.isInteger(clusters) || clusters < 2 || clusters > 64) { toast("Số nhóm phải từ 2 đến 64.", true); return; }
+      await runImageAction(imageClusterForm, "Đang trích xuất đặc trưng và gom nhóm…", async () => {
+        const result = await api("/api/images/cluster", { method: "POST", body: JSON.stringify({ clusters, feature_size: 16 }) });
+        state.lastData = await api("/api/images");
+        renderImageView();
+        toast(`Đã gom ${fmtInt(result.report?.image_count)} ảnh thành ${fmtInt(result.report?.clusters?.length)} nhóm.`);
+      });
+      return;
+    }
+
+    const imageBatchPredictForm = event.target.closest("#image-batch-predict-form");
+    if (imageBatchPredictForm) {
+      event.preventDefault();
+      const topK = Number(new FormData(imageBatchPredictForm).get("top_k"));
+      if (!Number.isInteger(topK) || topK < 1 || topK > 64) { toast("top_k phải từ 1 đến 64.", true); return; }
+      await runImageAction(imageBatchPredictForm, "Đang phân loại từng ảnh trong kho…", async () => {
+        state.imageBatchPrediction = await api("/api/images/classifier/predict-batch", { method: "POST", body: { top_k: topK } });
+        renderImageView();
+        const report = state.imageBatchPrediction.report;
+        toast(`Smart Auto Labeler: ${report.auto_labeled_count || 0} ảnh đã tự gán nhãn, ${report.quarantined_count || 0} ảnh cách ly, ${report.duplicate_count || 0} ảnh trùng.`);
+      });
+      return;
+    }
+
+    const mobileclipForm = event.target.closest("#mobileclip-cluster-form");
+    if (mobileclipForm) {
+      event.preventDefault();
+      const clusters = Number(new FormData(mobileclipForm).get("clusters"));
+      if (!Number.isInteger(clusters) || clusters < 2 || clusters > 64) { toast("Số nhóm ngữ nghĩa phải từ 2 đến 64.", true); return; }
+      await runImageAction(mobileclipForm, "Đang trích xuất embedding MobileCLIP-S0…", async () => {
+        state.mobileclipReport = await api("/api/images/mobileclip/cluster", { method: "POST", body: { clusters } });
+        renderImageView();
+        const report = state.mobileclipReport.report;
+        toast(`MobileCLIP-S0 đã nhóm ${fmtInt(report.image_count)} ảnh thành ${fmtInt(report.clusters?.length)} nhóm ngữ nghĩa; ${fmtInt(report.failed_count || 0)} ảnh lỗi.`);
+      });
+      return;
+    }
+
+    const comfyuiForm = event.target.closest("#comfyui-generate-form");
+    if (comfyuiForm) {
+      event.preventDefault();
+      const values = new FormData(comfyuiForm);
+      let workflow;
+      try { workflow = JSON.parse(String(values.get("workflow") || "")); }
+      catch (_) { toast("Workflow phải là JSON hợp lệ được export ở chế độ API của ComfyUI.", true); return; }
+      if (!workflow || typeof workflow !== "object" || Array.isArray(workflow)) { toast("Workflow phải là JSON object dạng API graph.", true); return; }
+      const prompt = String(values.get("prompt") || "").trim();
+      const promptNodeId = String(values.get("prompt_node_id") || "").trim();
+      const seedRaw = String(values.get("seed") || "").trim();
+      const seed = seedRaw ? Number(seedRaw) : null;
+      if (seedRaw && (!Number.isSafeInteger(seed) || seed < 0)) { toast("Seed phải là số nguyên không âm.", true); return; }
+      const reference = values.get("reference");
+      if (reference instanceof File && reference.size > 16 * 1024 * 1024) { toast("Ảnh tham chiếu vượt giới hạn 16 MiB.", true); return; }
+      await runImageAction(comfyuiForm, "Đang gửi workflow local…", async () => {
+        let referencePath = null;
+        if (reference instanceof File && reference.size) {
+          const uploaded = await uploadImageFile(`/api/images/inbox/upload?filename=${encodeURIComponent(reference.name || "reference.png")}`, reference);
+          referencePath = uploaded.path;
+        }
+        const body = {
+          workflow,
+          ...(prompt ? { prompt, prompt_node_id: promptNodeId, prompt_input: String(values.get("prompt_input") || "text").trim() || "text" } : {}),
+          ...(seed !== null ? { seed, seed_node_id: String(values.get("seed_node_id") || "").trim(), seed_input: String(values.get("seed_input") || "seed").trim() || "seed" } : {}),
+          ...(referencePath ? { reference_path: referencePath, image_node_id: String(values.get("image_node_id") || "").trim(), image_input: String(values.get("image_input") || "image").trim() || "image" } : {}),
+        };
+        state.comfyuiJob = await api("/api/images/comfyui/generate", { method: "POST", body });
+        await refreshImageLab();
+        renderImageView();
+        toast(`Đã đưa workflow vào hàng đợi ComfyUI local · ${state.comfyuiJob.prompt_id}.`);
       });
       return;
     }
@@ -3230,6 +3407,7 @@
           if (isCsv) {
             const info = smartCsvInfo(pasted); if (!info.valid) throw new Error(info.reason);
             const file = new File([pasted], "pasted-dataset.csv", { type: "text/csv" });
+            const trainingRequestId = `ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
             const params = new URLSearchParams({ filename: file.name, n_features: String(info.n_features), n_classes: String(info.n_classes), val_size: "0.2", test_size: "0.2" });
             const headers = { "content-type": "text/csv" }; if (state.apiKey) headers["x-api-key"] = state.apiKey;
             const response = await fetch(`/api/datasets/upload?${params}`, { method: "POST", headers, body: file, cache: "no-store" });
@@ -3238,6 +3416,33 @@
             state.uploadedDataset = result; writeSessionJson("hana.uploadedDataset", result); removeSessionValue("hana.trainingResult");
             $("#smart-input-result").hidden = false;
             $("#smart-input-result").innerHTML = `<strong>Nội dung CSV đã được chuẩn bị thành công.</strong><p>${info.rows} dòng · ${info.n_features} đặc trưng · ${info.n_classes} lớp.</p>${qualityAssessmentSummary(result.quality_assessment)}${dataRepairSummary(result.data_repair)}`;
+            switchView("monitor");
+            try {
+              let trained;
+              for (let attempt = 0; attempt < 2; attempt += 1) {
+                try {
+                  trained = await api("/api/training/run", { method: "POST", body: { dataset_id: result.dataset_id, request_id: trainingRequestId, auto: true } });
+                  break;
+                } catch (trainError) {
+                  if (attempt === 0 && [429, 503].includes(trainError.status)) {
+                    toast("Máy chủ đang bận tạm thời. Hana sẽ thử lại một lần sau 2 giây.");
+                    await new Promise((resolve) => setTimeout(resolve, 2000));
+                    continue;
+                  }
+                  throw trainError;
+                }
+              }
+              state.lastAutomationError = null;
+              removeSessionValue("hana.lastAutomationError");
+              state.trainingResult = { report: trained.report || null, checkpoint: trained.checkpoint || trained.report?.checkpoint || null, evaluation: null };
+              writeSessionJson("hana.trainingResult", state.trainingResult);
+              toast(`Hana đã hoàn tất huấn luyện dataset ${result.dataset_id}.`);
+            } catch (trainError) {
+              state.lastAutomationError = { stage: "training_failed", dataset_id: result.dataset_id, message: trainError.message || "Không thể hoàn tất training.", at: new Date().toLocaleString() };
+              writeSessionJson("hana.lastAutomationError", state.lastAutomationError);
+              toast(`Huấn luyện chưa hoàn tất: ${trainError.message}. Xem nguyên nhân tại trang theo dõi.`, true);
+            }
+            await loadView("monitor", { silent: true });
           } else {
             const extension = /^\s*[\[{]/.test(pasted) ? "json" : "txt";
             await uploadAsset(new File([pasted], `pasted-content.${extension}`, { type: "text/plain" }), "text");

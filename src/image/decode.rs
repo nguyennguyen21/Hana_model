@@ -135,6 +135,42 @@ pub fn decode_grayscale_features(
     Ok(features)
 }
 
+/// Decode and resize an image while preserving all three RGB channels.
+/// Features are channel-first (all R, then G, then B) and normalized to [0, 1].
+pub fn decode_rgb_features(
+    path: &Path,
+    limits: ImageLimits,
+    target_size: usize,
+) -> Result<Vec<f64>> {
+    if !(8..=64).contains(&target_size) {
+        bail!("image_size must be between 8 and 64 pixels");
+    }
+    let decoded = decode_image(path, limits)?;
+    let image = image::RgbImage::from_raw(decoded.width, decoded.height, decoded.rgb)
+        .context("Decoded RGB buffer does not match its dimensions")?;
+    let resized;
+    let source: &image::RgbImage =
+        if decoded.width as usize == target_size && decoded.height as usize == target_size {
+            &image
+        } else {
+            resized = image::imageops::resize(
+                &image,
+                target_size as u32,
+                target_size as u32,
+                image::imageops::FilterType::Triangle,
+            );
+            &resized
+        };
+    let plane = target_size * target_size;
+    let mut features = vec![0.0; plane * 3];
+    for (index, pixel) in source.pixels().enumerate() {
+        features[index] = f64::from(pixel[0]) / 255.0;
+        features[plane + index] = f64::from(pixel[1]) / 255.0;
+        features[plane * 2 + index] = f64::from(pixel[2]) / 255.0;
+    }
+    Ok(features)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +182,22 @@ mod tests {
         let missing = Path::new("definitely-not-a-real-image-file.png");
         let err = decode_image(missing, ImageLimits::default()).unwrap_err();
         assert!(format!("{err:#}").contains("Cannot open image"));
+    }
+
+    #[test]
+    fn rgb_features_keep_red_green_and_blue_as_separate_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("color.png");
+        let image = image::RgbImage::from_pixel(8, 8, image::Rgb([255, 64, 0]));
+        image.save(&path).unwrap();
+        let features = decode_rgb_features(&path, ImageLimits::default(), 8).unwrap();
+        assert_eq!(features.len(), 8 * 8 * 3);
+        assert!(features[..64]
+            .iter()
+            .all(|value| (*value - 1.0).abs() < 1e-9));
+        assert!(features[64..128]
+            .iter()
+            .all(|value| (*value - 64.0 / 255.0).abs() < 1e-9));
+        assert!(features[128..].iter().all(|value| value.abs() < 1e-9));
     }
 }

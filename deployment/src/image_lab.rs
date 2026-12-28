@@ -18,10 +18,10 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hana::image::{
-    classify_image, decode_image, generate_images, generate_synthetic_images, inspect_image,
-    load_image_dataset, train_image_classifier, train_vae, ImageClassifierCheckpoint,
-    ImageClassifierConfig, ImageFormat, ImageLimits, SyntheticImageConfig, VaeCheckpoint,
-    VaeGenerateConfig, VaeTrainConfig, SYNTHETIC_CLASSES,
+    classify_image, cluster_images, decode_image, generate_images, generate_synthetic_images,
+    inspect_image, load_image_dataset, load_image_dataset_rgb, train_image_classifier, train_vae,
+    ImageClassifierCheckpoint, ImageClassifierConfig, ImageFormat, ImageLimits,
+    SyntheticImageConfig, VaeCheckpoint, VaeGenerateConfig, VaeTrainConfig, SYNTHETIC_CLASSES,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -40,16 +40,20 @@ const VAE_AUTO_REL: &str = "reports/images/shapes-vae-auto.json";
 const DATASET_AUTO_REL: &str = "reports/images/shapes-dataset-auto.json";
 const GENERATE_AUTO_REL: &str = "reports/images/generated-auto.json";
 const GENERATED_REL: &str = "reports/images/generated";
+const CLUSTER_REPORT_REL: &str = "reports/images/auto-clusters.json";
+const CLASSIFIER_BATCH_DIR_REL: &str = "reports/images/classifier-batches";
+const MAX_IMAGE_CLASSIFICATION_BATCH: usize = 500;
 const MAX_DATASET_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 static UPLOAD_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static CLASSIFIER_BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct ImageJobGuard {
+pub(super) struct ImageJobGuard {
     flag: Arc<AtomicBool>,
 }
 
 impl ImageJobGuard {
-    fn acquire(state: &AppState) -> Result<Self, ApiError> {
+    pub(super) fn acquire(state: &AppState) -> Result<Self, ApiError> {
         let flag = state.image_job_flag();
         flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| Self { flag })
@@ -301,11 +305,11 @@ fn image_response(
 fn limitations() -> Value {
     json!([
         "Chỉ giải mã pixel PNG/JPEG/BMP (tối đa 64 MiB, 20.000 px mỗi chiều). GIF/WebP/TIFF hiện chỉ được preflight header.",
-        "Classifier ảnh là MLP một lớp ẩn trên ảnh xám 8–64 px tự khởi tạo trọng số; không dùng CNN, augmentation hay pretrained weights.",
+        "Classifier ảnh là MLP một lớp ẩn học trực tiếp 3 kênh RGB ở 8–64 px; VAE sinh ảnh vẫn dùng ảnh xám. Mô hình chưa phải CNN và không dùng pretrained weights.",
         "Generator là class-conditional VAE nhỏ viết từ đầu: ảnh sinh ra ở độ phân giải thấp (mặc định 16x16, phóng nearest-neighbor khi lưu), thường mờ/đơn giản và chỉ phản ánh phân bố của thư mục huấn luyện.",
         "Đây không phải text-to-image hay photo generator; chưa có dataset ảnh thật, dataset mặc định là ảnh hình học tổng hợp circle/square/cross.",
         "Ảnh tải lên (tối đa 16 MiB/ảnh, chỉ PNG/JPEG/BMP) được decode kiểm tra rồi lưu trong workspace; hệ thống không kiểm duyệt nội dung ảnh, không xóa ảnh cũ và không tự tách dữ liệu theo nguồn gốc.",
-        "Ảnh sinh ra và dự đoán phải được người dùng kiểm tra trước khi dùng chính thức."
+        "Smart Auto Labeler chỉ tự đưa ảnh vào dataset khi checkpoint đạt quality gate, confidence và margin top-2 đủ cao; softmax vẫn chưa được calibration nên ảnh không chắc chắn được cách ly thay vì xem là nhãn đúng tuyệt đối."
     ])
 }
 
@@ -374,12 +378,44 @@ fn vae_summary(root: &Path) -> Value {
     })
 }
 
+fn latest_classifier_batch(root: &Path) -> Value {
+    let dir = root.join(CLASSIFIER_BATCH_DIR_REL);
+    let mut reports = fs::read_dir(&dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .collect::<Vec<_>>();
+    reports.sort();
+    let Some(path) = reports.pop() else {
+        return Value::Null;
+    };
+    let Some(report) = read_json(&path) else {
+        return Value::Null;
+    };
+    let Some(file) = path.file_name().and_then(|name| name.to_str()) else {
+        return Value::Null;
+    };
+    json!({ "report_path": format!("{CLASSIFIER_BATCH_DIR_REL}/{file}"), "report": report })
+}
+
 /// `GET /api/images` — image lab status, artifacts and honest limitations.
 pub async fn status(State(state): State<AppState>) -> Json<Value> {
     let dataset_dir = state.root.join(DATASET_REL);
     let uploads = read_uploads(&dataset_dir);
     let uploaded_count = uploads.as_array().map(|items| items.len()).unwrap_or(0);
     let generated_manifest = read_json(&state.root.join(GENERATED_REL).join("manifest.json"));
+    let image_inbox_count = fs::read_dir(state.root.join(UPLOADS_REL))
+        .ok()
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().is_file())
+                .count()
+        })
+        .unwrap_or(0);
     let hardware = super::auto_tune::hardware_profile();
     let hint = super::auto_tune::ImageDatasetHint::from_dir(&dataset_dir);
     let hint = if hint.images == 0 {
@@ -401,6 +437,9 @@ pub async fn status(State(state): State<AppState>) -> Json<Value> {
         "classifier": classifier_summary(&state.root),
         "vae": vae_summary(&state.root),
         "generated": generated_manifest,
+        "clustering": read_json(&state.root.join(CLUSTER_REPORT_REL)),
+        "latest_batch_prediction": latest_classifier_batch(&state.root),
+        "image_inbox_count": image_inbox_count,
         "dataset_auto_config": read_json(&state.root.join(DATASET_AUTO_REL)),
         "generate_auto_config": read_json(&state.root.join(GENERATE_AUTO_REL)),
         "generated_path": GENERATED_REL,
@@ -608,7 +647,7 @@ pub async fn train_classifier(
     let config_report = config.clone();
     let root = state.root.clone();
     let (checkpoint, report) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let dataset = load_image_dataset(
+        let dataset = load_image_dataset_rgb(
             &data_dir,
             image_size,
             ImageLimits::default(),
@@ -1176,6 +1215,348 @@ pub async fn upload_dataset_image(
 pub struct PredictUploadQuery {
     pub filename: String,
     pub top_k: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImageInboxUploadQuery {
+    pub filename: String,
+}
+
+/// Store an unlabeled image in the review inbox; it is not silently added to training.
+pub async fn upload_inbox_image(
+    State(state): State<AppState>,
+    Query(query): Query<ImageInboxUploadQuery>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let _guard = ImageJobGuard::acquire(&state)?;
+    let stored = store_image_upload(
+        &state.root.join(UPLOADS_REL),
+        &query.filename,
+        &body,
+        upload_limits(),
+    )?;
+    Ok(Json(json!({
+        "path": format!("{UPLOADS_REL}/{}", stored.file),
+        "filename": query.filename,
+        "sha256": stored.sha256,
+        "bytes": body.len(),
+        "width": stored.width,
+        "height": stored.height,
+        "note": "Stored in the unlabeled image inbox. Clustering does not assign verified semantic labels.",
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClusterImagesRequest {
+    pub clusters: usize,
+    pub feature_size: Option<usize>,
+}
+
+fn collect_inbox_images(dir: &Path, output: &mut Vec<std::path::PathBuf>) -> Result<(), ApiError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir).map_err(ApiError::internal)? {
+        let path = entry.map_err(ApiError::internal)?.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "bmp"
+                    )
+                })
+        {
+            output.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn collect_dataset_hashes(dir: &Path, hashes: &mut BTreeSet<String>) -> Result<(), ApiError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir).map_err(ApiError::internal)? {
+        let entry = entry.map_err(ApiError::internal)?;
+        let kind = entry.file_type().map_err(ApiError::internal)?;
+        if kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if kind.is_dir() {
+            collect_dataset_hashes(&path, hashes)?;
+        } else if kind.is_file()
+            && matches!(
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "png" | "jpg" | "jpeg" | "bmp"
+            )
+        {
+            if let Ok(bytes) = fs::read(&path) {
+                hashes.insert(format!("{:x}", Sha256::digest(bytes)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cluster all images in the unlabeled inbox using a bounded CPU-friendly baseline.
+pub async fn cluster_inbox(
+    State(state): State<AppState>,
+    Json(payload): Json<ClusterImagesRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let _guard = ImageJobGuard::acquire(&state)?;
+    let mut paths = Vec::new();
+    collect_inbox_images(&state.root.join(UPLOADS_REL), &mut paths)?;
+    paths.sort();
+    if paths.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Image inbox is empty; upload images before clustering",
+        ));
+    }
+    if paths.len() > 5_000 {
+        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "Image inbox exceeds the 5000-image clustering batch limit; split it into smaller collections"));
+    }
+    let feature_size = payload.feature_size.unwrap_or(16);
+    let limits = upload_limits();
+    let workspace_root = state.root.clone();
+    let mut report = tokio::task::spawn_blocking(move || {
+        cluster_images(&paths, payload.clusters, limits, feature_size)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("image clustering task failed: {error}")))?
+    .map_err(ApiError::bad_request)?;
+    for assignment in &mut report.assignments {
+        if let Ok(relative) = Path::new(&assignment.path).strip_prefix(&workspace_root) {
+            assignment.path = relative.to_string_lossy().replace('\\', "/");
+        }
+    }
+    for group in &mut report.clusters {
+        if let Ok(relative) = Path::new(&group.representative).strip_prefix(&workspace_root) {
+            group.representative = relative.to_string_lossy().replace('\\', "/");
+        }
+        for member in &mut group.members {
+            if let Ok(relative) = Path::new(member).strip_prefix(&workspace_root) {
+                *member = relative.to_string_lossy().replace('\\', "/");
+            }
+        }
+    }
+    let report_value = serde_json::to_value(&report).map_err(ApiError::internal)?;
+    let report_path = state.root.join(CLUSTER_REPORT_REL);
+    if let Some(parent) = report_path.parent() {
+        fs::create_dir_all(parent).map_err(ApiError::internal)?;
+    }
+    fs::write(
+        &report_path,
+        serde_json::to_vec_pretty(&report_value).map_err(ApiError::internal)?,
+    )
+    .map_err(ApiError::internal)?;
+    Ok(Json(
+        json!({ "report_path": CLUSTER_REPORT_REL, "report": report_value }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PredictInboxRequest {
+    pub top_k: Option<usize>,
+}
+
+/// Automatically label only high-margin predictions from a checkpoint that has
+/// demonstrated minimum validation quality. Ambiguous images remain quarantined.
+pub async fn predict_inbox(
+    State(state): State<AppState>,
+    Json(payload): Json<PredictInboxRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let _guard = ImageJobGuard::acquire(&state)?;
+    let checkpoint_path = state.root.join(CLASSIFIER_CHECKPOINT_REL);
+    if !checkpoint_path.is_file() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Image classifier checkpoint not found; train the classifier first",
+        ));
+    }
+    let top_k = payload.top_k.unwrap_or(8);
+    if top_k == 0 || top_k > 64 {
+        return Err(ApiError::bad_request("top_k must be between 1 and 64"));
+    }
+    let mut paths = Vec::new();
+    collect_inbox_images(&state.root.join(UPLOADS_REL), &mut paths)?;
+    paths.sort();
+    if paths.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Image inbox is empty; upload images before batch classification",
+        ));
+    }
+    if paths.len() > MAX_IMAGE_CLASSIFICATION_BATCH {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("Image classification batch exceeds the {MAX_IMAGE_CLASSIFICATION_BATCH}-image limit"),
+        ));
+    }
+    let checkpoint =
+        ImageClassifierCheckpoint::load(&checkpoint_path).map_err(ApiError::internal)?;
+    let validation_accuracy = checkpoint.metadata.best_val_accuracy;
+    let validation_count = checkpoint.metadata.val_count;
+    let quality_gate = validation_accuracy >= 0.85 && validation_count >= 5;
+    let root = state.root.clone();
+    let limits = upload_limits();
+    let (items, success_count, failure_count, auto_labeled_count, quarantined_count, duplicate_count) = tokio::task::spawn_blocking(move || {
+        let dataset_dir = root.join(DATASET_REL);
+        let mut known_hashes = read_uploads(&dataset_dir)
+            .as_array().into_iter().flatten()
+            .filter_map(|entry| entry["sha256"].as_str().map(str::to_string))
+            .collect::<BTreeSet<_>>();
+        let _ = collect_dataset_hashes(&dataset_dir, &mut known_hashes);
+        let mut items = Vec::with_capacity(paths.len());
+        let mut successes = 0usize;
+        let mut auto_labeled = 0usize;
+        let mut quarantined = 0usize;
+        let mut duplicates = 0usize;
+        for path in paths {
+            let relative = path
+                .strip_prefix(&root)
+                .map(|value| value.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| "data/raw/images/uploads/unknown".to_string());
+            let item = match classify_image(&checkpoint, &path, limits) {
+                Ok(mut prediction) => {
+                    prediction.path = Some(relative.clone());
+                    prediction
+                        .probabilities
+                        .sort_by(|a, b| b.probability.total_cmp(&a.probability));
+                    successes += 1;
+                    let first = prediction.probabilities.first();
+                    let second = prediction.probabilities.get(1);
+                    let confidence = first.map(|value| value.probability).unwrap_or(0.0);
+                    let margin = confidence - second.map(|value| value.probability).unwrap_or(0.0);
+                    let predicted_label = first.map(|value| value.class.clone()).unwrap_or_default();
+                    prediction.probabilities.truncate(top_k);
+                    let source_bytes = fs::read(&path);
+                    let sha256 = source_bytes.as_ref().ok().map(|bytes| format!("{:x}", Sha256::digest(bytes)));
+                    let mut decision = "quarantined";
+                    let mut reason = if !quality_gate {
+                        "model_quality_gate_failed"
+                    } else if confidence < 0.90 {
+                        "confidence_below_threshold"
+                    } else if margin < 0.30 {
+                        "top_two_classes_too_close"
+                    } else {
+                        "eligible_for_auto_label"
+                    };
+                    let mut dataset_path = None;
+                    if quality_gate && confidence >= 0.90 && margin >= 0.30 {
+                        match source_bytes {
+                            Ok(bytes) => {
+                                let hash = format!("{:x}", Sha256::digest(&bytes));
+                                if known_hashes.contains(&hash) {
+                                    decision = "duplicate";
+                                    reason = "sha256_already_in_dataset";
+                                    duplicates += 1;
+                                } else if let Ok(class) = validate_dataset_class(&predicted_label) {
+                                    let filename = path.file_name().and_then(|name| name.to_str()).unwrap_or("auto-labeled.png");
+                                    match store_image_upload(&dataset_dir.join(&class), filename, &bytes, limits) {
+                                        Ok(stored) => {
+                                            let relative_dataset = format!("{class}/{}", stored.file);
+                                            let now = hana::data::versioning::unix_timestamp();
+                                            let entry = json!({
+                                                "class": class, "file": stored.file, "path": relative_dataset,
+                                                "workspace_path": format!("{DATASET_REL}/{relative_dataset}"),
+                                                "original_filename": filename, "sha256": stored.sha256,
+                                                "bytes": bytes.len(), "width": stored.width, "height": stored.height,
+                                                "uploaded_at": now,
+                                                "labeling": {"method":"automatic_high_confidence", "model":"image_mlp_classifier", "model_validation_accuracy": validation_accuracy, "confidence": confidence, "top_two_margin": margin, "source": relative, "created_at": now}
+                                            });
+                                            match record_dataset_upload(&dataset_dir, &entry) {
+                                                Ok(_) => {
+                                                    known_hashes.insert(hash);
+                                                    dataset_path = Some(format!("{DATASET_REL}/{relative_dataset}"));
+                                                    decision = "auto_labeled";
+                                                    reason = "passed_quality_confidence_margin_and_dedup_gates";
+                                                    auto_labeled += 1;
+                                                }
+                                                Err(_) => {
+                                                    let _ = fs::remove_file(dataset_dir.join(&class).join(&stored.file));
+                                                    decision = "quarantined";
+                                                    reason = "dataset_manifest_write_failed";
+                                                    quarantined += 1;
+                                                }
+                                            }
+                                        }
+                                        Err(_) => { decision = "quarantined"; reason = "dataset_copy_failed"; quarantined += 1; }
+                                    }
+                                } else {
+                                    reason = "predicted_class_name_is_not_safe";
+                                    quarantined += 1;
+                                }
+                            }
+                            Err(_) => { reason = "source_image_read_failed"; quarantined += 1; }
+                        }
+                    } else {
+                        quarantined += 1;
+                    }
+                    json!({"path": relative, "status": "predicted", "prediction": prediction,
+                        "label_status": decision, "decision_reason": reason,
+                        "confidence": confidence, "top_two_margin": margin,
+                        "sha256": sha256, "dataset_path": dataset_path})
+                }
+                Err(error) => {
+                    quarantined += 1;
+                    json!({"path": relative, "status": "error", "error": format!("{error:#}"),
+                    "label_status": "quarantined", "decision_reason": "image_decode_or_inference_failed"})
+                }
+            };
+            items.push(item);
+        }
+        let failures = items.len().saturating_sub(successes);
+        (items, successes, failures, auto_labeled, quarantined, duplicates)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("image batch prediction task failed: {error}")))?;
+
+    // Version each report instead of overwriting a previous batch's evidence.
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(ApiError::internal)?
+        .as_millis();
+    let sequence = CLASSIFIER_BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let run_id = format!("{timestamp}{}{sequence:04}", std::process::id());
+    let report = json!({
+        "run_id": run_id,
+        "model_type": "image_mlp_classifier",
+        "model_checkpoint": CLASSIFIER_CHECKPOINT_REL,
+        "image_count": items.len(),
+        "success_count": success_count,
+        "failure_count": failure_count,
+        "label_status": "automatically_triaged",
+        "auto_labeled_count": auto_labeled_count,
+        "quarantined_count": quarantined_count,
+        "duplicate_count": duplicate_count,
+        "model_quality_gate": {"passed": quality_gate, "validation_accuracy": validation_accuracy, "validation_count": validation_count, "minimum_validation_accuracy": 0.85, "minimum_validation_count": 5},
+        "decision_policy": {"minimum_softmax_score": 0.90, "minimum_top_two_margin": 0.30, "deduplication": "SHA-256", "low_confidence_action": "quarantine", "note": "Softmax scores are uncalibrated. These conservative gates reduce risk but do not guarantee semantic correctness."},
+        "items": items,
+    });
+    let report_path = state
+        .root
+        .join(CLASSIFIER_BATCH_DIR_REL)
+        .join(format!("{run_id}.json"));
+    if let Some(parent) = report_path.parent() {
+        fs::create_dir_all(parent).map_err(ApiError::internal)?;
+    }
+    fs::write(
+        &report_path,
+        serde_json::to_vec_pretty(&report).map_err(ApiError::internal)?,
+    )
+    .map_err(ApiError::internal)?;
+    Ok(Json(
+        json!({"report_path": format!("{CLASSIFIER_BATCH_DIR_REL}/{run_id}.json"), "report": report}),
+    ))
 }
 
 /// `POST /api/images/classifier/predict-upload?filename=<name>&top_k=<k>` — classify

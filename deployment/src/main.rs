@@ -5,7 +5,9 @@ use hana_api::{build_router, AppState};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("[Hana startup] Reading configuration and loading model...");
     let state = AppState::from_env();
+    eprintln!("[Hana startup] Application state initialized.");
     if !state.model_loaded() {
         eprintln!(
             "Warning: model checkpoint not loaded: {}",
@@ -19,6 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address: SocketAddr = env::var("BIND_ADDR")
         .unwrap_or_else(|_| "0.0.0.0:8000".to_string())
         .parse()?;
+    eprintln!("[Hana startup] Binding HTTP listener at {address}...");
     let listener = tokio::net::TcpListener::bind(address).await?;
     println!("Listening on http://{address}");
     println!("Dashboard: http://{address}/");

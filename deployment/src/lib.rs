@@ -55,8 +55,10 @@ use unicode_normalization::UnicodeNormalization;
 
 pub mod auto_tune;
 mod cluster;
+mod comfyui;
 mod corpus;
 mod image_lab;
+mod mobileclip;
 mod rag;
 
 const MAX_ROWS: usize = 256;
@@ -675,6 +677,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/datasets/upload",
             post(upload_dataset).layer(DefaultBodyLimit::max(MAX_DATASET_UPLOAD_BYTES)),
         )
+        .route(
+            "/api/datasets/{dataset_id}/repair-report",
+            get(get_dataset_repair_report),
+        )
         .route("/api/datasets/quality", get(api_quality))
         .route("/api/models", get(api_models))
         .route(
@@ -736,11 +742,42 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/evaluation", get(api_evaluation))
         .route("/api/evaluation/run", post(run_dataset_evaluation))
         .route("/api/images", get(image_lab::status))
+        .route("/api/images/comfyui/status", get(comfyui::status))
+        .route(
+            "/api/images/comfyui/generate",
+            post(comfyui::generate).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
+        .route(
+            "/api/images/comfyui/jobs/{prompt_id}",
+            get(comfyui::job_status),
+        )
+        .route(
+            "/api/images/comfyui/output/{file}",
+            get(comfyui::output_file),
+        )
+        .route("/api/images/mobileclip/status", get(mobileclip::status))
+        .route(
+            "/api/images/mobileclip/cluster",
+            post(mobileclip::cluster).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route(
             "/api/images/dataset",
             post(image_lab::make_dataset).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/images/dataset/file", get(image_lab::dataset_file))
+        .route(
+            "/api/images/inbox/upload",
+            post(image_lab::upload_inbox_image)
+                .layer(DefaultBodyLimit::max(image_lab::MAX_IMAGE_UPLOAD_BYTES)),
+        )
+        .route(
+            "/api/images/cluster",
+            post(image_lab::cluster_inbox).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/images/classifier/predict-batch",
+            post(image_lab::predict_inbox).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route(
             "/api/images/dataset/upload",
             post(image_lab::upload_dataset_image)
@@ -1540,7 +1577,14 @@ async fn upload_dataset(
     let prepared = tokio::task::spawn_blocking(move || prepare_data(&config, &root))
         .await
         .map_err(ApiError::internal)?
-        .map_err(|error| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()))?;
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "{error} (dataset_id: {dataset_id}; diagnostics: /api/datasets/{dataset_id}/repair-report when a report was written)"
+                ),
+            )
+        })?;
 
     let source_metadata = json!({
         "dataset_id": dataset_id.clone(),
@@ -1572,9 +1616,59 @@ async fn upload_dataset(
             "diagnostics_preview": prepared.repair_report.diagnostics.iter().take(100).collect::<Vec<_>>(),
             "report_file": prepared.processed_dir.join("data_repair_report.json").display().to_string(),
             "manifest_file": prepared.processed_dir.join("repair_manifest.json").display().to_string(),
-            "cleaned_dataset_file": prepared.processed_dir.join("cleaned_dataset.csv").display().to_string()
+            "cleaned_dataset_file": prepared.processed_dir.join("cleaned_dataset.csv").display().to_string(),
+            "report_url": format!("/api/datasets/{dataset_id}/repair-report")
         },
         "training_ready": true,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct RepairReportQuery {
+    #[serde(default = "default_repair_report_limit")]
+    limit: usize,
+    #[serde(default)]
+    offset: usize,
+}
+
+fn default_repair_report_limit() -> usize {
+    100
+}
+
+async fn get_dataset_repair_report(
+    State(state): State<AppState>,
+    AxumPath(dataset_id): AxumPath<String>,
+    Query(query): Query<RepairReportQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if query.limit == 0 || query.limit > 500 {
+        return Err(ApiError::bad_request("limit must be between 1 and 500"));
+    }
+    let workspace = dataset_workspace(&state.root, &dataset_id)?;
+    let report_path = workspace.join("processed").join("data_repair_report.json");
+    let report = read_json_opt(&report_path)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Repair report not found"))?;
+    let diagnostics = report["diagnostics"]
+        .as_array()
+        .ok_or_else(|| ApiError::internal("Repair report has an invalid diagnostics field"))?;
+    let total = diagnostics.len();
+    let items = diagnostics
+        .iter()
+        .skip(query.offset)
+        .take(query.limit)
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(Json(json!({
+        "dataset_id": dataset_id,
+        "total_records": report["total_records"],
+        "affected_records": report["affected_records"],
+        "findings_count": report["findings_count"],
+        "applied_count": report["applied_count"],
+        "review_count": report["review_count"],
+        "offset": query.offset,
+        "limit": query.limit,
+        "returned": items.len(),
+        "has_more": query.offset.saturating_add(items.len()) < total,
+        "diagnostics": items
     })))
 }
 
@@ -1622,10 +1716,30 @@ async fn run_dataset_training(
             "request_id must contain 8..96 letters, digits, '-' or '_'",
         ));
     }
+    let request_signature = json!({
+        "dataset_id": payload.dataset_id.clone(),
+        "auto": payload.auto,
+        "model_kind": payload.model_kind.clone(),
+        "model_name": payload.model_name.clone(),
+        "epochs": payload.epochs,
+        "learning_rate": payload.learning_rate,
+        "batch_size": payload.batch_size,
+        "seed": payload.seed
+    });
+    let request_fingerprint = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&request_signature).map_err(ApiError::internal)?)
+    );
     let jobs_dir = root.join("data").join("training").join("jobs");
     fs::create_dir_all(&jobs_dir).map_err(ApiError::internal)?;
     let job_path = jobs_dir.join(format!("{request_id}.json"));
     if let Some(existing) = read_json_opt(&job_path) {
+        if existing["request_fingerprint"].as_str() != Some(request_fingerprint.as_str()) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "request_id was already used with a different dataset or training configuration",
+            ));
+        }
         match existing["status"].as_str().unwrap_or_default() {
             "succeeded" => {
                 if let Some(result) = existing.get("result") {
@@ -1737,6 +1851,8 @@ async fn run_dataset_training(
     let started_at = unix_timestamp();
     let mut job = json!({
         "request_id": request_id,
+        "request_fingerprint": request_fingerprint,
+        "request_signature": request_signature,
         "dataset_id": payload.dataset_id,
         "status": "running",
         "stage": "training",
@@ -1763,7 +1879,7 @@ async fn run_dataset_training(
         Ok(Err(error)) => {
             job["status"] = json!("failed");
             job["stage"] = json!("training");
-            job["failure_classification"] = json!("training_execution_unclassified");
+            job["failure_classification"] = json!(classify_training_failure(&error.to_string()));
             job["error"] = json!(error.to_string());
             job["updated_at"] = json!(unix_timestamp());
             let _ = save_json_atomically(&job_path, &job);
@@ -1783,71 +1899,85 @@ async fn run_dataset_training(
         }
     };
 
-    let registered = if let Some(name) = payload
-        .model_name
-        .as_deref()
-        .filter(|name| !name.trim().is_empty())
-    {
-        Some(
-            state
-                .registry()
-                .register_file(
-                    name,
-                    &output.checkpoint_path,
-                    Some(manifest["version"].as_str().unwrap_or("").to_string()),
-                )
-                .map_err(registry_error)?,
-        )
-    } else {
-        None
-    };
-    let experiment_id = format!(
-        "run-{}-{}",
-        unix_timestamp(),
-        NEXT_EXPERIMENT_ID.fetch_add(1, Ordering::Relaxed)
-    );
-    let experiment_path = root
-        .join("reports")
-        .join("metrics")
-        .join(format!("{experiment_id}.json"));
-    if let Some(parent) = experiment_path.parent() {
-        fs::create_dir_all(parent).map_err(ApiError::internal)?;
-    }
-    let experiment = json!({
-        "experiment_id": experiment_id,
-        "dataset_id": payload.dataset_id,
-        "dataset_version": manifest["version"],
-        "model_type": output.report.model_type,
-        "checkpoint": output.checkpoint_path.display().to_string(),
-        "created_at": unix_timestamp(),
-        "status": "trained",
-        "training": output.report,
-        "auto_config": auto_report.as_ref().map(auto_tune::AutoReport::to_value),
-        "evaluation": null,
-    });
-    fs::write(
-        &experiment_path,
-        serde_json::to_vec_pretty(&experiment).map_err(ApiError::internal)?,
-    )
-    .map_err(ApiError::internal)?;
-    let workspace_run_path = workspace.join("latest_run.json");
-    fs::write(
-        workspace_run_path,
-        serde_json::to_vec_pretty(&json!({ "experiment_id": experiment_id, "report_file": experiment_path.display().to_string() }))
-            .map_err(ApiError::internal)?,
-    )
-    .map_err(ApiError::internal)?;
-    let response = auto_tune::attach_auto_report(
-        json!({
-            "dataset_id": payload.dataset_id,
+    let finalize_result = (|| -> Result<Value, ApiError> {
+        let registered = if let Some(name) = payload
+            .model_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+        {
+            Some(
+                state
+                    .registry()
+                    .register_file(
+                        name,
+                        &output.checkpoint_path,
+                        Some(manifest["version"].as_str().unwrap_or("").to_string()),
+                    )
+                    .map_err(registry_error)?,
+            )
+        } else {
+            None
+        };
+        let experiment_id = format!(
+            "run-{}-{}",
+            unix_timestamp(),
+            NEXT_EXPERIMENT_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let experiment_path = root
+            .join("reports")
+            .join("metrics")
+            .join(format!("{experiment_id}.json"));
+        if let Some(parent) = experiment_path.parent() {
+            fs::create_dir_all(parent).map_err(ApiError::internal)?;
+        }
+        let experiment = json!({
             "experiment_id": experiment_id,
-            "report": output.report,
+            "dataset_id": payload.dataset_id,
+            "dataset_version": manifest["version"],
+            "model_type": output.report.model_type,
             "checkpoint": output.checkpoint_path.display().to_string(),
-            "registered": registered,
-            "served": false,
-        }),
-        auto_report,
-    );
+            "created_at": unix_timestamp(),
+            "status": "trained",
+            "training": output.report,
+            "auto_config": auto_report.as_ref().map(auto_tune::AutoReport::to_value),
+            "evaluation": null,
+        });
+        fs::write(
+            &experiment_path,
+            serde_json::to_vec_pretty(&experiment).map_err(ApiError::internal)?,
+        )
+        .map_err(ApiError::internal)?;
+        let workspace_run_path = workspace.join("latest_run.json");
+        fs::write(
+            workspace_run_path,
+            serde_json::to_vec_pretty(&json!({ "experiment_id": experiment_id, "report_file": experiment_path.display().to_string() }))
+                .map_err(ApiError::internal)?,
+        )
+        .map_err(ApiError::internal)?;
+        Ok(auto_tune::attach_auto_report(
+            json!({
+                "dataset_id": payload.dataset_id,
+                "experiment_id": experiment_id,
+                "report": output.report,
+                "checkpoint": output.checkpoint_path.display().to_string(),
+                "registered": registered,
+                "served": false,
+            }),
+            auto_report,
+        ))
+    })();
+    let response = match finalize_result {
+        Ok(response) => response,
+        Err(error) => {
+            job["status"] = json!("failed");
+            job["stage"] = json!("finalization");
+            job["failure_classification"] = json!("artifact_or_registry_failure");
+            job["error"] = json!(error.to_string());
+            job["updated_at"] = json!(unix_timestamp());
+            let _ = save_json_atomically(&job_path, &job);
+            return Err(error);
+        }
+    };
     job["status"] = json!("succeeded");
     job["stage"] = json!("completed");
     job["updated_at"] = json!(unix_timestamp());
@@ -2138,10 +2268,42 @@ async fn api_training_status(State(state): State<AppState>) -> Json<Value> {
         "last_failure": last_failure,
         "recovery_policy": {
             "automatic_retry": false,
-            "retry_count": "0 for synchronous tabular training; retry is not automatic because execution is not checkpoint-resumable",
-            "resume_supported": false
+            "retry_count": "0 for synchronous tabular training; internal failures are not retried without a typed transient error and checkpoint-safe restart",
+            "resume_supported": false,
+            "http_retry": { "statuses": [429, 503], "max_attempts": 2, "backoff_ms": 2000 },
+            "training_retry": { "enabled": false, "reason": "Tabular trainer has no verified checkpoint-resume contract." }
         }
     }))
+}
+
+fn classify_training_failure(message: &str) -> &'static str {
+    let normalized = message.to_ascii_lowercase();
+    if normalized.contains("out of memory")
+        || normalized.contains("memory allocation")
+        || normalized.contains("allocation failed")
+    {
+        "resource_exhaustion"
+    } else if normalized.contains("no space left") || normalized.contains("disk full") {
+        "storage_exhaustion"
+    } else if normalized.contains("permission denied") || normalized.contains("access is denied") {
+        "filesystem_permission"
+    } else if normalized.contains("temporarily unavailable")
+        || normalized.contains("resource busy")
+        || normalized.contains("timed out")
+        || normalized.contains("sharing violation")
+    {
+        "transient_io"
+    } else if normalized.contains("invalid")
+        || normalized.starts_with("expected ")
+        || normalized.contains(" expected ")
+        || normalized.contains("must be")
+        || normalized.contains("not found")
+        || normalized.contains("missing")
+    {
+        "invalid_data_or_configuration"
+    } else {
+        "training_execution_unclassified"
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -6504,4 +6666,29 @@ fn is_safe_relative(path: &Path) -> bool {
                 | std::path::Component::ParentDir
         )
     })
+}
+
+#[cfg(test)]
+mod training_recovery_tests {
+    use super::classify_training_failure;
+
+    #[test]
+    fn training_failures_are_classified_without_retrying_unknown_errors() {
+        assert_eq!(
+            classify_training_failure("No space left on device"),
+            "storage_exhaustion"
+        );
+        assert_eq!(
+            classify_training_failure("temporarily unavailable"),
+            "transient_io"
+        );
+        assert_eq!(
+            classify_training_failure("invalid feature dimensions"),
+            "invalid_data_or_configuration"
+        );
+        assert_eq!(
+            classify_training_failure("unexpected native failure"),
+            "training_execution_unclassified"
+        );
+    }
 }

@@ -24,6 +24,9 @@ pub enum DataFormat {
 pub struct RawTable {
     pub headers: Vec<String>,
     pub rows: Vec<Vec<Option<f64>>>,
+    /// Starting physical source line for each CSV record (header is line 1).
+    /// `None` for formats without meaningful source line numbers.
+    pub source_lines: Option<Vec<usize>>,
 }
 
 impl RawTable {
@@ -77,18 +80,15 @@ fn parse_cell(raw: &str, row_number: usize, column: &str) -> Result<Option<f64>>
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.eq_ignore_ascii_case("nan")
-        || trimmed.eq_ignore_ascii_case("na")
-        || trimmed.eq_ignore_ascii_case("null")
-    {
+    if trimmed.eq_ignore_ascii_case("na") || trimmed.eq_ignore_ascii_case("null") {
         return Ok(None);
     }
     let value: f64 = trimmed.parse().map_err(|_| {
         anyhow!("Row {row_number}: column '{column}' must be numeric, got '{trimmed}'")
     })?;
-    if !value.is_finite() {
-        bail!("Row {row_number}: column '{column}' contains NaN or inf");
-    }
+    // Preserve IEEE non-finite values so the quality engine can report the
+    // exact record/column instead of collapsing them into missing values.
+    let _ = (row_number, column);
     Ok(Some(value))
 }
 
@@ -107,9 +107,16 @@ fn load_csv(path: &Path) -> Result<RawTable> {
         bail!("CSV has no columns: {}", path.display());
     }
     let mut rows = Vec::new();
+    let mut source_lines = Vec::new();
     for (row_index, record) in reader.records().enumerate() {
         let row_number = row_index + 2;
         let record = record.with_context(|| format!("Failed to read CSV row {row_number}"))?;
+        source_lines.push(
+            record
+                .position()
+                .map(|position| position.line() as usize)
+                .unwrap_or(row_number),
+        );
         let mut values = Vec::with_capacity(headers.len());
         for (col, header) in headers.iter().enumerate() {
             let raw = record.get(col).unwrap_or("");
@@ -117,7 +124,11 @@ fn load_csv(path: &Path) -> Result<RawTable> {
         }
         rows.push(values);
     }
-    Ok(RawTable { headers, rows })
+    Ok(RawTable {
+        headers,
+        rows,
+        source_lines: Some(source_lines),
+    })
 }
 
 fn json_cell(value: &Value, row_number: usize, column: &str) -> Result<Option<f64>> {
@@ -171,7 +182,11 @@ fn load_json(path: &Path) -> Result<RawTable> {
                 }
                 rows.push(values);
             }
-            Ok(RawTable { headers, rows })
+            Ok(RawTable {
+                headers,
+                rows,
+                source_lines: None,
+            })
         }
         // Row-oriented: [{"f0": 1.0, "target": 0}, ...]
         Value::Array(items) => {
@@ -201,7 +216,11 @@ fn load_json(path: &Path) -> Result<RawTable> {
                 }
                 rows.push(values);
             }
-            Ok(RawTable { headers, rows })
+            Ok(RawTable {
+                headers,
+                rows,
+                source_lines: None,
+            })
         }
         _ => bail!("JSON data must be an array of records or an object of column arrays"),
     }
@@ -272,7 +291,11 @@ fn load_parquet(path: &Path) -> Result<RawTable> {
             rows.push(values);
         }
     }
-    Ok(RawTable { headers, rows })
+    Ok(RawTable {
+        headers,
+        rows,
+        source_lines: None,
+    })
 }
 
 /// Write a numeric table (all columns as nullable Float64) to Parquet. Used by tests and dataset tooling.
@@ -378,5 +401,24 @@ mod tests {
         std::fs::write(&path, "f0\nnot-a-number\n").unwrap();
         let error = load_table(&path, DataFormat::Csv).unwrap_err();
         assert!(error.to_string().contains("must be numeric"), "{error}");
+    }
+
+    #[test]
+    fn csv_non_finite_values_are_preserved_for_row_level_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("non-finite.csv");
+        std::fs::write(&path, "f0,target\nNaN,0\ninf,1\n").unwrap();
+        let table = load_table(&path, DataFormat::Csv).unwrap();
+        assert!(table.rows[0][0].unwrap().is_nan());
+        assert_eq!(table.rows[1][0], Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn csv_source_line_tracks_multiline_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multiline.csv");
+        std::fs::write(&path, "f0,target\n\"1\n\",0\n2,1\n").unwrap();
+        let table = load_table(&path, DataFormat::Csv).unwrap();
+        assert_eq!(table.source_lines, Some(vec![2, 4]));
     }
 }

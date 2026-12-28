@@ -1,5 +1,5 @@
 //! From-scratch image classifier: a one-hidden-layer ReLU MLP over downsampled
-//! grayscale pixels, trained with mini-batch Adam and validated per epoch.
+//! RGB or legacy grayscale pixels, trained with mini-batch Adam.
 
 use std::path::Path;
 
@@ -13,13 +13,15 @@ use crate::utils::io::{read_json, write_json};
 use crate::utils::{round6, sample_standard_normal};
 
 use super::dataset::ImageDataset;
-use super::decode::decode_grayscale_features;
+use super::decode::{decode_grayscale_features, decode_rgb_features};
 use super::inspect::ImageLimits;
 use super::optim::{AdamConfig, AdamSlot};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageClassifier {
     pub image_size: usize,
+    #[serde(default = "default_input_channels")]
+    pub input_channels: usize,
     pub classes: Vec<String>,
     pub hidden_size: usize,
     /// Row-major `[hidden][input]` weights.
@@ -49,7 +51,20 @@ impl ImageClassifier {
         if hidden_size == 0 || hidden_size > 512 {
             bail!("hidden_size must be between 1 and 512");
         }
-        let input = image_size * image_size;
+        Self::new_with_channels(image_size, 1, classes, hidden_size, seed)
+    }
+
+    pub fn new_with_channels(
+        image_size: usize,
+        input_channels: usize,
+        classes: Vec<String>,
+        hidden_size: usize,
+        seed: u64,
+    ) -> Result<Self> {
+        if !matches!(input_channels, 1 | 3) {
+            bail!("input_channels must be 1 (grayscale) or 3 (RGB)");
+        }
+        let input = image_size * image_size * input_channels;
         let mut rng = StdRng::seed_from_u64(seed);
         let w1_scale = (2.0 / input as f64).sqrt();
         let w2_scale = (1.0 / hidden_size as f64).sqrt();
@@ -64,6 +79,7 @@ impl ImageClassifier {
         let class_count = classes.len();
         Ok(Self {
             image_size,
+            input_channels,
             classes,
             hidden_size,
             w1,
@@ -74,7 +90,7 @@ impl ImageClassifier {
     }
 
     pub fn n_pixels(&self) -> usize {
-        self.image_size * self.image_size
+        self.image_size * self.image_size * self.input_channels
     }
 
     pub fn n_classes(&self) -> usize {
@@ -84,6 +100,9 @@ impl ImageClassifier {
     pub fn validate(&self) -> Result<()> {
         if !(8..=64).contains(&self.image_size) {
             bail!("classifier image_size is out of range");
+        }
+        if !matches!(self.input_channels, 1 | 3) {
+            bail!("classifier input_channels must be 1 or 3");
         }
         if self.classes.len() < 2 || self.classes.len() > 256 {
             bail!("classifier class count is out of range");
@@ -255,6 +274,8 @@ pub struct ImageEpochMetrics {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageClassifierMetadata {
     pub image_size: usize,
+    #[serde(default = "default_input_channels")]
+    pub input_channels: usize,
     pub classes: Vec<String>,
     pub hidden_size: usize,
     pub train_count: usize,
@@ -308,6 +329,7 @@ impl ImageClassifierCheckpoint {
         }
         self.model.validate()?;
         if self.metadata.image_size != self.model.image_size
+            || self.metadata.input_channels != self.model.input_channels
             || self.metadata.hidden_size != self.model.hidden_size
             || self.metadata.classes != self.model.classes
             || self.metadata.classes.len() < 2
@@ -345,8 +367,9 @@ pub fn train_image_classifier(
     if dataset.train_count() == 0 || dataset.val_count() == 0 {
         bail!("image dataset has an empty train or validation split");
     }
-    let mut model = ImageClassifier::new(
+    let mut model = ImageClassifier::new_with_channels(
         dataset.image_size,
+        dataset.channels,
         dataset.classes.clone(),
         config.hidden_size,
         config.seed,
@@ -456,6 +479,7 @@ pub fn train_image_classifier(
 
     let metadata = ImageClassifierMetadata {
         image_size: dataset.image_size,
+        input_channels: dataset.channels,
         classes: dataset.classes.clone(),
         hidden_size: config.hidden_size,
         train_count: dataset.train_count(),
@@ -483,7 +507,8 @@ pub fn train_image_classifier(
         metadata,
         model_type: "image_mlp_classifier".to_string(),
         architecture: format!(
-            "grayscale {}x{} ({} inputs) -> dense {} ReLU -> softmax {}",
+            "{} {}x{} ({} inputs) -> dense {} ReLU -> softmax {}",
+            if dataset.channels == 3 { "RGB" } else { "grayscale" },
             dataset.image_size,
             dataset.image_size,
             dataset.n_pixels(),
@@ -493,7 +518,7 @@ pub fn train_image_classifier(
         dataset: dataset.summary_json(),
         history,
         limitations: vec![
-            "Tiny supervised classifier over downsampled grayscale pixels; not a CNN or pretrained vision model."
+            "Small supervised MLP over downsampled RGB/grayscale pixels; not a CNN or pretrained vision model."
                 .to_string(),
             "Reports validation accuracy on a small seeded split; use a held-out real dataset before trusting quality."
                 .to_string(),
@@ -551,8 +576,16 @@ pub fn classify_image(
     limits: ImageLimits,
 ) -> Result<ImageClassification> {
     checkpoint.validate()?;
-    let pixels = decode_grayscale_features(path, limits, checkpoint.model.image_size)?;
+    let pixels = if checkpoint.model.input_channels == 3 {
+        decode_rgb_features(path, limits, checkpoint.model.image_size)?
+    } else {
+        decode_grayscale_features(path, limits, checkpoint.model.image_size)?
+    };
     classify_pixels(checkpoint, &pixels, Some(path.display().to_string()))
+}
+
+fn default_input_channels() -> usize {
+    1
 }
 
 #[cfg(test)]
@@ -567,5 +600,16 @@ mod tests {
         broken.w1.pop();
         assert!(broken.validate().is_err());
         assert!(ImageClassifier::new(8, vec!["only".into()], 4, 1).is_err());
+    }
+
+    #[test]
+    fn rgb_classifier_uses_three_input_planes() {
+        let model =
+            ImageClassifier::new_with_channels(8, 3, vec!["red".into(), "blue".into()], 4, 7)
+                .unwrap();
+        assert_eq!(model.n_pixels(), 8 * 8 * 3);
+        model.validate().unwrap();
+        assert!(model.predict_proba(&vec![0.5; 8 * 8]).is_err());
+        assert!(model.predict_proba(&vec![0.5; 8 * 8 * 3]).is_ok());
     }
 }

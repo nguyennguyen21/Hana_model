@@ -4,9 +4,10 @@
 //! Scope is intentionally honest: this module never downloads pretrained
 //! vision weights and does not claim photo-realistic generation. The preflight
 //! checks signatures/dimensions; `decode` adds bounded PNG/JPEG/BMP pixel
-//! decoding; training and sampling operate on small grayscale images.
+//! decoding; classifier training preserves RGB while the small VAE remains grayscale.
 
 mod classifier;
+mod clustering;
 mod dataset;
 mod decode;
 mod generate;
@@ -20,8 +21,11 @@ pub use classifier::{
     ImageClassifier, ImageClassifierCheckpoint, ImageClassifierConfig, ImageClassifierMetadata,
     ImageEpochMetrics, ImageTrainingReport,
 };
-pub use dataset::{discover_image_classes, load_image_dataset, ImageDataset, ImageRecord};
-pub use decode::{decode_grayscale_features, decode_image, DecodedImage};
+pub use clustering::{cluster_images, ImageCluster, ImageClusterAssignment, ImageClusteringReport};
+pub use dataset::{
+    discover_image_classes, load_image_dataset, load_image_dataset_rgb, ImageDataset, ImageRecord,
+};
+pub use decode::{decode_grayscale_features, decode_image, decode_rgb_features, DecodedImage};
 pub use generate::{
     generate_images, save_grayscale_png, GeneratedImageFile, GenerationManifest, SavedPng,
     VaeGenerateConfig,
