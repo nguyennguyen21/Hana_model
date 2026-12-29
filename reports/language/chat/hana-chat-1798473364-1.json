@@ -1,0 +1,126 @@
+{
+  "auto_config": {
+    "computed": {
+      "epochs": 5,
+      "learning_rate": 0.0003,
+      "seed": 42
+    },
+    "enabled": true,
+    "hardware": {
+      "accelerator": "cpu",
+      "arch": "x86_64",
+      "available_memory_mb": 2144,
+      "containerized": false,
+      "cpu_limit_cores": null,
+      "cpu_model": "AMD64 Family 25 Model 117 Stepping 2, AuthenticAMD",
+      "gpu_available": true,
+      "gpu_backend_supported": false,
+      "gpu_devices": [
+        {
+          "detection_source": "nvidia-smi",
+          "memory_total_mb": 6141,
+          "name": "NVIDIA GeForce RTX 4050 Laptop GPU",
+          "vendor": "nvidia"
+        }
+      ],
+      "gpu_memory_budget_mb": 3070,
+      "gpu_memory_total_mb": 6141,
+      "host_logical_cores": 16,
+      "logical_cores": 16,
+      "memory_budget_mb": 505,
+      "memory_reserve_mb": 1301,
+      "notes": [
+        "PhÃ¡t hiá»‡n 1 GPU nhÆ°ng báº£n build hiá»‡n táº¡i chÆ°a cÃ³ backend train GPU; huáº¥n luyá»‡n váº«n dÃ¹ng CPU.",
+        "PhÃ¡t hiá»‡n 16 luá»“ng host; giá»›i háº¡n hiá»‡u lá»±c cho tiáº¿n trÃ¬nh lÃ  16 luá»“ng. CÃ¡c vÃ²ng train hiá»‡n váº«n Ä‘Æ¡n luá»“ng."
+      ],
+      "os": "windows",
+      "total_memory_mb": 15619,
+      "training_parallelism": "single_threaded"
+    },
+    "hint": {
+      "chars": 53169,
+      "documents": 35
+    },
+    "limitations": [
+      "Backend hiá»‡n chá»‰ huáº¥n luyá»‡n trÃªn CPU báº±ng Rust thuáº§n; chÆ°a cÃ³ GPU/CUDA nÃªn khÃ´ng thá»ƒ tÄƒng tá»‘c báº±ng GPU.",
+      "CÃ¡c vÃ²ng huáº¥n luyá»‡n hiá»‡n cháº¡y Ä‘Æ¡n luá»“ng; sá»‘ lÃµi logic Ä‘Æ°á»£c dÃ¹ng Ä‘á»ƒ Æ°á»›c lÆ°á»£ng ngÃ¢n sÃ¡ch an toÃ n, khÃ´ng há»©a tÄƒng tá»‘c Ä‘a lÃµi.",
+      "Tham sá»‘ tá»± Ä‘á»™ng lÃ  cáº¥u hÃ¬nh tháº­n trá»ng theo pháº§n cá»©ng vÃ  kÃ­ch thÆ°á»›c dá»¯ liá»‡u, khÃ´ng pháº£i báº±ng chá»©ng Ä‘áº¡t tá»‘i Æ°u toÃ n cá»¥c; hÃ£y kiá»ƒm tra validation/test."
+    ],
+    "overrides": [
+      "epochs",
+      "learning_rate",
+      "seed"
+    ],
+    "rationale": [
+      "Export SFT: 35 báº£n ghi train, 53169 kÃ½ tá»± (~11 sequence/epoch); kiáº¿n trÃºc giá»¯ nguyÃªn theo checkpoint base Ä‘Ã£ xÃ¡c minh provenance.",
+      "Chá»n 5 epoch (2â€“8) vÃ  learning rate 0.0003 Ä‘á»ƒ fine-tune nháº¹, trÃ¡nh phÃ¡ vá»¡ trá»ng sá»‘ pretraining; seed 42.",
+      "PhÃ¡t hiá»‡n 16 lÃµi logic, ngÃ¢n sÃ¡ch RAM 505 MB; SFT cháº¡y Ä‘Æ¡n luá»“ng trÃªn CPU, khÃ´ng cÃ³ GPU."
+    ],
+    "selected": {
+      "epochs": 1,
+      "learning_rate": 0.001,
+      "seed": 42
+    },
+    "workload": "instruction_sft_export"
+  },
+  "checkpoint_sha256": "d905b906d76123a7579fcf2740f5af21ef551dd18b39003aa0c3f173a41c8a13",
+  "report": {
+    "architecture": "1_block_decoder_only_causal_multi_head_attention",
+    "d_model": 8,
+    "history": [
+      {
+        "epoch": 1,
+        "train_loss": 2.923148542203179,
+        "train_perplexity": 18.599757485183858,
+        "validation_loss": 3.0194491046467506,
+        "validation_perplexity": 20.480006235658035
+      }
+    ],
+    "max_seq_len": 32,
+    "model_type": "hana_transformer_decoder",
+    "n_heads": 2,
+    "n_layers": 1,
+    "parameter_count": 5208,
+    "task_type": "assistant_only_instruction_finetuning",
+    "tokenizer_type": "character_bpe",
+    "trained_steps": 10919,
+    "training_examples": 10919,
+    "validation_documents": 4,
+    "validation_examples": 1163,
+    "validation_fraction": 0.10256410256410256,
+    "vocabulary_size": 256
+  },
+  "test_evaluation": {
+    "assistant_response_examples": 1908,
+    "loss": 3.178572917236569,
+    "partition": "test",
+    "perplexity": 24.012461319300883,
+    "records": 5,
+    "used_for_gradient_updates": false
+  },
+  "training_provenance": {
+    "base_checkpoint_sha256": null,
+    "base_model_id": null,
+    "corpus_id": "hana-corpus-evidence-repair-1798465567-1",
+    "export_id": "2d95e914822e-1798472388-1",
+    "files_sha256": {
+      "pretrain_sidecar.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "pretrain_test.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "pretrain_train.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "pretrain_validation.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "sidecar.jsonl": "8bc9d1fe22f7e37a4c5dadbc14f3a7110840993ffe50d5f9bd51240a6e5e69dc",
+      "test.jsonl": "24f212648993d302b4ba9ee83a6190c3ff8f253574c13be32078a854ca743922",
+      "train.jsonl": "5bc470aaa39874dd1154e447391af947b46ca536c28ecc5df3d84144f04be48b",
+      "validation.jsonl": "1c04719204a3be878f25b162df2d80542d092e079b50b18bc4f74bb99d56e6cb"
+    },
+    "pipeline": "local_corpus_export_sft_from_scratch_v1",
+    "pretraining_skipped": true,
+    "source_sha256": "2d95e914822e50291adb8710cc13c443abb03c89b580d8997c34870ec712bea6",
+    "split_counts": {
+      "test": 5,
+      "train": 35,
+      "validation": 4
+    },
+    "split_strategy": "stable hash of split_group; 80/10/10 buckets"
+  }
+}

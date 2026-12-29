@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,9 @@ enum TokenizerKind {
     #[default]
     Whitespace,
     CharacterBpe,
+    /// New BPE checkpoints preserve Vietnamese capitalization. The legacy
+    /// CharacterBpe variant remains lowercase-compatible with saved models.
+    CharacterBpeCasePreserving,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,7 +51,25 @@ fn normalize_text(text: &str) -> String {
         .collect()
 }
 
+fn normalize_case_preserving_text(text: &str) -> String {
+    text.nfc().collect()
+}
+
 impl Tokenizer {
+    fn fallback_characters() -> HashSet<String> {
+        VIETNAMESE_BASE_CHARACTERS
+            .chars()
+            .flat_map(|ch| [ch.to_string(), ch.to_uppercase().collect::<String>()])
+            .collect()
+    }
+
+    /// Minimum vocabulary size required by the five special tokens and the
+    /// complete Vietnamese/ASCII fallback alphabet. Keep callers on this
+    /// single source of truth instead of duplicating a stale numeric limit.
+    pub fn minimum_bpe_vocab_size() -> usize {
+        5 + Self::fallback_characters().len()
+    }
+
     pub fn fit<'a>(texts: impl IntoIterator<Item = &'a str>, max_vocab: usize) -> Result<Self> {
         if max_vocab < 8 {
             bail!("max_vocab must be at least 8");
@@ -88,7 +109,8 @@ impl Tokenizer {
     /// Vietnamese/ASCII fallback alphabet prevents common inference characters
     /// from becoming UNK even when they were absent from the training split.
     pub fn fit_bpe<'a>(texts: impl IntoIterator<Item = &'a str>, max_vocab: usize) -> Result<Self> {
-        let minimum_vocab = 5 + VIETNAMESE_BASE_CHARACTERS.chars().count();
+        let fallback_characters = Self::fallback_characters();
+        let minimum_vocab = Self::minimum_bpe_vocab_size();
         if max_vocab < minimum_vocab {
             bail!("max_vocab must be at least {minimum_vocab} to retain the Vietnamese/ASCII character fallback alphabet");
         }
@@ -97,7 +119,7 @@ impl Tokenizer {
             .map(|text| {
                 text.split_whitespace()
                     .map(|word| {
-                        normalize_text(word)
+                        normalize_case_preserving_text(word)
                             .chars()
                             .map(|ch| ch.to_string())
                             .collect()
@@ -117,8 +139,8 @@ impl Tokenizer {
         // Keep a deterministic base alphabet even when a character is absent
         // from the training split. This prevents ordinary Vietnamese diacritics
         // in validation or inference text from collapsing to <unk>.
-        for character in VIETNAMESE_BASE_CHARACTERS.chars() {
-            char_counts.entry(character.to_string()).or_insert(0);
+        for character in &fallback_characters {
+            char_counts.entry(character.clone()).or_insert(0);
         }
         let mut chars: Vec<(String, usize)> = char_counts.into_iter().collect();
         chars.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -214,7 +236,7 @@ impl Tokenizer {
 
         Ok(Self {
             tokens,
-            kind: TokenizerKind::CharacterBpe,
+            kind: TokenizerKind::CharacterBpeCasePreserving,
             merges,
             token_to_id,
         })
@@ -251,7 +273,8 @@ impl Tokenizer {
                     .copied()
                     .unwrap_or(1)
             })),
-            TokenizerKind::CharacterBpe => {
+            TokenizerKind::CharacterBpe | TokenizerKind::CharacterBpeCasePreserving => {
+                let preserve_case = self.kind == TokenizerKind::CharacterBpeCasePreserving;
                 let boundary_id = self
                     .token_to_id
                     .get(WORD_BOUNDARY_TOKEN)
@@ -259,7 +282,12 @@ impl Tokenizer {
                     .unwrap_or(4);
                 for word in text.split_whitespace() {
                     ids.push(boundary_id);
-                    let mut pieces: Vec<usize> = normalize_text(word)
+                    let normalized = if preserve_case {
+                        normalize_case_preserving_text(word)
+                    } else {
+                        normalize_text(word)
+                    };
+                    let mut pieces: Vec<usize> = normalized
                         .chars()
                         .map(|ch| self.token_to_id.get(&ch.to_string()).copied().unwrap_or(1))
                         .collect();
@@ -292,7 +320,10 @@ impl Tokenizer {
     }
 
     pub fn decode(&self, ids: &[usize]) -> String {
-        if self.kind == TokenizerKind::CharacterBpe {
+        if matches!(
+            self.kind,
+            TokenizerKind::CharacterBpe | TokenizerKind::CharacterBpeCasePreserving
+        ) {
             let mut words = Vec::new();
             let mut current = String::new();
             for &id in ids {
@@ -354,18 +385,18 @@ mod tests {
                 "Hana học mô hình",
                 "tiếng Việt rất hay",
             ],
-            160,
+            256,
         )
         .unwrap();
         let encoded = tokenizer.encode("Hana học tiếng Việt");
-        assert_eq!(tokenizer.decode(&encoded), "hana học tiếng việt");
+        assert_eq!(tokenizer.decode(&encoded), "Hana học tiếng Việt");
         assert!(tokenizer.merges.len() > 0);
         let json = serde_json::to_string(&tokenizer).unwrap();
         tokenizer = serde_json::from_str(&json).unwrap();
         tokenizer.rebuild_index();
         assert_eq!(
             tokenizer.decode(&tokenizer.encode("Hana học tiếng Việt")),
-            "hana học tiếng việt"
+            "Hana học tiếng Việt"
         );
         assert_eq!(tokenizer.encode("🙂").last(), Some(&3));
     }
@@ -374,7 +405,7 @@ mod tests {
     fn character_bpe_normalizes_composed_and_decomposed_vietnamese_to_same_ids() {
         let composed = "Tiếng Việt có dấu: ắ ề ộ";
         let decomposed: String = composed.nfd().collect();
-        let mut tokenizer = Tokenizer::fit_bpe([composed, "Hana học tiếng Việt"], 160).unwrap();
+        let mut tokenizer = Tokenizer::fit_bpe([composed, "Hana học tiếng Việt"], 256).unwrap();
         assert_eq!(normalize_text(composed), normalize_text(&decomposed));
         assert_eq!(tokenizer.encode(composed), tokenizer.encode(&decomposed));
         let json = serde_json::to_string(&tokenizer).unwrap();
@@ -385,13 +416,22 @@ mod tests {
 
     #[test]
     fn character_bpe_keeps_common_vietnamese_characters_seen_only_at_inference() {
-        let tokenizer = Tokenizer::fit_bpe(["Hana hoc ngon ngu"], 160).unwrap();
+        let tokenizer = Tokenizer::fit_bpe(["Hana hoc ngon ngu"], 256).unwrap();
         let encoded = tokenizer.encode("Cộng đồng Việt Nam 2026!");
         assert!(
             !encoded.contains(&1),
             "common Vietnamese text should not use UNK: {encoded:?}"
         );
-        assert_eq!(tokenizer.decode(&encoded), "cộng đồng việt nam 2026!");
+        assert_eq!(tokenizer.decode(&encoded), "Cộng đồng Việt Nam 2026!");
+    }
+
+    #[test]
+    fn bpe_minimum_vocabulary_is_shared_with_training_configuration() {
+        let minimum = Tokenizer::minimum_bpe_vocab_size();
+        assert!(minimum > 0);
+        assert!(Tokenizer::fit_bpe(["Hana học tiếng Việt"], minimum - 1).is_err());
+        let tokenizer = Tokenizer::fit_bpe(["Hana học tiếng Việt"], minimum).unwrap();
+        assert!(tokenizer.vocab_size() >= minimum);
     }
 
     #[test]

@@ -1,0 +1,44 @@
+﻿{
+    "report_type":  "source_revision_retrieval_audit",
+    "generated_at":  "2026-12-28T21:15:00.9561675+07:00",
+    "corpus_id":  "hana-corpus-source-revision-repair-20261228-1",
+    "corpus_modified":  false,
+    "approval_actions_performed":  0,
+    "findings":  [
+                     {
+                         "revision_url":  "https://incubator.wikimedia.org/w/index.php?oldid=5177600",
+                         "sample_id":  "sft-repair-59ba1fc38a3162e4d2ec",
+                         "retrieval":  "success",
+                         "finding":  "Fetched the complete archived revision through the Wikimedia API. The current corpus input is only an excerpt ending with ellipsis and its response stops mid-number. A complete source exists, but no replacement sample was written; a new immutable candidate and evidence recomputation are required before this can be considered fixed.",
+                         "factuality":  "unchecked",
+                         "safety":  "unchecked",
+                         "disposition":  "needs_revision",
+                         "revision_id":  5177600,
+                         "privacy":  "unchecked",
+                         "title":  "Wn/vi/\u0027Kẻ thù\u0027 khiến New York vỡ trận",
+                         "license":  "unverified"
+                     },
+                     {
+                         "revision_url":  "https://vi.wikipedia.org/w/index.php?oldid=75263814",
+                         "sample_id":  "sft-repair-8188cef975a6b53d0e56",
+                         "retrieval":  "success",
+                         "finding":  "Fetched the exact archived revision. The phrase “cho phép tác tổ chức” is present in the original source itself, not introduced by the repair process. Do not silently rewrite the quotation; consider excluding the sample or preparing a separately sourced paraphrase in a new candidate.",
+                         "factuality":  "unchecked",
+                         "safety":  "unchecked",
+                         "disposition":  "needs_revision_or_exclude",
+                         "revision_id":  75263814,
+                         "privacy":  "unchecked",
+                         "title":  "Quản lý công nghệ",
+                         "license":  "unverified"
+                     }
+                 ],
+    "outstanding_checks":  [
+                               "Page-specific license and imported-content exceptions for all 44 records",
+                               "Privacy review for each record",
+                               "Factuality review for each record",
+                               "Safety review for each record",
+                               "Review all five Incubator/Wikinews page-specific license conditions",
+                               "Create and validate a new immutable candidate for the truncated New York sample before any training export"
+                           ],
+    "approval":  "No records approved; no reviewer identity or review event created."
+}

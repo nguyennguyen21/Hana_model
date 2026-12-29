@@ -1,0 +1,104 @@
+{
+    "audit_id":  "hana-backend-data-readiness-20261229",
+    "created_at":  "2026-12-29T08:12:00+07:00",
+    "status":  "blocked_for_official_pretraining",
+    "model_policy":  {
+                         "target":  "hana_native_transformer_from_random_initialization",
+                         "external_pretrained_llm_weights_allowed":  false,
+                         "qwen_or_ollama_used_for_training":  false,
+                         "production_enabled":  false
+                     },
+    "hardware":  {
+                     "gpu":  "NVIDIA GeForce RTX 4050",
+                     "vram_mib":  6141,
+                     "driver":  "616.92",
+                     "cuda_umd":  "13.4",
+                     "gpu_detected":  true,
+                     "transformer_gpu_backend_supported":  false,
+                     "training_backend":  "pure_rust_cpu_single_threaded_manual_f64_backpropagation",
+                     "evidence":  "deployment/src/auto_tune.rs lines 1-8, 34-63; src/language/transformer.rs uses Vec\u003cf64\u003e; Cargo.toml has no CUDA/tensor backend dependency",
+                     "gpu_backend_probe":  {
+                                               "framework":  "Burn 0.22.1 WGPU",
+                                               "probe_location":  "temporary project under %TEMP% (outside Hana repository)",
+                                               "rust_target":  "x86_64-pc-windows-gnu",
+                                               "release_build":  "PASS",
+                                               "default_wgpu_runtime":  "FAIL",
+                                               "explicit_vulkan_runtime":  "FAIL",
+                                               "runtime_error":  "CubeCL panic: Expected type vector.vector \u003c4 x cube.f32 \u003e to implement dyn MaybeVectorizedType",
+                                               "successful_gpu_tensor_operation":  false,
+                                               "gpu_utilization_verified":  false,
+                                               "project_cargo_modified":  false,
+                                               "explicit_dx12_runtime":  "FAIL",
+                                               "explicit_dx12_error":  "Same CubeCL MaybeVectorizedType panic as default WGPU and Vulkan",
+                                               "raw_wgpu_adapter_discovery":  "FAIL: process exited 0xc0000005 STATUS_ACCESS_VIOLATION before adapter information was returned",
+                                               "raw_wgpu_adapter_name":  null
+                                           },
+                     "cuda_toolchain":  {
+                                            "nvcc_found":  false,
+                                            "cuda_toolkit_directory_found":  false,
+                                            "cuda_path_set":  false,
+                                            "msvc_cl_found":  false,
+                                            "rustup_command_found":  false
+                                        }
+                 },
+    "transformer_limits":  {
+                               "max_layers":  8,
+                               "max_d_model":  256,
+                               "max_sequence_length":  512,
+                               "max_parameters":  5000000,
+                               "optimizer":  "manual AdamW",
+                               "per_example_updates":  true,
+                               "mini_batch_training":  false
+                           },
+    "corpus":  {
+                   "corpus_id":  "hana-corpus-1798441676-1",
+                   "manifest_status":  "pending_review",
+                   "manifest_approved_count":  88,
+                   "manifest_pending_count":  1,
+                   "manifest_unverified_license_count":  89,
+                   "records_found":  89,
+                   "record_review_approved_count":  88,
+                   "record_review_pending_count":  0,
+                   "source_license_verified_true_count":  88,
+                   "records_missing_license_evidence_count":  1,
+                   "reviewer_names":  [
+                                          "opencode-agent"
+                                      ],
+                   "official_human_approval_verified":  false,
+                   "eligible_for_official_training":  false,
+                   "blocker":  "Manifest counters and per-record state disagree; automated reviewer identity is not authenticated human approval; license evidence requires independent verification."
+               },
+    "ollama":  {
+                   "executable_present":  true,
+                   "user_install_task_status":  "OPEN",
+                   "used_by_this_work":  false,
+                   "model_downloaded_or_runtime_started_by_this_work":  false,
+                   "product_direction":  "not_used_as_Hana_brain"
+               },
+    "validation":  {
+                       "cargo_test_workspace":  "PASS",
+                       "test_counts":  {
+                                           "hana_lib":  70,
+                                           "hana_image_integration":  3,
+                                           "hana_pipeline_integration":  4,
+                                           "hana_api_lib":  50,
+                                           "hana_node_agent":  1,
+                                           "deployment_api":  43,
+                                           "total":  171,
+                                           "failed":  0
+                                       },
+                       "git_diff_check":  "PASS_WITH_LINE_ENDING_WARNINGS",
+                       "language_quality":  "NOT_ESTABLISHED",
+                       "cuda_training":  "NOT_AVAILABLE",
+                       "official_pretraining":  "NOT_RUN",
+                       "burn_wgpu_probe":  "Burn 0.22.1 WGPU release build passed, but default/Vulkan/DX12 execution all panic in CubeCL; raw wgpu 30 adapter discovery also terminates with Windows STATUS_ACCESS_VIOLATION. No GPU compute path has passed."
+                   },
+    "next_requirements":  [
+                              "Reconcile corpus manifest from authenticated human review events without altering historical records.",
+                              "Independently verify per-source license and attribution evidence.",
+                              "Choose or implement a real GPU tensor/autograd backend compatible with Windows and RTX 4050; prove device execution before claiming CUDA support.",
+                              "Implement batched training and checkpoint-safe optimizer state before scaling model size.",
+                              "Benchmark a separately named scratch experiment using only eligible training documents.",
+                              "Evaluate generation on an independent held-out Vietnamese benchmark before SFT or production activation."
+                          ]
+}

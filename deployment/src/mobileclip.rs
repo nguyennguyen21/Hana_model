@@ -8,13 +8,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::Json;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use reqwest::Url;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use super::{ApiError, AppState};
 
@@ -973,8 +973,8 @@ fn cosine_distance(left: &[f32], right: &[f32]) -> f32 {
 #[cfg(test)]
 mod reference_selection_tests {
     use super::{
-        ReferenceCandidate, bounded_reference_count, infer_reference_role,
-        select_diverse_references, split_prompt_criteria, summarize_reference_roles,
+        bounded_reference_count, infer_reference_role, select_diverse_references,
+        split_prompt_criteria, summarize_reference_roles, ReferenceCandidate,
     };
 
     #[test]

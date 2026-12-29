@@ -1,0 +1,828 @@
+﻿{
+    "report_type":  "human_review_precheck",
+    "generated_at":  "2026-12-28T20:48:36.8976295+07:00",
+    "corpus_id":  "hana-corpus-evidence-repair-1798465567-1",
+    "parent_corpus_id":  "hana-corpus-sft-1798441103-1",
+    "source_sha256":  "2d95e914822e50291adb8710cc13c443abb03c89b580d8997c34870ec712bea6",
+    "manifest_sha256":  "2d95e914822e50291adb8710cc13c443abb03c89b580d8997c34870ec712bea6",
+    "revision_checks":  {
+                            "wikimedia_incubator":  {
+                                                        "checked":  5,
+                                                        "missing":  0,
+                                                        "exists":  5
+                                                    },
+                            "wikipedia_vi":  {
+                                                 "checked":  39,
+                                                 "missing":  0,
+                                                 "exists":  39
+                                             }
+                        },
+    "evidence_check":  {
+                           "valid":  44,
+                           "method":  "exact_response_span_evidence_repair_v1",
+                           "invalid":  0
+                       },
+    "approval":  {
+                     "approved":  0,
+                     "pending":  44,
+                     "automated_approval":  false,
+                     "human_review_required":  true
+                 },
+    "records":  [
+                    {
+                        "sample_id":  "sft-repair-c519f21328d1b13597d1",
+                        "title":  "Thương mại điện tử",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Th%C6%B0%C6%A1ng_m%E1%BA%A1i_%C4%91i%E1%BB%87n_t%E1%BB%AD",
+                        "revision_id":  "75746757",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Th%C6%B0%C6%A1ng_m%E1%BA%A1i_%C4%91i%E1%BB%87n_t%E1%BB%AD?oldid=75746757",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-6d87f4fa7fb84e87e710",
+                        "title":  "Chủ nghĩa xã hội",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Ch%E1%BB%A7_ngh%C4%A9a_x%C3%A3_h%E1%BB%99i",
+                        "revision_id":  "74923581",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Ch%E1%BB%A7_ngh%C4%A9a_x%C3%A3_h%E1%BB%99i?oldid=74923581",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-b3cbfb9c536dda80ac35",
+                        "title":  "Kinh tế",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Kinh_t%E1%BA%BF",
+                        "revision_id":  "75896979",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Kinh_t%E1%BA%BF?oldid=75896979",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-519c1d25caef51af57fb",
+                        "title":  "Trải nghiệm người dùng",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Tr%E1%BA%A3i_nghi%E1%BB%87m_ng%C6%B0%E1%BB%9Di_d%C3%B9ng",
+                        "revision_id":  "75709074",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Tr%E1%BA%A3i_nghi%E1%BB%87m_ng%C6%B0%E1%BB%9Di_d%C3%B9ng?oldid=75709074",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-94ceff2e0467d37873da",
+                        "title":  "Ngôn ngữ học",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Ng%C3%B4n_ng%E1%BB%AF_h%E1%BB%8Dc",
+                        "revision_id":  "74686234",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Ng%C3%B4n_ng%E1%BB%AF_h%E1%BB%8Dc?oldid=74686234",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-fa62dbe6fb227906013e",
+                        "title":  "Ngôn ngữ",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Ng%C3%B4n_ng%E1%BB%AF",
+                        "revision_id":  "75764721",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Ng%C3%B4n_ng%E1%BB%AF?oldid=75764721",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-87da47e62766f3798037",
+                        "title":  "Chữ viết",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Ch%E1%BB%AF_vi%E1%BA%BFt",
+                        "revision_id":  "74630501",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Ch%E1%BB%AF_vi%E1%BA%BFt?oldid=74630501",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-f7f02ae82b44fd522498",
+                        "title":  "Giáo dục",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c",
+                        "revision_id":  "75789031",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c?oldid=75789031",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-662a32db8aa65a7d8ba7",
+                        "title":  "Tri thức",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Tri_th%E1%BB%A9c",
+                        "revision_id":  "75657157",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Tri_th%E1%BB%A9c?oldid=75657157",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-d5701b852f87b56fac58",
+                        "title":  "Giáo dục tiểu học",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_ti%E1%BB%83u_h%E1%BB%8Dc",
+                        "revision_id":  "74141230",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_ti%E1%BB%83u_h%E1%BB%8Dc?oldid=74141230",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-903366f0d4b9bd9f2e02",
+                        "title":  "Giáo dục bậc cao",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_b%E1%BA%ADc_cao",
+                        "revision_id":  "75789033",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_b%E1%BA%ADc_cao?oldid=75789033",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-3a002228936c3d79b22c",
+                        "title":  "Giáo dục trung học",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_trung_h%E1%BB%8Dc",
+                        "revision_id":  "75351663",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Gi%C3%A1o_d%E1%BB%A5c_trung_h%E1%BB%8Dc?oldid=75351663",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-f3447586b36e4092c161",
+                        "title":  "Điện ảnh",
+                        "source_url":  "https://vi.wikipedia.org/wiki/%C4%90i%E1%BB%87n_%E1%BA%A3nh",
+                        "revision_id":  "75743394",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/%C4%90i%E1%BB%87n_%E1%BA%A3nh?oldid=75743394",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-46dbca6b35335e2b14d0",
+                        "title":  "Nghệ thuật",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Ngh%E1%BB%87_thu%E1%BA%ADt",
+                        "revision_id":  "75555669",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Ngh%E1%BB%87_thu%E1%BA%ADt?oldid=75555669",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-a3682042b99bc9e2ded4",
+                        "title":  "Nhiếp ảnh",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Nhi%E1%BA%BFp_%E1%BA%A3nh",
+                        "revision_id":  "75882059",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Nhi%E1%BA%BFp_%E1%BA%A3nh?oldid=75882059",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-5f34bfa6a889b4b819a4",
+                        "title":  "Âm nhạc",
+                        "source_url":  "https://vi.wikipedia.org/wiki/%C3%82m_nh%E1%BA%A1c",
+                        "revision_id":  "75232801",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/%C3%82m_nh%E1%BA%A1c?oldid=75232801",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-cd117053054b7ec8254d",
+                        "title":  "Trường Đại học Sân khấu – Điện ảnh Hà Nội",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Tr%C6%B0%E1%BB%9Dng_%C4%90%E1%BA%A1i_h%E1%BB%8Dc_S%C3%A2n_kh%E1%BA%A5u_%E2%80%93_%C4%90i%E1%BB%87n_%E1%BA%A3nh_H%C3%A0_N%E1%BB%99i",
+                        "revision_id":  "75914283",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Tr%C6%B0%E1%BB%9Dng_%C4%90%E1%BA%A1i_h%E1%BB%8Dc_S%C3%A2n_kh%E1%BA%A5u_%E2%80%93_%C4%90i%E1%BB%87n_%E1%BA%A3nh_H%C3%A0_N%E1%BB%99i?oldid=75914283",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-1435a12830a8051ac09a",
+                        "title":  "Chương trình giáo dục phổ thông 2018",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Ch%C6%B0%C6%A1ng_tr%C3%ACnh_gi%C3%A1o_d%E1%BB%A5c_ph%E1%BB%95_th%C3%B4ng_2018",
+                        "revision_id":  "75841431",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Ch%C6%B0%C6%A1ng_tr%C3%ACnh_gi%C3%A1o_d%E1%BB%A5c_ph%E1%BB%95_th%C3%B4ng_2018?oldid=75841431",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-cc980b55dcdd5d12c2a3",
+                        "title":  "Kết nối tri thức với cuộc sống",
+                        "source_url":  "https://vi.wikipedia.org/wiki/K%E1%BA%BFt_n%E1%BB%91i_tri_th%E1%BB%A9c_v%E1%BB%9Bi_cu%E1%BB%99c_s%E1%BB%91ng",
+                        "revision_id":  "75612620",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/K%E1%BA%BFt_n%E1%BB%91i_tri_th%E1%BB%A9c_v%E1%BB%9Bi_cu%E1%BB%99c_s%E1%BB%91ng?oldid=75612620",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-7f09be0076fca419e1d2",
+                        "title":  "Y học",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Y_h%E1%BB%8Dc",
+                        "revision_id":  "75379315",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Y_h%E1%BB%8Dc?oldid=75379315",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-9f5bd994af9bb4463f8d",
+                        "title":  "Vắc-xin",
+                        "source_url":  "https://vi.wikipedia.org/wiki/V%E1%BA%AFc-xin",
+                        "revision_id":  "75915347",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/V%E1%BA%AFc-xin?oldid=75915347",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-e13536f2b2340f1eecc3",
+                        "title":  "Bệnh viện",
+                        "source_url":  "https://vi.wikipedia.org/wiki/B%E1%BB%87nh_vi%E1%BB%87n",
+                        "revision_id":  "75399151",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/B%E1%BB%87nh_vi%E1%BB%87n?oldid=75399151",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-3da6bc6e866455c8b592",
+                        "title":  "Danh sách mã ICD-9",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Danh_s%C3%A1ch_m%C3%A3_ICD-9",
+                        "revision_id":  "74462156",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Danh_s%C3%A1ch_m%C3%A3_ICD-9?oldid=74462156",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-88f9372c389a03db4430",
+                        "title":  "Biến thể đáng lo ngại",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Bi%E1%BA%BFn_th%E1%BB%83_%C4%91%C3%A1ng_lo_ng%E1%BA%A1i",
+                        "revision_id":  "75803661",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Bi%E1%BA%BFn_th%E1%BB%83_%C4%91%C3%A1ng_lo_ng%E1%BA%A1i?oldid=75803661",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-3bad133cfff19d5b4c5b",
+                        "title":  "Công an nhân dân Việt Nam",
+                        "source_url":  "https://vi.wikipedia.org/wiki/C%C3%B4ng_an_nh%C3%A2n_d%C3%A2n_Vi%E1%BB%87t_Nam",
+                        "revision_id":  "75907997",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/C%C3%B4ng_an_nh%C3%A2n_d%C3%A2n_Vi%E1%BB%87t_Nam?oldid=75907997",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-95394d18bf223b424e07",
+                        "title":  "Bộ đội Biên phòng Việt Nam",
+                        "source_url":  "https://vi.wikipedia.org/wiki/B%E1%BB%99_%C4%91%E1%BB%99i_Bi%C3%AAn_ph%C3%B2ng_Vi%E1%BB%87t_Nam",
+                        "revision_id":  "75909606",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/B%E1%BB%99_%C4%91%E1%BB%99i_Bi%C3%AAn_ph%C3%B2ng_Vi%E1%BB%87t_Nam?oldid=75909606",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-f3cb20150d253876eddf",
+                        "title":  "Hệ thống pháp luật Việt Nam",
+                        "source_url":  "https://vi.wikipedia.org/wiki/H%E1%BB%87_th%E1%BB%91ng_ph%C3%A1p_lu%E1%BA%ADt_Vi%E1%BB%87t_Nam",
+                        "revision_id":  "74945524",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/H%E1%BB%87_th%E1%BB%91ng_ph%C3%A1p_lu%E1%BA%ADt_Vi%E1%BB%87t_Nam?oldid=74945524",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-7e1c6a1bb3d5b7c1fece",
+                        "title":  "Pháp luật Việt Nam (báo)",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Ph%C3%A1p_lu%E1%BA%ADt_Vi%E1%BB%87t_Nam_(b%C3%A1o)",
+                        "revision_id":  "74643994",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Ph%C3%A1p_lu%E1%BA%ADt_Vi%E1%BB%87t_Nam_(b%C3%A1o)?oldid=74643994",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-5342e41fd4da1c89ed66",
+                        "title":  "Luật Hôn nhân và Gia đình (Việt Nam)",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Lu%E1%BA%ADt_H%C3%B4n_nh%C3%A2n_v%C3%A0_Gia_%C4%91%C3%ACnh_(Vi%E1%BB%87t_Nam)",
+                        "revision_id":  "75908112",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Lu%E1%BA%ADt_H%C3%B4n_nh%C3%A2n_v%C3%A0_Gia_%C4%91%C3%ACnh_(Vi%E1%BB%87t_Nam)?oldid=75908112",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-369d7cf3552624333a49",
+                        "title":  "Toán học",
+                        "source_url":  "https://vi.wikipedia.org/wiki/To%C3%A1n_h%E1%BB%8Dc",
+                        "revision_id":  "75827835",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/To%C3%A1n_h%E1%BB%8Dc?oldid=75827835",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-3693de93fb4b68fc2ab0",
+                        "title":  "Lý thuyết điều khiển tự động",
+                        "source_url":  "https://vi.wikipedia.org/wiki/L%C3%BD_thuy%E1%BA%BFt_%C4%91i%E1%BB%81u_khi%E1%BB%83n_t%E1%BB%B1_%C4%91%E1%BB%99ng",
+                        "revision_id":  "75881502",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/L%C3%BD_thuy%E1%BA%BFt_%C4%91i%E1%BB%81u_khi%E1%BB%83n_t%E1%BB%B1_%C4%91%E1%BB%99ng?oldid=75881502",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-7566f2c9ec25e7563be3",
+                        "title":  "Wn/vi/\"Ashig Garib\" đã được UNESCO công nhận là di sản của Armenia",
+                        "source_url":  "https://incubator.wikimedia.org/wiki/Wn/vi/%22Ashig_Garib%22_%C4%91%C3%A3_%C4%91%C6%B0%E1%BB%A3c_UNESCO_c%C3%B4ng_nh%E1%BA%ADn_l%C3%A0_di_s%E1%BA%A3n_c%E1%BB%A7a_Armenia",
+                        "revision_id":  "5213843",
+                        "revision_permalink":  "https://incubator.wikimedia.org/wiki/Wn/vi/%22Ashig_Garib%22_%C4%91%C3%A3_%C4%91%C6%B0%E1%BB%A3c_UNESCO_c%C3%B4ng_nh%E1%BA%ADn_l%C3%A0_di_s%E1%BA%A3n_c%E1%BB%A7a_Armenia?oldid=5213843",
+                        "publisher":  "Wikimedia Incubator Wikinews contributors",
+                        "license_candidate":  "Unknown: Vietnamese Wikinews Incubator page; verify project/page-specific license and any third-party material.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "WIKINEWS_TEMPLATE_PREFIX_IN_RESPONSE",
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-9abe804198bd2cc42775",
+                        "title":  "Wn/vi/\"Bác sĩ tử thần\" Jack Kevorkian qua đời",
+                        "source_url":  "https://incubator.wikimedia.org/wiki/Wn/vi/%22B%C3%A1c_s%C4%A9_t%E1%BB%AD_th%E1%BA%A7n%22_Jack_Kevorkian_qua_%C4%91%E1%BB%9Di",
+                        "revision_id":  "6343286",
+                        "revision_permalink":  "https://incubator.wikimedia.org/wiki/Wn/vi/%22B%C3%A1c_s%C4%A9_t%E1%BB%AD_th%E1%BA%A7n%22_Jack_Kevorkian_qua_%C4%91%E1%BB%9Di?oldid=6343286",
+                        "publisher":  "Wikimedia Incubator Wikinews contributors",
+                        "license_candidate":  "Unknown: Vietnamese Wikinews Incubator page; verify project/page-specific license and any third-party material.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-10726cb56c438416054f",
+                        "title":  "Wn/vi/\"Tập sách nhỏ trên máy tính Wikipedia\" đã được phát triển",
+                        "source_url":  "https://incubator.wikimedia.org/wiki/Wn/vi/%22T%E1%BA%ADp_s%C3%A1ch_nh%E1%BB%8F_tr%C3%AAn_m%C3%A1y_t%C3%ADnh_Wikipedia%22_%C4%91%C3%A3_%C4%91%C6%B0%E1%BB%A3c_ph%C3%A1t_tri%E1%BB%83n",
+                        "revision_id":  "5230890",
+                        "revision_permalink":  "https://incubator.wikimedia.org/wiki/Wn/vi/%22T%E1%BA%ADp_s%C3%A1ch_nh%E1%BB%8F_tr%C3%AAn_m%C3%A1y_t%C3%ADnh_Wikipedia%22_%C4%91%C3%A3_%C4%91%C6%B0%E1%BB%A3c_ph%C3%A1t_tri%E1%BB%83n?oldid=5230890",
+                        "publisher":  "Wikimedia Incubator Wikinews contributors",
+                        "license_candidate":  "Unknown: Vietnamese Wikinews Incubator page; verify project/page-specific license and any third-party material.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "WIKINEWS_TEMPLATE_PREFIX_IN_RESPONSE",
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-59ba1fc38a3162e4d2ec",
+                        "title":  "Wn/vi/\u0027Kẻ thù\u0027 khiến New York vỡ trận",
+                        "source_url":  "https://incubator.wikimedia.org/wiki/Wn/vi/%27K%E1%BA%BB_th%C3%B9%27_khi%E1%BA%BFn_New_York_v%E1%BB%A1_tr%E1%BA%ADn",
+                        "revision_id":  "5177600",
+                        "revision_permalink":  "https://incubator.wikimedia.org/wiki/Wn/vi/%27K%E1%BA%BB_th%C3%B9%27_khi%E1%BA%BFn_New_York_v%E1%BB%A1_tr%E1%BA%ADn?oldid=5177600",
+                        "publisher":  "Wikimedia Incubator Wikinews contributors",
+                        "license_candidate":  "Unknown: Vietnamese Wikinews Incubator page; verify project/page-specific license and any third-party material.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-cfa9c5f1054e2e0da238",
+                        "title":  "Wn/vi/\u0027Nội chiến\u0027 trong đệ nhất gia tộc Singapore",
+                        "source_url":  "https://incubator.wikimedia.org/wiki/Wn/vi/%27N%E1%BB%99i_chi%E1%BA%BFn%27_trong_%C4%91%E1%BB%87_nh%E1%BA%A5t_gia_t%E1%BB%99c_Singapore",
+                        "revision_id":  "5177169",
+                        "revision_permalink":  "https://incubator.wikimedia.org/wiki/Wn/vi/%27N%E1%BB%99i_chi%E1%BA%BFn%27_trong_%C4%91%E1%BB%87_nh%E1%BA%A5t_gia_t%E1%BB%99c_Singapore?oldid=5177169",
+                        "publisher":  "Wikimedia Incubator Wikinews contributors",
+                        "license_candidate":  "Unknown: Vietnamese Wikinews Incubator page; verify project/page-specific license and any third-party material.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "WIKINEWS_TEMPLATE_PREFIX_IN_RESPONSE",
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-06b8d6726db8694abcf1",
+                        "title":  "Khoa học",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Khoa_h%E1%BB%8Dc",
+                        "revision_id":  "75860466",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Khoa_h%E1%BB%8Dc?oldid=75860466",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-8d0894662cca6ebed7d6",
+                        "title":  "Tổ chức tiêu chuẩn hóa quốc tế",
+                        "source_url":  "https://vi.wikipedia.org/wiki/T%E1%BB%95_ch%E1%BB%A9c_ti%C3%AAu_chu%E1%BA%A9n_h%C3%B3a_qu%E1%BB%91c_t%E1%BA%BF",
+                        "revision_id":  "74238274",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/T%E1%BB%95_ch%E1%BB%A9c_ti%C3%AAu_chu%E1%BA%A9n_h%C3%B3a_qu%E1%BB%91c_t%E1%BA%BF?oldid=74238274",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-0e938d81a66880981891",
+                        "title":  "Thực vật hai lá mầm",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Th%E1%BB%B1c_v%E1%BA%ADt_hai_l%C3%A1_m%E1%BA%A7m",
+                        "revision_id":  "69761965",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Th%E1%BB%B1c_v%E1%BA%ADt_hai_l%C3%A1_m%E1%BA%A7m?oldid=69761965",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-35ff246389ebde8ca4bd",
+                        "title":  "Thực vật một lá mầm",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Th%E1%BB%B1c_v%E1%BA%ADt_m%E1%BB%99t_l%C3%A1_m%E1%BA%A7m",
+                        "revision_id":  "75746754",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Th%E1%BB%B1c_v%E1%BA%ADt_m%E1%BB%99t_l%C3%A1_m%E1%BA%A7m?oldid=75746754",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-d89e833683b42debe79c",
+                        "title":  "Công nghệ",
+                        "source_url":  "https://vi.wikipedia.org/wiki/C%C3%B4ng_ngh%E1%BB%87",
+                        "revision_id":  "74961909",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/C%C3%B4ng_ngh%E1%BB%87?oldid=74961909",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-1d6a273bc97977dc25ad",
+                        "title":  "Samsung",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Samsung",
+                        "revision_id":  "75808791",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Samsung?oldid=75808791",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-164b4fd1b52b2fc712be",
+                        "title":  "Luyện kim",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Luy%E1%BB%87n_kim",
+                        "revision_id":  "75912743",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Luy%E1%BB%87n_kim?oldid=75912743",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    },
+                    {
+                        "sample_id":  "sft-repair-8188cef975a6b53d0e56",
+                        "title":  "Quản lý công nghệ",
+                        "source_url":  "https://vi.wikipedia.org/wiki/Qu%E1%BA%A3n_l%C3%BD_c%C3%B4ng_ngh%E1%BB%87",
+                        "revision_id":  "75263814",
+                        "revision_permalink":  "https://vi.wikipedia.org/wiki/Qu%E1%BA%A3n_l%C3%BD_c%C3%B4ng_ngh%E1%BB%87?oldid=75263814",
+                        "publisher":  "Wikipedia tiếng Việt contributors",
+                        "license_candidate":  "Candidate: CC BY-SA 4.0 and/or GFDL under Wikimedia contributor terms; verify page/revision and imported-content exceptions.",
+                        "evidence_valid":  true,
+                        "revision_existence_verified":  true,
+                        "review_recommendation":  "hold_for_human_review",
+                        "issues":  [
+                                       "LICENSE_NOT_VERIFIED",
+                                       "PRIVACY_NOT_CHECKED",
+                                       "FACTUALITY_NOT_CHECKED",
+                                       "SAFETY_NOT_CHECKED"
+                                   ]
+                    }
+                ]
+}

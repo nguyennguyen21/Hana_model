@@ -1,0 +1,34 @@
+{
+  "conversation_id": "hana-chat-1798474834-2",
+  "created_at": 1798474834,
+  "messages": [
+    {
+      "content": "Hello",
+      "created_at": 1798474837,
+      "role": "user"
+    },
+    {
+      "citations": [],
+      "content": "Chào bạn! Mình là Hana, trợ lý AI đang được phát triển. Bạn muốn hỏi điều gì hoặc cần mình giúp thực hiện công việc nào?",
+      "created_at": 1798474837,
+      "kind": "greeting",
+      "role": "assistant"
+    },
+    {
+      "content": "Bạn Là AI gì",
+      "created_at": 1798474848,
+      "role": "user"
+    },
+    {
+      "citations": [],
+      "content": "Mình là Hana, trợ lý AI nội bộ của dự án Hana. Mình không phải con người và hiện khả năng trả lời tự do còn phụ thuộc vào checkpoint Instruction SFT đã được huấn luyện, đánh giá và duyệt.",
+      "created_at": 1798474848,
+      "kind": "identity",
+      "role": "assistant"
+    }
+  ],
+  "summarized_message_count": 0,
+  "summary": "",
+  "title": "Hello",
+  "updated_at": 1798474848
+}

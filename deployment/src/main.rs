@@ -19,13 +19,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let address: SocketAddr = env::var("BIND_ADDR")
-        .unwrap_or_else(|_| "0.0.0.0:8000".to_string())
+        .unwrap_or_else(|_| "127.0.0.1:8000".to_string())
         .parse()?;
     eprintln!("[Hana startup] Binding HTTP listener at {address}...");
     let listener = tokio::net::TcpListener::bind(address).await?;
     println!("Listening on http://{address}");
     println!("Dashboard: http://{address}/");
-    axum::serve(listener, build_router(state))
+    axum::serve(listener, build_router(state).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())

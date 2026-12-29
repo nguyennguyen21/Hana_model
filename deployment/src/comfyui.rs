@@ -5,13 +5,13 @@ use std::fs;
 use std::path::{Component, Path};
 use std::time::Duration;
 
-use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::{ApiError, AppState};
@@ -1068,7 +1068,7 @@ pub async fn output_file(
 
 #[cfg(test)]
 mod multi_reference_tests {
-    use super::{MultiReferenceGraph, wire_multi_reference_graph};
+    use super::{wire_multi_reference_graph, MultiReferenceGraph};
     use serde_json::json;
 
     #[test]
@@ -1099,7 +1099,8 @@ mod multi_reference_tests {
         assert_eq!(workflow["21"]["inputs"]["model"], json!(["20", 0]));
         assert_eq!(workflow["21"]["inputs"]["image"], json!(["11", 0]));
         assert_eq!(workflow["20"]["inputs"]["weight"], json!(1.0));
-        assert_eq!(workflow["21"]["inputs"]["weight"], json!(0.72));
+        let second_weight = workflow["21"]["inputs"]["weight"].as_f64().unwrap();
+        assert!((second_weight - 0.72).abs() < 1e-6);
         assert_eq!(workflow["3"]["inputs"]["model"], json!(["21", 0]));
         assert_eq!(workflow["3"]["inputs"]["seed"], json!(42));
     }

@@ -1,9 +1,9 @@
 //! Deterministic prompt planning for ComfyUI. This is a local rule-based
 //! composer, not an LLM; it preserves the user's intent and makes settings explicit.
 use super::{ApiError, AppState};
-use axum::{Json, extract::State};
+use axum::{extract::State, Json};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 #[derive(Debug, Deserialize)]
 pub struct PromptRequest {

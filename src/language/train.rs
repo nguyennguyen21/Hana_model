@@ -586,10 +586,13 @@ pub fn train_transformer_instruction_model_with_split(
     let records: Vec<&InstructionRecord> = records.iter().collect();
     if config.epochs == 0
         || config.epochs > 500
-        || config.max_vocab < 137
+        || config.max_vocab < Tokenizer::minimum_bpe_vocab_size()
         || !(1..=8).contains(&config.n_layers)
     {
-        bail!("epochs must be 1..500, max_vocab must be >= 137 and n_layers must be 1..8");
+        bail!(
+            "epochs must be 1..500, max_vocab must be >= {} and n_layers must be 1..8",
+            Tokenizer::minimum_bpe_vocab_size()
+        );
     }
     if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
         bail!("learning_rate must be finite and > 0");
@@ -1009,7 +1012,7 @@ mod tests {
             n_layers: 2,
             max_seq_len: 8,
             ff_hidden_size: 16,
-            max_vocab: 160,
+            max_vocab: 256,
             seed: 17,
         };
         let (model, report) = train_transformer_language_model(&texts, &config).unwrap();
@@ -1071,7 +1074,7 @@ mod tests {
         assert!(examples.iter().all(|example| !example.context.is_empty()));
         assert!(examples
             .iter()
-            .any(|example| { tokenizer.decode(&example.context).contains("người dùng") }));
+            .any(|example| { tokenizer.decode(&example.context).contains("Người dùng") }));
     }
 
     #[test]
@@ -1111,7 +1114,7 @@ mod tests {
             n_layers: 1,
             max_seq_len: 64,
             ff_hidden_size: 16,
-            max_vocab: 160,
+            max_vocab: 256,
             seed: 91,
         };
         let (model, report) = train_transformer_instruction_model(&records, &config).unwrap();
@@ -1188,7 +1191,7 @@ mod tests {
             n_layers: 1,
             max_seq_len: 8,
             ff_hidden_size: 16,
-            max_vocab: 160,
+            max_vocab: 256,
             seed: 29,
         };
         let (model, report) = train_transformer_language_model(&texts, &config).unwrap();
@@ -1222,7 +1225,7 @@ mod tests {
             n_layers: 1,
             max_seq_len: 8,
             ff_hidden_size: 16,
-            max_vocab: 160,
+            max_vocab: 256,
             seed: 31,
         };
         let (model, report) = train_transformer_language_model(&texts, &config).unwrap();
@@ -1258,7 +1261,7 @@ mod tests {
             n_layers: 1,
             max_seq_len: 24,
             ff_hidden_size: 16,
-            max_vocab: 160,
+            max_vocab: 256,
             seed: 73,
         };
         let training = vec![

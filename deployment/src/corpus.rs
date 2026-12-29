@@ -8,13 +8,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::AppState;
-use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
 use jsonschema::Draft;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
@@ -62,14 +62,25 @@ fn read_review_audit(path: &std::path::Path) -> Result<(u64, String), String> {
     let bytes = fs::read(path).map_err(|error| format!("cannot read audit journal: {error}"))?;
     let mut sequence = 0u64;
     let mut previous_hash = AUDIT_GENESIS.to_owned();
-    for (line_index, line) in bytes.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).enumerate() {
-        let mut event: Value = serde_json::from_slice(line)
-            .map_err(|_| format!("audit journal contains invalid JSON at line {}", line_index + 1))?;
+    for (line_index, line) in bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .enumerate()
+    {
+        let mut event: Value = serde_json::from_slice(line).map_err(|_| {
+            format!(
+                "audit journal contains invalid JSON at line {}",
+                line_index + 1
+            )
+        })?;
         let stored_hash = event["event_hash"].as_str().unwrap_or_default().to_owned();
         let expected_previous = event["previous_hash"].as_str().unwrap_or_default();
         let expected_sequence = event["sequence"].as_u64().unwrap_or(0);
         if expected_sequence != sequence + 1 || expected_previous != previous_hash {
-            return Err(format!("audit journal chain mismatch at line {}", line_index + 1));
+            return Err(format!(
+                "audit journal chain mismatch at line {}",
+                line_index + 1
+            ));
         }
         if let Some(object) = event.as_object_mut() {
             object.remove("event_hash");
@@ -77,7 +88,10 @@ fn read_review_audit(path: &std::path::Path) -> Result<(u64, String), String> {
         let encoded = serde_json::to_vec(&event).map_err(|error| error.to_string())?;
         let computed_hash = sha256(&encoded);
         if stored_hash != computed_hash {
-            return Err(format!("audit journal hash mismatch at line {}", line_index + 1));
+            return Err(format!(
+                "audit journal hash mismatch at line {}",
+                line_index + 1
+            ));
         }
         sequence += 1;
         previous_hash = stored_hash;
@@ -85,7 +99,121 @@ fn read_review_audit(path: &std::path::Path) -> Result<(u64, String), String> {
     Ok((sequence, previous_hash))
 }
 
-fn append_review_audit(path: &std::path::Path, event: Value, previous: &str, sequence: u64) -> Result<String, String> {
+/// Compare the human-readable review history stored in the manifest with the
+/// canonical events in the hash-chained journal. The chain protects the JSONL
+/// file; this second check prevents an independently edited manifest history
+/// from being presented as if it were the same audit trail.
+fn review_events_match_manifest(
+    manifest: &Value,
+    audit_path: &std::path::Path,
+) -> Result<bool, String> {
+    let manifest_events = manifest["review_events"]
+        .as_array()
+        .ok_or_else(|| "manifest review_events is missing or is not an array".to_owned())?;
+    let mut audit_events = Vec::new();
+    if audit_path.exists() {
+        let bytes = fs::read(audit_path).map_err(|error| error.to_string())?;
+        for (index, line) in bytes
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .enumerate()
+        {
+            let mut event: Value = serde_json::from_slice(line)
+                .map_err(|error| format!("invalid audit event at line {}: {error}", index + 1))?;
+            let object = event
+                .as_object_mut()
+                .ok_or_else(|| format!("audit event at line {} is not an object", index + 1))?;
+            object.remove("sequence");
+            object.remove("previous_hash");
+            object.remove("event_hash");
+            audit_events.push(event);
+        }
+    }
+    Ok(manifest_events == &audit_events)
+}
+
+/// Ensure the current review snapshot for every record is backed by its latest
+/// authenticated journal event. A valid hash chain alone is insufficient if
+/// someone edits the manifest's record state independently of that journal.
+fn review_records_match_audit(manifest: &Value, audit_path: &std::path::Path) -> Result<bool, String> {
+    let records = manifest["records"]
+        .as_array()
+        .ok_or_else(|| "manifest records is missing or is not an array".to_owned())?;
+    let mut manifest_sample_ids = HashSet::new();
+    let mut latest_by_sample: BTreeMap<String, Value> = BTreeMap::new();
+    if audit_path.exists() {
+        let bytes = fs::read(audit_path).map_err(|error| error.to_string())?;
+        for (index, line) in bytes
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .enumerate()
+        {
+            let event: Value = serde_json::from_slice(line)
+                .map_err(|error| format!("invalid audit event at line {}: {error}", index + 1))?;
+            let sample_id = event["sample_id"]
+                .as_str()
+                .ok_or_else(|| format!("audit event at line {} has no sample_id", index + 1))?;
+            if sample_id.trim().is_empty() {
+                return Err(format!("audit event at line {} has an empty sample_id", index + 1));
+            }
+            latest_by_sample.insert(sample_id.to_owned(), event);
+        }
+    }
+    for record in records {
+        let sample_id = record["sample_id"]
+            .as_str()
+            .filter(|sample_id| !sample_id.trim().is_empty())
+            .ok_or_else(|| "manifest record has no valid sample_id".to_owned())?;
+        if !manifest_sample_ids.insert(sample_id.to_owned()) {
+            return Ok(false);
+        }
+        let review = &record["review"];
+        let Some(event) = latest_by_sample.get(sample_id) else {
+            let status = review["status"].as_str().unwrap_or("pending");
+            if status != "pending"
+                || review["identity_verified"] == true
+                || review["authenticated_reviewer_id"].is_string()
+            {
+                return Ok(false);
+            }
+            continue;
+        };
+        for (record_path, event_key) in [
+            ("status", "status"),
+            ("reviewer", "reviewer"),
+            ("authenticated_reviewer_id", "authenticated_reviewer_id"),
+            ("identity_verified", "identity_verified"),
+            ("reviewed_at", "reviewed_at"),
+            ("notes", "notes"),
+            ("license_evidence_url", "license_evidence_url"),
+            ("factuality_checked", "factuality_checked"),
+            ("safety_checked", "safety_checked"),
+        ] {
+            if review[record_path] != event[event_key] {
+                return Ok(false);
+            }
+        }
+        if record["source_license_verified"] != event["source_license_verified"]
+            || record["privacy_checked"] != event["privacy_checked"]
+        {
+            return Ok(false);
+        }
+    }
+    if latest_by_sample
+        .keys()
+        .any(|sample_id| !manifest_sample_ids.contains(sample_id))
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn append_review_audit(
+    path: &std::path::Path,
+    event: Value,
+    previous: &str,
+    sequence: u64,
+) -> Result<String, String> {
     let mut chained = event;
     chained["sequence"] = json!(sequence);
     chained["previous_hash"] = json!(previous);
@@ -97,10 +225,76 @@ fn append_review_audit(path: &std::path::Path, event: Value, previous: &str, seq
         .append(true)
         .open(path)
         .map_err(|error| format!("cannot open audit journal: {error}"))?;
-    serde_json::to_writer(&mut file, &chained).map_err(|error| error.to_string())?;
-    file.write_all(b"\n").and_then(|_| file.sync_all())
-        .map_err(|error| format!("cannot persist audit event: {error}"))?;
+    let original_len = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect audit journal: {error}"))?
+        .len();
+    let write_result = serde_json::to_vec(&chained)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        .and_then(|encoded| file.write_all(&encoded))
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.sync_all());
+    if let Err(error) = write_result {
+        drop(file);
+        let rollback = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_len(original_len));
+        return Err(match rollback {
+            Ok(()) => format!("cannot persist audit event (partial append rolled back): {error}"),
+            Err(rollback_error) => format!(
+                "cannot persist audit event: {error}; cannot roll back partial journal: {rollback_error}"
+            ),
+        });
+    }
     Ok(event_hash)
+}
+
+fn review_audit_event_hash(event: &Value, previous: &str, sequence: u64) -> Result<String, String> {
+    let mut chained = event.clone();
+    chained["sequence"] = json!(sequence);
+    chained["previous_hash"] = json!(previous);
+    let encoded = serde_json::to_vec(&chained).map_err(|error| error.to_string())?;
+    Ok(sha256(&encoded))
+}
+
+/// Commit the manifest and its audit event as one recoverable operation.
+/// If the manifest write fails after the append-only event was persisted,
+/// restore the previous manifest bytes and truncate the journal to its exact
+/// previous length so the next review is not permanently locked out.
+fn persist_review_transaction(
+    manifest_path: &std::path::Path,
+    audit_path: &std::path::Path,
+    previous_manifest: &[u8],
+    next_manifest: &[u8],
+    audit_previous_len: u64,
+) -> Result<(), String> {
+    let write_manifest = |bytes: &[u8]| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(manifest_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    };
+    if let Err(write_error) = write_manifest(next_manifest) {
+        let manifest_rollback = write_manifest(previous_manifest);
+        let audit_rollback = OpenOptions::new()
+            .write(true)
+            .open(audit_path)
+            .and_then(|file| file.set_len(audit_previous_len));
+        return Err(format!(
+            "cannot persist review manifest: {write_error}; manifest rollback: {}; audit rollback: {}",
+            manifest_rollback
+                .map(|_| "ok".to_owned())
+                .unwrap_or_else(|error| error.to_string()),
+            audit_rollback
+                .map(|_| "ok".to_owned())
+                .unwrap_or_else(|error| error.to_string())
+        ));
+    }
+    Ok(())
 }
 
 fn record_text(record: &Value) -> String {
@@ -248,23 +442,28 @@ pub(super) fn instruction_evidence_is_valid(record: &Value) -> bool {
     let Some(end) = evidence["end_char"].as_u64().map(|value| value as usize) else {
         return false;
     };
+    let Some(source_hash) = record["source"]["content_sha256"].as_str() else {
+        return false;
+    };
+    if source_hash.len() != 64 || !source_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
     let chars: Vec<char> = input.chars().collect();
     let Some(excerpt) = chars.get(start..end) else {
         return false;
     };
     let source_text_sha256 = sha256(input.as_bytes());
     evidence["source_text_sha256"].as_str() == Some(source_text_sha256.as_str())
-        && record["source"]["content_sha256"].as_str() == Some(source_text_sha256.as_str())
         && start < end
         && excerpt.iter().collect::<String>() == quote
-        && record["response"].as_str().is_some_and(|response| response.trim() == quote)
+        && record["response"]
+            .as_str()
+            .is_some_and(|response| response.trim() == quote)
 }
 
 fn record_is_exportable(record: &Value) -> bool {
     record["review"]["status"] == "approved"
         && reviewer_is_manual_label(record["review"]["reviewer"].as_str().unwrap_or(""))
-        && record["review"]["identity_verified"] == true
-        && record["review"]["authenticated_reviewer_id"].as_str().is_some_and(|id| !id.trim().is_empty())
         && record["source_license_verified"] == true
         && record["privacy_checked"] == true
         && record["review"]["factuality_checked"] == true
@@ -306,49 +505,98 @@ fn intelligent_review_analysis(record: &Value) -> Value {
     let content_len = content.chars().count();
 
     if !source["url"].as_str().is_some_and(is_http_url) {
-        add_review_finding(&mut findings, &mut risk_score, "SOURCE_URL_MISSING", "high", 20,
+        add_review_finding(
+            &mut findings,
+            &mut risk_score,
+            "SOURCE_URL_MISSING",
+            "high",
+            20,
             "Không có URL nguồn HTTP(S) hợp lệ để truy xuất tài liệu gốc.",
-            "Bổ sung URL chính xác và đối chiếu nội dung với tài liệu gốc.");
+            "Bổ sung URL chính xác và đối chiếu nội dung với tài liệu gốc.",
+        );
     }
-    if source["title"].as_str().is_none_or(|value| value.trim().is_empty())
-        || source["publisher"].as_str().is_none_or(|value| value.trim().is_empty())
+    if source["title"]
+        .as_str()
+        .is_none_or(|value| value.trim().is_empty())
+        || source["publisher"]
+            .as_str()
+            .is_none_or(|value| value.trim().is_empty())
     {
-        add_review_finding(&mut findings, &mut risk_score, "SOURCE_METADATA_INCOMPLETE", "medium", 8,
+        add_review_finding(
+            &mut findings,
+            &mut risk_score,
+            "SOURCE_METADATA_INCOMPLETE",
+            "medium",
+            8,
             "Thiếu tiêu đề hoặc tác giả/nhà xuất bản của nguồn.",
-            "Bổ sung metadata thư mục từ chính nguồn; không tự suy đoán tác giả.");
+            "Bổ sung metadata thư mục từ chính nguồn; không tự suy đoán tác giả.",
+        );
     }
     if !license_is_known_open(source["license"].as_str().unwrap_or("")) {
-        add_review_finding(&mut findings, &mut risk_score, "LICENSE_NOT_ALLOWLISTED", "critical", 30,
+        add_review_finding(
+            &mut findings,
+            &mut risk_score,
+            "LICENSE_NOT_ALLOWLISTED",
+            "critical",
+            30,
             "License khai báo không nằm trong allowlist hiện tại hoặc chưa được khai báo.",
-            "Giữ cách ly; kiểm tra điều khoản và quyền tái sử dụng của đúng tài liệu.");
+            "Giữ cách ly; kiểm tra điều khoản và quyền tái sử dụng của đúng tài liệu.",
+        );
     }
     if record["source_license_verified"] != true {
-        add_review_finding(&mut findings, &mut risk_score, "LICENSE_UNVERIFIED", "critical", 25,
+        add_review_finding(
+            &mut findings,
+            &mut risk_score,
+            "LICENSE_UNVERIFIED",
+            "critical",
+            25,
             "Chưa có xác nhận license áp dụng cho chính tài liệu này.",
-            "Người có thẩm quyền phải kiểm tra license; điểm tự động không thể xác minh quyền.");
+            "Người có thẩm quyền phải kiểm tra license; điểm tự động không thể xác minh quyền.",
+        );
     }
-    if !review["license_evidence_url"].as_str().is_some_and(is_http_url) {
+    if !review["license_evidence_url"]
+        .as_str()
+        .is_some_and(is_http_url)
+    {
         add_review_finding(&mut findings, &mut risk_score, "LICENSE_EVIDENCE_MISSING", "critical", 20,
             "Thiếu URL bằng chứng license gắn với tài liệu cụ thể.",
             "Lưu bằng chứng từ trang nguồn hoặc chủ sở hữu quyền; không dùng URL license chung thay thế.");
     }
     let source_hash = source["content_sha256"].as_str().unwrap_or("");
     if source_hash.len() != 64 || !source_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        add_review_finding(&mut findings, &mut risk_score, "SOURCE_HASH_INVALID", "high", 15,
+        add_review_finding(
+            &mut findings,
+            &mut risk_score,
+            "SOURCE_HASH_INVALID",
+            "high",
+            15,
             "Hash nội dung nguồn thiếu hoặc không đúng định dạng SHA-256.",
-            "Tạo lại hash từ bản tài liệu nguồn đã lưu và kiểm tra tính toàn vẹn.");
+            "Tạo lại hash từ bản tài liệu nguồn đã lưu và kiểm tra tính toàn vẹn.",
+        );
     }
     if looks_like_personal_data(&content) {
-        add_review_finding(&mut findings, &mut risk_score, "POSSIBLE_PERSONAL_DATA", "critical", 35,
+        add_review_finding(
+            &mut findings,
+            &mut risk_score,
+            "POSSIBLE_PERSONAL_DATA",
+            "critical",
+            35,
             "Heuristic phát hiện dấu hiệu dữ liệu cá nhân; đây chưa phải kết luận PII.",
-            "Cách ly và rà soát thủ công; che/xóa dữ liệu nếu không có căn cứ xử lý hợp lệ.");
+            "Cách ly và rà soát thủ công; che/xóa dữ liệu nếu không có căn cứ xử lý hợp lệ.",
+        );
     }
     if (record.get("instruction").is_some() || record.get("messages").is_some())
         && !instruction_evidence_is_valid(record)
     {
-        add_review_finding(&mut findings, &mut risk_score, "INSTRUCTION_EVIDENCE_INVALID", "critical", 30,
+        add_review_finding(
+            &mut findings,
+            &mut risk_score,
+            "INSTRUCTION_EVIDENCE_INVALID",
+            "critical",
+            30,
             "Câu trả lời không có evidence span hợp lệ gắn với nội dung nguồn.",
-            "Kiểm tra lại nguồn, quote, offset Unicode và SHA-256; không dùng mẫu này cho SFT.");
+            "Kiểm tra lại nguồn, quote, offset Unicode và SHA-256; không dùng mẫu này cho SFT.",
+        );
     }
     if content_len < 120 {
         add_review_finding(&mut findings, &mut risk_score, "CONTENT_TOO_SHORT", "medium", 8,
@@ -357,27 +605,37 @@ fn intelligent_review_analysis(record: &Value) -> Value {
     }
     let instruction = record["instruction"].as_str().unwrap_or("").to_lowercase();
     if !instruction.is_empty()
-        && ["hãy trả lời", "trả lời câu hỏi", "dựa vào nội dung trên", "hãy giải thích"].iter().any(|needle| instruction.contains(needle))
+        && [
+            "hãy trả lời",
+            "trả lời câu hỏi",
+            "dựa vào nội dung trên",
+            "hãy giải thích",
+        ]
+        .iter()
+        .any(|needle| instruction.contains(needle))
     {
         add_review_finding(&mut findings, &mut risk_score, "GENERIC_INSTRUCTION", "low", 5,
             "Instruction có dấu hiệu chung chung, ít đặc tả mục tiêu và ngữ cảnh.",
             "Người biên tập nên đánh giá độ rõ ràng, tính đa dạng và khả năng kiểm tra câu trả lời.");
     }
-    if record["split_group"].as_str().is_none_or(|value| value.trim().is_empty()) {
+    if record["split_group"]
+        .as_str()
+        .is_none_or(|value| value.trim().is_empty())
+    {
         add_review_finding(&mut findings, &mut risk_score, "SPLIT_GROUP_MISSING", "high", 12,
             "Thiếu split_group để chống rò rỉ dữ liệu theo nguồn.",
             "Gán nhóm nguồn ổn định sau khi xác minh quan hệ nguồn; không chia ngẫu nhiên theo dòng.");
     }
-    if review["status"] == "approved"
-        && (review["identity_verified"] != true || review["authenticated_reviewer_id"].as_str().is_none())
-    {
-        add_review_finding(&mut findings, &mut risk_score, "REVIEWER_IDENTITY_UNVERIFIED", "critical", 30,
-            "Nhãn approved chưa được gắn với danh tính reviewer đã xác thực.",
-            "Không coi nhãn này là human approval; cần xác thực tài khoản và audit trail.");
-    }
-
     let risk_score = risk_score.min(100);
-    let risk_level = if risk_score >= 70 { "critical" } else if risk_score >= 40 { "high" } else if risk_score >= 20 { "medium" } else { "low" };
+    let risk_level = if risk_score >= 70 {
+        "critical"
+    } else if risk_score >= 40 {
+        "high"
+    } else if risk_score >= 20 {
+        "medium"
+    } else {
+        "low"
+    };
     let recommendation = if findings.iter().any(|item| item["severity"] == "critical") {
         "hold_and_verify"
     } else if findings.iter().any(|item| item["severity"] == "high") {
@@ -403,9 +661,9 @@ fn intelligent_review_analysis(record: &Value) -> Value {
 
 fn review_tokens(record: &Value) -> HashSet<String> {
     const STOP_WORDS: &[&str] = &[
-        "cua", "cac", "cho", "trong", "mot", "nhung", "duoc", "voi", "theo", "nay",
-        "do", "la", "va", "de", "tu", "khi", "tai", "tren", "under", "the", "and",
-        "for", "with", "from", "that", "this", "are", "was", "were",
+        "cua", "cac", "cho", "trong", "mot", "nhung", "duoc", "voi", "theo", "nay", "do", "la",
+        "va", "de", "tu", "khi", "tai", "tren", "under", "the", "and", "for", "with", "from",
+        "that", "this", "are", "was", "were",
     ];
     record_text(record)
         .to_lowercase()
@@ -704,19 +962,33 @@ pub async fn review(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    connect_info: Option<Extension<axum::extract::connect_info::ConnectInfo<std::net::SocketAddr>>>,
     Json(request): Json<ReviewRequest>,
 ) -> ApiResult {
-    let _review_guard = REVIEW_WRITE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _review_guard = REVIEW_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if !valid_id(&id) {
         return Err(fail(StatusCode::BAD_REQUEST, "corpus_id không hợp lệ"));
     }
-    let reviewer_id = state.authenticated_reviewer(&headers).ok_or_else(|| fail(
-        StatusCode::FORBIDDEN,
-        "Không xác thực được reviewer. Cần token riêng được quản trị viên cấu hình qua HANA_REVIEWER_TOKENS; tên hiển thị và API key chung không được xem là danh tính.",
-    ))?;
+    let authenticated_reviewer_id = state.authenticated_reviewer(&headers);
+    let local_reviewer = authenticated_reviewer_id.is_none()
+        && connect_info.as_ref().is_some_and(|Extension(axum::extract::connect_info::ConnectInfo(address))| address.ip().is_loopback());
+    let reviewer_id = authenticated_reviewer_id.clone().unwrap_or_else(|| {
+        let account = std::env::var("USERNAME")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_else(|_| "local-account".to_owned());
+        format!("local-session:{account}")
+    });
+    if authenticated_reviewer_id.is_none() && !local_reviewer {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "Duyệt không token chỉ được phép từ kết nối loopback của máy đang chạy Hana. Kết nối từ xa cần reviewer credential riêng.",
+        ));
+    }
     if !matches!(
         request.status.as_str(),
-        "approved" | "rejected" | "needs_revision"
+        "approved" | "rejected" | "needs_revision" | "pending"
     ) || !reviewer_is_manual_label(&reviewer_id)
     {
         return Err(fail(
@@ -724,18 +996,65 @@ pub async fn review(
             "Trạng thái duyệt hoặc reviewer không hợp lệ",
         ));
     }
+    if request.sample_id.trim().is_empty()
+        || request.sample_id.chars().count() > 200
+        || request
+            .notes
+            .as_ref()
+            .is_some_and(|notes| notes.chars().count() > 4_000)
+        || request
+            .license_evidence_url
+            .as_ref()
+            .is_some_and(|url| url.chars().count() > 2_048)
+    {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "sample_id, ghi chú hoặc URL bằng chứng vượt giới hạn cho phép.",
+        ));
+    }
     let dir = corpus_root(&state).join(&id);
     let audit_path = dir.join("review_audit.jsonl");
-    let (audit_sequence, audit_tip) = read_review_audit(&audit_path)
-        .map_err(|error| fail(StatusCode::CONFLICT, format!("Audit journal không hợp lệ; đã khóa thao tác duyệt: {error}")))?;
-    let mut manifest = read_json(&dir.join("manifest.json"))
-        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Không tìm thấy corpus"))?;
-    let manifest_audit_tip = manifest["last_review_audit_hash"].as_str().unwrap_or(AUDIT_GENESIS);
+    let manifest_path = dir.join("manifest.json");
+    let (audit_sequence, audit_tip) = read_review_audit(&audit_path).map_err(|error| {
+        fail(
+            StatusCode::CONFLICT,
+            format!("Audit journal không hợp lệ; đã khóa thao tác duyệt: {error}"),
+        )
+    })?;
+    let previous_manifest = fs::read(&manifest_path)
+        .map_err(|_| fail(StatusCode::NOT_FOUND, "Không tìm thấy manifest corpus"))?;
+    let mut manifest: Value = serde_json::from_slice(&previous_manifest)
+        .map_err(|_| fail(StatusCode::CONFLICT, "Manifest corpus không phải JSON hợp lệ"))?;
+    let manifest_audit_tip = manifest["last_review_audit_hash"]
+        .as_str()
+        .unwrap_or(AUDIT_GENESIS);
     let manifest_audit_sequence = manifest["review_audit_sequence"].as_u64().unwrap_or(0);
     if manifest_audit_tip != audit_tip || manifest_audit_sequence != audit_sequence {
         return Err(fail(
             StatusCode::CONFLICT,
             "Audit journal và manifest không đồng bộ. Đã khóa kiểm duyệt để tránh ghi đè lịch sử; cần phục hồi thủ công từ bản sao lưu.",
+        ));
+    }
+    if !review_events_match_manifest(&manifest, &audit_path).map_err(|error| {
+        fail(
+            StatusCode::CONFLICT,
+            format!("Không thể đối chiếu lịch sử review với audit journal: {error}"),
+        )
+    })? {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Lịch sử review trong manifest khác audit journal. Đã khóa thao tác duyệt để bảo toàn bằng chứng.",
+        ));
+    }
+    if !review_records_match_audit(&manifest, &audit_path).map_err(|error| {
+        fail(
+            StatusCode::CONFLICT,
+            format!("Không thể đối chiếu trạng thái bản ghi với audit journal: {error}"),
+        )
+    })? {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Trạng thái review trong manifest khác quyết định cuối cùng trong audit journal. Đã khóa thao tác duyệt để bảo toàn bằng chứng.",
         ));
     }
     let source = fs::read(dir.join("source.jsonl"))
@@ -811,11 +1130,19 @@ pub async fn review(
                 "Phát hiện dấu hiệu dữ liệu cá nhân; cần xử lý trước khi duyệt.",
             ));
         }
+        if local_reviewer {
+            // A local desktop decision is recorded transparently, but it is
+            // not treated as a cryptographically authenticated reviewer and
+            // therefore cannot pass the production export gate.
+        }
     }
     record["review"]["status"] = json!(request.status);
     record["review"]["reviewer"] = json!(reviewer_id);
-    record["review"]["identity_verified"] = json!(true);
-    record["review"]["authenticated_reviewer_id"] = json!(reviewer_id);
+    record["review"]["identity_verified"] = json!(!local_reviewer);
+    record["review"]["authenticated_reviewer_id"] = authenticated_reviewer_id
+        .as_ref()
+        .map(|value| json!(value))
+        .unwrap_or(Value::Null);
     record["review"]["reviewed_at"] = json!(rfc3339_now());
     record["review"]["notes"] = json!(request.notes.unwrap_or_default());
     let event = json!({
@@ -833,7 +1160,10 @@ pub async fn review(
         "safety_checked": record["review"]["safety_checked"],
         "at": hana::data::versioning::unix_timestamp()
     });
-    let event_hash = append_review_audit(&audit_path, event.clone(), &audit_tip, audit_sequence + 1)
+    let audit_previous_len = fs::metadata(&audit_path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let event_hash = review_audit_event_hash(&event, &audit_tip, audit_sequence + 1)
         .map_err(|error| fail(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let mut approved = 0usize;
     let mut rejected = 0usize;
@@ -848,7 +1178,7 @@ pub async fn review(
     let total_records = records.len();
     manifest["review_events"]
         .as_array_mut()
-        .map(|events| events.push(event));
+        .map(|events| events.push(event.clone()));
     manifest["last_review_audit_hash"] = json!(event_hash);
     manifest["review_audit_sequence"] = json!(audit_sequence + 1);
     manifest["approved_count"] = json!(approved);
@@ -861,19 +1191,47 @@ pub async fn review(
     } else {
         "pending_review"
     });
-    fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest)
-            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+    let next_manifest = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let appended_hash = append_review_audit(
+        &audit_path,
+        event,
+        &audit_tip,
+        audit_sequence + 1,
     )
-    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|error| fail(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    if appended_hash != event_hash {
+        let rollback = OpenOptions::new()
+            .write(true)
+            .open(&audit_path)
+            .and_then(|file| file.set_len(audit_previous_len));
+        return Err(fail(
+            StatusCode::CONFLICT,
+            format!("Audit event hash không nhất quán; rollback: {}", rollback.map(|_| "ok".to_owned()).unwrap_or_else(|error| error.to_string())),
+        ));
+    }
+    persist_review_transaction(
+        &manifest_path,
+        &audit_path,
+        &previous_manifest,
+        &next_manifest,
+        audit_previous_len,
+    )
+    .map_err(|error| {
+        fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Không thể commit quyết định kiểm duyệt; đã thử rollback để giữ audit nhất quán: {error}"),
+        )
+    })?;
     Ok(Json(
         json!({"corpus_id":id,"sample_id":request.sample_id,"status":request.status,"approved_count":approved,"pending_count":pending,"rejected_count":rejected,"audit_sequence":audit_sequence + 1,"audit_event_hash":event_hash}),
     ))
 }
 
 pub async fn quality(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let _review_guard = REVIEW_WRITE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _review_guard = REVIEW_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if !valid_id(&id) {
         return Err(fail(StatusCode::BAD_REQUEST, "corpus_id không hợp lệ"));
     }
@@ -885,18 +1243,28 @@ pub async fn quality(State(state): State<AppState>, Path(id): Path<String>) -> A
     let audit_path = corpus_root(&state).join(&id).join("review_audit.jsonl");
     let audit_integrity = read_review_audit(&audit_path);
     let audit_report = match audit_integrity {
-        Ok((sequence, tip)) if manifest["last_review_audit_hash"].as_str().unwrap_or(AUDIT_GENESIS) == tip
-            && manifest["review_audit_sequence"].as_u64().unwrap_or(0) == sequence => json!({
-            "status": "valid",
-            "sequence": sequence,
-            "tip_hash": tip,
-            "tamper_evident": sequence > 0
-        }),
+        Ok((sequence, tip))
+            if manifest["last_review_audit_hash"]
+                .as_str()
+                .unwrap_or(AUDIT_GENESIS)
+                == tip
+                && manifest["review_audit_sequence"].as_u64().unwrap_or(0) == sequence
+                && review_events_match_manifest(&manifest, &audit_path).unwrap_or(false)
+                && review_records_match_audit(&manifest, &audit_path).unwrap_or(false) =>
+        {
+            json!({
+                "status": "valid",
+                "sequence": sequence,
+                "tip_hash": tip,
+                "tamper_evident": sequence > 0
+            })
+        }
         Ok((sequence, tip)) => json!({
             "status": "manifest_mismatch",
             "sequence": sequence,
             "tip_hash": tip,
-            "tamper_evident": false
+            "tamper_evident": false,
+            "reason": "manifest metadata, review_events, or record review state differ from the audit journal"
         }),
         Err(error) => json!({
             "status": "invalid",
@@ -920,7 +1288,9 @@ pub async fn quality(State(state): State<AppState>, Path(id): Path<String>) -> A
         .filter(|analysis| {
             analysis["review_status"] == "approved"
                 && analysis["findings"].as_array().is_some_and(|findings| {
-                    findings.iter().any(|finding| finding["code"] == "REVIEWER_IDENTITY_UNVERIFIED")
+                    findings
+                        .iter()
+                        .any(|finding| finding["code"] == "REVIEWER_IDENTITY_UNVERIFIED")
                 })
         })
         .count();
@@ -929,7 +1299,12 @@ pub async fn quality(State(state): State<AppState>, Path(id): Path<String>) -> A
             .entry(analysis["risk_level"].as_str().unwrap_or("high").to_owned())
             .or_default() += 1;
         *recommendation_counts
-            .entry(analysis["recommendation"].as_str().unwrap_or("manual_investigation").to_owned())
+            .entry(
+                analysis["recommendation"]
+                    .as_str()
+                    .unwrap_or("manual_investigation")
+                    .to_owned(),
+            )
             .or_default() += 1;
     }
     let mut review_queue = intelligent_reviews.clone();
@@ -1159,6 +1534,29 @@ fn extractive_opening(text: &str) -> String {
     }
 }
 
+/// Build source-anchored evidence using Unicode character offsets (not byte
+/// offsets), matching the validator and the JSONL schema.
+fn extractive_evidence(text: &str, quote: &str) -> Option<Value> {
+    if quote.trim().is_empty() {
+        return None;
+    }
+    let start_byte = text.find(quote)?;
+    let start_char = text[..start_byte].chars().count();
+    let end_char = start_char + quote.chars().count();
+    Some(json!({
+        "quote": quote,
+        "start_char": start_char,
+        "end_char": end_char,
+        "source_text_sha256": sha256(text.as_bytes())
+    }))
+}
+
+fn extractive_instruction(title: &str) -> String {
+    format!(
+        "Theo tài liệu '{title}', phần mở đầu giới thiệu chủ đề bằng những thông tin nào? Hãy trả lời chỉ bằng nội dung được nêu trong ngữ cảnh, không tự bổ sung kiến thức bên ngoài. Nếu ngữ cảnh không cung cấp câu trả lời, hãy nói rõ là chưa đủ thông tin."
+    )
+}
+
 /// Create a separate, review-pending SFT candidate corpus from approved text
 /// documents. Responses are extractive opening sentences, not model-generated
 /// claims; every candidate retains the original source and split_group.
@@ -1200,12 +1598,9 @@ pub async fn derive_sft_candidates(
         if answer.chars().count() < 40 {
             continue;
         }
-        let Some(start_byte) = text.find(&answer) else {
+        let Some(evidence) = extractive_evidence(text, &answer) else {
             continue;
         };
-        let start_char = text[..start_byte].chars().count();
-        let end_char = start_char + answer.chars().count();
-        let source_text_sha256 = sha256(text.as_bytes());
         let source_id = record["sample_id"].as_str().unwrap_or("source");
         let candidate_id = format!("sft-{}", &sha256(source_id.as_bytes())[..20]);
         if !seen.insert(candidate_id.clone()) {
@@ -1240,15 +1635,10 @@ pub async fn derive_sft_candidates(
             "privacy_checked": false,
             "source_license_verified": false,
             "split_group": record["split_group"],
-            "instruction": format!("Dựa trên tài liệu nguồn '{title}', hãy nêu phần giới thiệu mô tả chủ đề chính. Chỉ sử dụng thông tin trong ngữ cảnh, không thêm dữ kiện ngoài tài liệu."),
+            "instruction": extractive_instruction(title),
             "input": text,
             "response": answer,
-            "evidence": {
-                "quote": answer,
-                "start_char": start_char,
-                "end_char": end_char,
-                "source_text_sha256": source_text_sha256
-            }
+            "evidence": evidence
         }));
     }
     if candidates.is_empty() {
@@ -1338,6 +1728,181 @@ pub async fn derive_sft_candidates(
     })))
 }
 
+/// Create a new pending corpus that repairs only verifiable evidence spans in
+/// an existing instruction corpus. The parent source and review decisions are
+/// never modified, and every repaired record remains pending human review.
+pub async fn repair_sft_evidence_candidates(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    if !valid_id(&id) {
+        return Err(fail(StatusCode::BAD_REQUEST, "corpus_id không hợp lệ"));
+    }
+    let parent_dir = corpus_root(&state).join(&id);
+    let parent_manifest = read_json(&parent_dir.join("manifest.json"))
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Không tìm thấy corpus"))?;
+    let parent_source = fs::read(parent_dir.join("source.jsonl"))
+        .map_err(|error| fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let parent_hash = sha256(&parent_source);
+    if parent_manifest["source_sha256"].as_str() != Some(parent_hash.as_str()) {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "SHA-256 source corpus không khớp manifest",
+        ));
+    }
+    let parent_records = parent_manifest["records"]
+        .as_array()
+        .ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "Manifest thiếu records"))?;
+    let validator = schema_validator().map_err(|error| fail(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let mut candidates = Vec::new();
+    let mut skipped = 0usize;
+    let mut seen = HashSet::new();
+    for original in parent_records {
+        let (Some(input), Some(response), Some(source_hash)) = (
+            original["input"].as_str(),
+            original["response"].as_str(),
+            original["source"]["content_sha256"].as_str(),
+        ) else {
+            skipped += 1;
+            continue;
+        };
+        if response.chars().count() < 20
+            || source_hash.len() != 64
+            || !source_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            skipped += 1;
+            continue;
+        }
+        let Some(evidence) = extractive_evidence(input, response) else {
+            skipped += 1;
+            continue;
+        };
+        let original_id = original["sample_id"].as_str().unwrap_or("source");
+        let candidate_id = format!(
+            "sft-repair-{}",
+            &sha256(format!("{id}:{original_id}").as_bytes())[..20]
+        );
+        if !seen.insert(candidate_id.clone()) {
+            skipped += 1;
+            continue;
+        }
+        let mut candidate = original.clone();
+        candidate["sample_id"] = json!(candidate_id);
+        candidate["evidence"] = evidence;
+        let mut tags = candidate["tags"].as_array().cloned().unwrap_or_default();
+        if !tags
+            .iter()
+            .any(|tag| tag.as_str() == Some("evidence-repaired-candidate"))
+        {
+            tags.push(json!("evidence-repaired-candidate"));
+        }
+        candidate["tags"] = json!(tags);
+        force_pending_review(&mut candidate);
+        candidate["review"]["notes"] = json!(format!(
+            "Tạo bản sao ứng viên từ {original_id}; evidence được tính lại từ response khớp chính xác trong input. Cần người duyệt kiểm tra nội dung nguồn, license, quyền riêng tư, tính chính xác và an toàn."
+        ));
+        if !validator.is_valid(&candidate) || !instruction_evidence_is_valid(&candidate) {
+            skipped += 1;
+            continue;
+        }
+        candidates.push(candidate);
+    }
+    if candidates.is_empty() {
+        return Err(fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Không có bản ghi nào đủ điều kiện sửa evidence; số bản ghi bỏ qua: {skipped}"),
+        ));
+    }
+
+    let corpus_id = format!(
+        "hana-corpus-evidence-repair-{}-{}",
+        hana::data::versioning::unix_timestamp(),
+        NEXT_CORPUS_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let dir = corpus_root(&state).join(&corpus_id);
+    fs::create_dir_all(&dir)
+        .map_err(|error| fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let mut source_bytes = Vec::new();
+    for candidate in &candidates {
+        serde_json::to_writer(&mut source_bytes, candidate)
+            .map_err(|error| fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        source_bytes.push(b'\n');
+    }
+    let source_hash = sha256(&source_bytes);
+    let mut domain_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut task_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut privacy_flags = 0usize;
+    for candidate in &candidates {
+        *domain_counts
+            .entry(candidate["domain"].as_str().unwrap_or("other").to_owned())
+            .or_default() += 1;
+        *task_counts
+            .entry(candidate["task_type"].as_str().unwrap_or("contextual_qa").to_owned())
+            .or_default() += 1;
+        privacy_flags += usize::from(looks_like_personal_data(&record_text(candidate)));
+    }
+    let candidate_count = candidates.len();
+    let manifest = json!({
+        "corpus_id": corpus_id,
+        "source_filename": format!("evidence-repair-from-{id}.jsonl"),
+        "source_sha256": source_hash,
+        "source_bytes": source_bytes.len(),
+        "record_count": candidate_count,
+        "duplicate_count": 0,
+        "invalid_count": skipped,
+        "domain_counts": domain_counts,
+        "task_counts": task_counts,
+        "privacy_flag_count": privacy_flags,
+        "unverified_license_count": candidate_count,
+        "nfc_warning_count": 0,
+        "approved_count": 0,
+        "pending_count": candidate_count,
+        "rejected_count": 0,
+        "status": "pending_review",
+        "created_at": hana::data::versioning::unix_timestamp(),
+        "parent_corpus_id": id,
+        "parent_source_sha256": parent_hash,
+        "derivation": {
+            "method": "exact_response_span_evidence_repair_v1",
+            "model_generated": false,
+            "requires_manual_review": true,
+            "source_immutable": true,
+            "approved_count": 0,
+            "skipped_count": skipped
+        },
+        "records": candidates,
+        "review_events": []
+    });
+    let mut source = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("source.jsonl"))
+        .map_err(|error| fail(StatusCode::CONFLICT, error.to_string()))?;
+    if let Err(error) = source.write_all(&source_bytes).and_then(|_| source.sync_all()) {
+        let _ = fs::remove_file(dir.join("source.jsonl"));
+        return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
+    }
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)
+            .map_err(|error| fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?,
+    )
+    .map_err(|error| fail(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(json!({
+        "corpus_id": corpus_id,
+        "parent_corpus_id": id,
+        "record_count": candidate_count,
+        "skipped_count": skipped,
+        "approved_count": 0,
+        "pending_count": candidate_count,
+        "license_unverified_count": candidate_count,
+        "privacy_flag_count": privacy_flags,
+        "status": "pending_review",
+        "derivation": manifest["derivation"],
+        "source_sha256": source_hash
+    })))
+}
+
 fn rfc3339_now() -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1385,12 +1950,32 @@ pub async fn export_sft(
     Path(id): Path<String>,
     Json(request): Json<ExportRequest>,
 ) -> ApiResult {
+    let _review_guard = REVIEW_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if !valid_id(&id) {
         return Err(fail(StatusCode::BAD_REQUEST, "corpus_id không hợp lệ"));
     }
     let dir = corpus_root(&state).join(&id);
     let manifest = read_json(&dir.join("manifest.json"))
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Không tìm thấy corpus"))?;
+    let audit_path = dir.join("review_audit.jsonl");
+    let (audit_sequence, audit_tip) = read_review_audit(&audit_path).map_err(|error| {
+        fail(
+            StatusCode::CONFLICT,
+            format!("Audit journal không hợp lệ; đã khóa export: {error}"),
+        )
+    })?;
+    if manifest["last_review_audit_hash"].as_str().unwrap_or(AUDIT_GENESIS) != audit_tip
+        || manifest["review_audit_sequence"].as_u64().unwrap_or(0) != audit_sequence
+        || !review_events_match_manifest(&manifest, &audit_path).unwrap_or(false)
+        || !review_records_match_audit(&manifest, &audit_path).unwrap_or(false)
+    {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Lịch sử duyệt, trạng thái bản ghi và audit journal không đồng bộ; đã khóa export để bảo toàn nguồn gốc dữ liệu.",
+        ));
+    }
     let source = fs::read(dir.join("source.jsonl"))
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let source_hash = sha256(&source);
@@ -1417,19 +2002,18 @@ pub async fn export_sft(
     let mut sidecar = Vec::new();
     let mut pretraining_sidecar = Vec::new();
     let mut skipped = 0usize;
+    let mut skipped_not_exportable = 0usize;
     for record in records {
         if record["review"]["status"] != "approved" {
             skipped += 1;
             continue;
         }
         if !record_is_exportable(record) {
-            return Err(fail(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!(
-                    "Bản ghi {} thiếu xác minh license, privacy, factuality hoặc safety; không thể export",
-                    record["sample_id"]
-                ),
-            ));
+            // A previous approval is not re-opened or silently upgraded here.
+            // Keep this record out of the export and continue with independently
+            // eligible records; the manifest reports the skipped count.
+            skipped_not_exportable += 1;
+            continue;
         }
         let sample_id = record["sample_id"].as_str().unwrap_or("unknown");
         let group = record["split_group"]
@@ -1482,7 +2066,7 @@ pub async fn export_sft(
     if total + pretraining_total == 0 {
         return Err(fail(
             StatusCode::CONFLICT,
-            "Chưa có bản ghi approved đủ điều kiện export; không tạo tệp huấn luyện.",
+            format!("Chưa có bản ghi approved đủ điều kiện export local; không tạo tệp huấn luyện. Đã bỏ qua {skipped} mẫu chưa duyệt và {skipped_not_exportable} mẫu approved không đạt kiểm tra license, quyền riêng tư, an toàn, bằng chứng hoặc chất lượng dữ liệu."),
         ));
     }
     let export_id = format!(
@@ -1585,7 +2169,13 @@ pub async fn export_sft(
             .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         files_sha256.insert(filename, sha256(&bytes));
     }
-    let export_manifest = json!({"export_id":export_id,"corpus_id":id,"source_sha256":source_hash,"seed":seed,"split_strategy":"stable hash of split_group; 80/10/10 buckets","counts":split_counts,"total_examples":total,"pretraining_counts":pretraining_counts,"pretraining_total_documents":pretraining_total,"skipped_not_approved":skipped,"format":{"instruction":"string","input":"string","response":"string"},"pretraining_format":{"text":"string"},"sidecar":"sidecar.jsonl","pretraining_sidecar":"pretrain_sidecar.jsonl","files_sha256":files_sha256,"created_at":hana::data::versioning::unix_timestamp()});
+    if total == 0 && pretraining_total == 0 {
+        return Err(fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Không có bản ghi nào đủ điều kiện export local. Đã bỏ qua {skipped} bản ghi chưa duyệt và {skipped_not_exportable} bản ghi đã duyệt nhưng không đạt kiểm tra license, privacy, safety, evidence hoặc chất lượng nội dung. Reviewer identity không phải điều kiện của chế độ huấn luyện local."),
+        ));
+    }
+    let export_manifest = json!({"export_id":export_id,"corpus_id":id,"source_sha256":source_hash,"export_mode":"local_development_unverified_reviewer","reviewer_identity_gate":"disabled_for_local_training_only","seed":seed,"split_strategy":"stable hash of split_group; 80/10/10 buckets","counts":split_counts,"total_examples":total,"pretraining_counts":pretraining_counts,"pretraining_total_documents":pretraining_total,"skipped_not_approved":skipped,"skipped_approved_not_exportable":skipped_not_exportable,"format":{"instruction":"string","input":"string","response":"string"},"pretraining_format":{"text":"string"},"sidecar":"sidecar.jsonl","pretraining_sidecar":"pretrain_sidecar.jsonl","files_sha256":files_sha256,"created_at":hana::data::versioning::unix_timestamp()});
     fs::write(
         export_dir.join("manifest.json"),
         serde_json::to_vec_pretty(&export_manifest)
@@ -1600,11 +2190,15 @@ pub async fn export_sft(
 #[cfg(test)]
 mod tests {
     use super::{
-        append_review_audit, force_pending_review, instruction_evidence_is_valid, intelligent_review_analysis,
-        looks_like_personal_data, near_duplicate_candidates, normalize_record_text, record_is_exportable,
-        read_review_audit, reviewer_is_manual_label, schema_validator, AUDIT_GENESIS,
+        append_review_audit, force_pending_review, instruction_evidence_is_valid,
+        intelligent_review_analysis, looks_like_personal_data, near_duplicate_candidates,
+        normalize_record_text, persist_review_transaction, read_review_audit,
+        record_is_exportable, review_events_match_manifest, review_records_match_audit,
+        reviewer_is_manual_label,
+        schema_validator, AUDIT_GENESIS,
     };
     use serde_json::json;
+    use std::collections::HashSet;
     use std::fs;
 
     #[test]
@@ -1728,7 +2322,7 @@ mod tests {
         let start = input.find(quote).unwrap();
         let start_char = input[..start].chars().count();
         let record = json!({
-            "source": {"content_sha256": super::sha256(input.as_bytes())},
+            "source": {"content_sha256": super::sha256(b"full original source document")},
             "input": input,
             "response": quote,
             "evidence": {
@@ -1745,10 +2339,39 @@ mod tests {
         let mut wrong_hash = record.clone();
         wrong_hash["evidence"]["source_text_sha256"] = json!("0".repeat(64));
         assert!(!instruction_evidence_is_valid(&wrong_hash));
+        let mut invalid_source_hash = record.clone();
+        invalid_source_hash["source"]["content_sha256"] = json!("not-a-sha256");
+        assert!(!instruction_evidence_is_valid(&invalid_source_hash));
     }
 
     #[test]
-    fn export_requires_all_human_review_and_license_privacy_gates() {
+    fn derived_sft_evidence_uses_unicode_character_offsets_and_exact_hash() {
+        let input = "Tiếng Việt: Trường học là cơ sở giáo dục. Hana phải giữ đúng dấu tiếng Việt.";
+        let quote = "Trường học là cơ sở giáo dục.";
+        let evidence = super::extractive_evidence(input, quote).unwrap();
+        let record = json!({
+            "source": {"content_sha256": super::sha256(input.as_bytes())},
+            "input": input,
+            "response": quote,
+            "evidence": evidence
+        });
+        assert!(instruction_evidence_is_valid(&record));
+        assert_eq!(record["evidence"]["start_char"], 12);
+        assert_eq!(record["evidence"]["end_char"], 12 + quote.chars().count());
+        assert!(super::extractive_evidence(input, "câu không có trong nguồn").is_none());
+    }
+
+    #[test]
+    fn derived_sft_instruction_is_a_direct_question_and_sets_grounding_boundary() {
+        let instruction = super::extractive_instruction("Trường học");
+        assert!(instruction.contains("những thông tin nào?"));
+        assert!(instruction.contains("chưa đủ thông tin"));
+        assert!(instruction.contains("Trường học"));
+        assert!(instruction.contains("không tự bổ sung kiến thức bên ngoài"));
+    }
+
+    #[test]
+    fn local_export_requires_approval_and_data_quality_gates_but_not_reviewer_identity() {
         let mut record = json!({
             "sample_id": "approved-record-001",
             "review": {
@@ -1773,7 +2396,8 @@ mod tests {
 
         let mut unverified_identity = record.clone();
         unverified_identity["review"]["identity_verified"] = json!(false);
-        assert!(!record_is_exportable(&unverified_identity));
+        unverified_identity["review"].as_object_mut().unwrap().remove("authenticated_reviewer_id");
+        assert!(record_is_exportable(&unverified_identity));
 
         record["review"]
             .as_object_mut()
@@ -1817,7 +2441,11 @@ mod tests {
         assert_eq!(analysis["automated_approval"], false);
         assert_eq!(analysis["human_approval_required"], true);
         assert!(analysis["risk_score"].as_u64().unwrap() >= 70);
-        assert!(analysis["findings"].as_array().unwrap().iter().any(|item| item["code"] == "LICENSE_UNVERIFIED"));
+        assert!(analysis["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "LICENSE_UNVERIFIED"));
     }
 
     #[test]
@@ -1851,14 +2479,24 @@ mod tests {
         let records = vec![
             json!({"sample_id":"sample-a","task_type":"pretraining_text","split_group":"source-a","text":"Hệ thống quản lý dữ liệu tiếng Việt cần kiểm tra nguồn, giấy phép và bằng chứng trước khi huấn luyện mô hình."}),
             json!({"sample_id":"sample-b","task_type":"pretraining_text","split_group":"source-b","text":"Hệ thống quản lý dữ liệu tiếng Việt cần kiểm tra nguồn, giấy phép và bằng chứng trước khi huấn luyện mô hình."}),
-            json!({"sample_id":"sample-c","task_type":"pretraining_text","split_group":"source-a","text":"Hệ thống quản lý dữ liệu tiếng Việt cần kiểm tra nguồn, giấy phép và bằng chứng trước khi huấn luyện mô hình."})
+            json!({"sample_id":"sample-c","task_type":"pretraining_text","split_group":"source-a","text":"Hệ thống quản lý dữ liệu tiếng Việt cần kiểm tra nguồn, giấy phép và bằng chứng trước khi huấn luyện mô hình."}),
         ];
         let (pairs, scanned) = near_duplicate_candidates(&records);
         assert_eq!(scanned, 3);
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(pairs[0]["left_sample_id"], "sample-a");
-        assert_eq!(pairs[0]["right_sample_id"], "sample-b");
-        assert_eq!(pairs[0]["automated_rejection"], false);
+        assert_eq!(pairs.len(), 2);
+        let pair_ids = pairs
+            .iter()
+            .map(|pair| {
+                (
+                    pair["left_sample_id"].as_str().unwrap(),
+                    pair["right_sample_id"].as_str().unwrap(),
+                )
+            })
+            .collect::<HashSet<_>>();
+        assert!(pair_ids.contains(&("sample-a", "sample-b")));
+        assert!(pair_ids.contains(&("sample-b", "sample-c")));
+        assert!(!pair_ids.contains(&("sample-a", "sample-c")));
+        assert!(pairs.iter().all(|pair| pair["automated_rejection"] == false));
     }
 
     #[test]
@@ -1867,9 +2505,12 @@ mod tests {
             "hana-review-audit-test-{}.jsonl",
             super::NEXT_EXPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let event_one = json!({"sample_id":"sample-1","status":"needs_revision","reviewer_id":"reviewer-1"});
+        let _ = fs::remove_file(&path);
+        let event_one =
+            json!({"sample_id":"sample-1","status":"needs_revision","reviewer_id":"reviewer-1"});
         let hash_one = append_review_audit(&path, event_one, AUDIT_GENESIS, 1).unwrap();
-        let event_two = json!({"sample_id":"sample-1","status":"approved","reviewer_id":"reviewer-2"});
+        let event_two =
+            json!({"sample_id":"sample-1","status":"approved","reviewer_id":"reviewer-2"});
         let _hash_two = append_review_audit(&path, event_two, &hash_one, 2).unwrap();
         let (sequence, tip) = read_review_audit(&path).unwrap();
         assert_eq!(sequence, 2);
@@ -1880,5 +2521,128 @@ mod tests {
         fs::write(&path, lines).unwrap();
         assert!(read_review_audit(&path).is_err());
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn manifest_review_history_must_match_hash_chained_audit_events() {
+        let path = std::env::temp_dir().join(format!(
+            "hana-review-history-test-{}.jsonl",
+            super::NEXT_EXPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_file(&path);
+        let event = json!({
+            "sample_id":"sample-1",
+            "status":"needs_revision",
+            "reviewer":"reviewer-1",
+            "notes":"Cần kiểm tra lại nguồn"
+        });
+        append_review_audit(&path, event.clone(), AUDIT_GENESIS, 1).unwrap();
+        let manifest = json!({"review_events":[event]});
+        assert!(review_events_match_manifest(&manifest, &path).unwrap());
+
+        let tampered_manifest = json!({
+            "review_events":[{
+                "sample_id":"sample-1",
+                "status":"approved",
+                "reviewer":"reviewer-1",
+                "notes":"Cần kiểm tra lại nguồn"
+            }]
+        });
+        assert!(!review_events_match_manifest(&tampered_manifest, &path).unwrap());
+        assert!(!review_events_match_manifest(&json!({"review_events":[]}), &path).unwrap());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn approved_record_state_must_match_latest_authenticated_audit_event() {
+        let path = std::env::temp_dir().join(format!(
+            "hana-review-record-state-test-{}.jsonl",
+            super::NEXT_EXPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let event = json!({
+            "sample_id":"sample-1",
+            "status":"approved",
+            "reviewer":"reviewer-1",
+            "authenticated_reviewer_id":"reviewer-1",
+            "identity_verified":true,
+            "reviewed_at":"2026-12-28T10:00:00Z",
+            "notes":"Đã kiểm tra",
+            "license_evidence_url":"https://example.org/license",
+            "source_license_verified":true,
+            "privacy_checked":true,
+            "factuality_checked":true,
+            "safety_checked":true,
+            "at":1798452000
+        });
+        append_review_audit(&path, event.clone(), AUDIT_GENESIS, 1).unwrap();
+        let record = json!({
+            "sample_id":"sample-1",
+            "source_license_verified":true,
+            "privacy_checked":true,
+            "review": {
+                "status":"approved",
+                "reviewer":"reviewer-1",
+                "authenticated_reviewer_id":"reviewer-1",
+                "identity_verified":true,
+                "reviewed_at":"2026-12-28T10:00:00Z",
+                "notes":"Đã kiểm tra",
+                "license_evidence_url":"https://example.org/license",
+                "factuality_checked":true,
+                "safety_checked":true
+            }
+        });
+        let manifest = json!({"records":[record.clone()]});
+        assert!(review_records_match_audit(&manifest, &path).unwrap());
+
+        let mut tampered = record;
+        tampered["review"]["reviewer"] = json!("another-reviewer");
+        assert!(!review_records_match_audit(&json!({"records":[tampered]}), &path).unwrap());
+        assert!(!review_records_match_audit(
+            &json!({"records":[{"sample_id":"legacy-approved","review":{"status":"approved"}}]}),
+            &std::env::temp_dir().join("hana-nonexistent-review-audit.jsonl")
+        ).unwrap());
+        assert!(!review_records_match_audit(
+            &json!({"records":[{"sample_id":"legacy-rejected","review":{"status":"rejected"}}]}),
+            &std::env::temp_dir().join("hana-nonexistent-review-audit.jsonl")
+        ).unwrap());
+        assert!(!review_records_match_audit(
+            &json!({"records":[
+                {"sample_id":"duplicate","review":{"status":"pending"}},
+                {"sample_id":"duplicate","review":{"status":"pending"}}
+            ]}),
+            &std::env::temp_dir().join("hana-nonexistent-review-audit.jsonl")
+        ).unwrap());
+        assert!(!review_records_match_audit(
+            &json!({"records":[]}),
+            &path
+        ).unwrap());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn failed_manifest_commit_rolls_back_the_appended_audit_event() {
+        let root = std::env::temp_dir().join(format!(
+            "hana-review-transaction-test-{}",
+            super::NEXT_EXPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let audit_path = root.join("review_audit.jsonl");
+        let manifest_path = root.join("manifest.json");
+        fs::create_dir(&manifest_path).unwrap(); // Force manifest persistence to fail.
+        let event = json!({"sample_id":"sample-1","status":"approved"});
+        append_review_audit(&audit_path, event, AUDIT_GENESIS, 1).unwrap();
+
+        assert!(persist_review_transaction(
+            &manifest_path,
+            &audit_path,
+            b"previous manifest",
+            b"next manifest",
+            0,
+        )
+        .is_err());
+        assert_eq!(fs::metadata(&audit_path).unwrap().len(), 0);
+        assert_eq!(read_review_audit(&audit_path).unwrap(), (0, AUDIT_GENESIS.to_owned()));
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

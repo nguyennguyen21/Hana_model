@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use axum::body::{to_bytes, Body};
+use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use axum::Router;
@@ -46,6 +47,16 @@ fn demo_state(loaded: bool) -> AppState {
     AppState::from_checkpoint(
         PathBuf::from("demo-checkpoint.json"),
         loaded.then(demo_checkpoint),
+    )
+}
+
+const TEST_REVIEWER_TOKEN: &str = "integration-test-reviewer-token-0123456789abcdef";
+
+fn reviewer_app(root: &Path) -> Router {
+    build_router(
+        demo_state(false)
+            .with_root(root)
+            .with_reviewer_token("integration-test-reviewer", TEST_REVIEWER_TOKEN),
     )
 }
 
@@ -107,6 +118,17 @@ async fn send_with_headers(
         .oneshot(builder.body(body).unwrap())
         .await
         .unwrap()
+}
+
+async fn send_reviewer(app: &Router, uri: &str, body: &str) -> Response {
+    send_with_headers(
+        app,
+        "POST",
+        uri,
+        Some(body),
+        &[("x-hana-reviewer-token", TEST_REVIEWER_TOKEN)],
+    )
+    .await
 }
 
 async fn send_raw_upload(
@@ -1061,7 +1083,7 @@ async fn dashboard_api_and_static_assets_serve_workspace_data() {
     assert!(html.contains("data-view=\"monitor\""));
     assert!(html.contains("data-view=\"chat\""));
     assert!(!html.contains("data-view=\"overview\""));
-    assert!(!html.contains("data-view=\"language\""));
+    assert!(html.contains("data-view=\"corpus\""));
     assert!(!html.contains("data-view=\"images\""));
 
     let response = send(&app, get_request("/assets/app.js")).await;
@@ -1084,40 +1106,18 @@ async fn dashboard_api_and_static_assets_serve_workspace_data() {
     assert!(js.contains("/api/overview"));
     assert!(js.contains("dataset-upload-form"));
     assert!(js.contains("/api/training/run"));
-    assert!(js.contains("PRIMARY_VIEWS = new Set([\"input\", \"monitor\", \"chat\"]);"));
-    assert!(js.contains(
-        "body: { dataset_id: result.dataset_id, request_id: trainingRequestId, auto: true }"
-    ));
-    assert!(js.contains("trainingHistoryPanel"));
-    assert!(js.contains("[429, 503].includes(trainError.status)"));
-    assert!(js.contains("instruction-chat-form"));
-    assert!(js.contains("/api/evaluation/run"));
-    assert!(js.contains("/api/language/train"));
-    assert!(js.contains("/api/language/generate"));
-    assert!(js.contains("Bigram là baseline"));
-    assert!(js.contains("transformer-train-form"));
-    assert!(js.contains("/api/language/transformer/train"));
-    assert!(js.contains("/api/language/transformer/generate"));
-    assert!(js.contains("instruction-train-form"));
-    assert!(js.contains("instruction-dataset-upload-form"));
-    assert!(js.contains("/api/language/datasets/upload"));
-    assert!(js.contains("instruction-dataset-select"));
-    assert!(js.contains("preview-instruction-dataset"));
-    assert!(js.contains("instruction-dataset-search-form"));
-    assert!(js.contains("Lịch sử huấn luyện Instruction SFT"));
-    assert!(js.contains("instruction-record-editor-form"));
-    assert!(js.contains("instruction-split-form"));
-    assert!(js.contains("Training Experiment Manager"));
-    assert!(js.contains("Hana Evaluation Center"));
-    assert!(js.contains("evaluation-rating-form"));
-    assert!(js.contains("/api/language/transformer/chat/train"));
-    assert!(js.contains("/api/language/conversations"));
-    assert!(js.contains("text/event-stream"));
-    assert!(js.contains("streamInstructionMessage"));
-    assert!(js.contains("/api/language/memories"));
-    assert!(js.contains("Experimental · isolated"));
-    assert!(js.contains("causal multi-head self-attention"));
-    assert!(js.contains("Hana Results Chat"));
+    assert!(js.contains("PRIMARY_VIEWS = new Set("));
+    assert!(js.contains("renderLanguageOperations"));
+    assert!(js.contains("MONITOR_REFRESH_MS = 5000"));
+    assert!(js.contains("renderCorpusReviewForm"));
+    assert!(js.contains("review-corpus-record"));
+    assert!(js.contains("bulk-approve-corpus"));
+    assert!(js.contains("Bạn xác nhận đã đọc và kiểm tra TỪNG mẫu"));
+    assert!(js.contains("corpus-review-form"));
+    assert!(js.contains("Phê duyệt"));
+    assert!(js.contains("needs_revision"));
+    assert!(js.contains("Lịch sử kiểm duyệt"));
+    assert!(js.contains("Kiểm tra tự động"));
 
     let response = send(&app, get_request("/assets/style.css")).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -1235,7 +1235,7 @@ async fn transformer_trains_from_random_initialization_saves_checkpoint_and_gene
         "n_layers": 2,
         "max_seq_len": 8,
         "ff_hidden_size": 16,
-        "max_vocab": 160,
+        "max_vocab": 256,
         "seed": 23
     });
     let response =
@@ -1324,7 +1324,7 @@ async fn instruction_model_direct_sft_is_isolated_from_production_chat() {
         "n_layers": 1,
         "max_seq_len": 64,
         "ff_hidden_size": 16,
-        "max_vocab": 160,
+        "max_vocab": 256,
         "seed": 91
     });
     let response = send_transformer_training(
@@ -1595,7 +1595,7 @@ async fn instruction_dataset_upload_deduplicates_versions_and_trains_by_dataset_
         "n_layers": 1,
         "max_seq_len": 48,
         "ff_hidden_size": 16,
-        "max_vocab": 160,
+        "max_vocab": 256,
         "seed": 12
     });
     let response = send_transformer_training(
@@ -1940,7 +1940,7 @@ async fn chat_conversations_and_explicit_memories_are_persisted_independently() 
 }
 
 #[tokio::test]
-async fn chat_without_instruction_checkpoint_does_not_persist_a_ghost_user_turn() {
+async fn chat_without_instruction_checkpoint_uses_safe_deterministic_fallback() {
     let temp = tempfile::tempdir().unwrap();
     let app = build_router(demo_state(false).with_root(temp.path()));
 
@@ -1966,7 +1966,7 @@ async fn chat_without_instruction_checkpoint_does_not_persist_a_ghost_user_turn(
         ),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.status(), StatusCode::OK);
 
     let checkpoint_dir = temp.path().join("models/language/chat");
     fs::create_dir_all(&checkpoint_dir).unwrap();
@@ -1992,10 +1992,11 @@ async fn chat_without_instruction_checkpoint_does_not_persist_a_ghost_user_turn(
     )
     .await;
     assert_eq!(detail.status(), StatusCode::OK);
-    assert!(json_body(detail).await["messages"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    let messages = json_body(detail).await["messages"].as_array().unwrap().clone();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["content"], "Xin chào Hana");
+    assert_eq!(messages[1]["role"], "assistant");
 }
 
 #[tokio::test]
@@ -2037,13 +2038,19 @@ async fn conversation_pipeline_readiness_reports_corpus_blockers_without_trainin
     let status = json_body(response).await;
     let pipeline = &status["conversation_pipeline"];
     assert_eq!(pipeline["chat_ready"], false);
-    assert_eq!(pipeline["generation_backend"], "hana_native_transformer_checkpoint");
+    assert_eq!(
+        pipeline["generation_backend"],
+        "hana_native_transformer_checkpoint"
+    );
     assert_eq!(pipeline["trained_from_scratch"], true);
     assert_eq!(pipeline["external_llm_provider"], false);
     assert_eq!(status["ollama_required"], false);
     assert_eq!(status["model_origin"], "hana_random_initialization");
     assert_eq!(status["model_type"], "hana_native_language_model_suite");
-    assert_eq!(status["primary_chat_model_type"], "hana_decoder_only_transformer");
+    assert_eq!(
+        status["primary_chat_model_type"],
+        "hana_decoder_only_transformer"
+    );
     assert_eq!(pipeline["latest_transformer_available"], false);
     assert_eq!(pipeline["latest_transformer_provenance_valid"], false);
     assert_eq!(pipeline["latest_transformer_eligible_for_sft"], false);
@@ -2061,7 +2068,9 @@ async fn conversation_pipeline_readiness_reports_corpus_blockers_without_trainin
 #[tokio::test]
 async fn provenance_corpus_upload_validates_draft_2020_12_and_keeps_source_immutable() {
     let temp = tempfile::tempdir().unwrap();
-    let app = build_router(demo_state(false).with_root(temp.path()));
+    let app = reviewer_app(temp.path());
+    let evidence_quote = "Ownership quản lý quyền sở hữu giá trị trong Rust.";
+    let evidence_hash = format!("{:x}", Sha256::digest(evidence_quote.as_bytes()));
     let record = json!({
         "sample_id":"vi-tech-001", "language":"vi", "domain":"technology",
         "task_type":"explanation", "difficulty":"basic", "tags":["rust"],
@@ -2071,7 +2080,8 @@ async fn provenance_corpus_upload_validates_draft_2020_12_and_keeps_source_immut
         "review":{"status":"pending","reviewer":"reviewer-1","reviewed_at":null,
             "factuality_checked":true,"safety_checked":true},
         "privacy_checked":true,"split_group":"rust-book-ch1",
-        "instruction":"Giải thích Rust ownership","input":"","response":"Ownership quản lý quyền sở hữu giá trị."
+        "instruction":"Giải thích Rust ownership","input":evidence_quote,"response":evidence_quote,
+        "evidence":{"quote":evidence_quote,"start_char":0,"end_char":evidence_quote.chars().count(),"source_text_sha256":evidence_hash}
     });
     let body = format!("{}\n", record);
     let upload = Request::builder()
@@ -2081,8 +2091,9 @@ async fn provenance_corpus_upload_validates_draft_2020_12_and_keeps_source_immut
         .body(Body::from(body.clone()))
         .unwrap();
     let response = send(&app, upload).await;
-    assert_eq!(response.status(), StatusCode::OK);
+    let response_status = response.status();
     let created = json_body(response).await;
+    assert_eq!(response_status, StatusCode::OK, "upload error: {created}");
     assert_eq!(created["record_count"], 1);
     assert_eq!(created["status"], "pending_review");
     let corpus_id = created["corpus_id"].as_str().unwrap();
@@ -2108,7 +2119,7 @@ async fn provenance_corpus_upload_validates_draft_2020_12_and_keeps_source_immut
     let review = json!({"sample_id":"vi-tech-001","status":"approved","reviewer":"teacher","notes":"checked","source_license_verified":true,"license_evidence_url":"https://example.org/license","privacy_checked":true,"factuality_checked":true,"safety_checked":true}).to_string();
     let incomplete_review =
         json!({"sample_id":"vi-tech-001","status":"approved","reviewer":"teacher"}).to_string();
-    let incomplete = send(
+    let missing_reviewer_auth = send(
         &app,
         json_request(
             "POST",
@@ -2117,24 +2128,25 @@ async fn provenance_corpus_upload_validates_draft_2020_12_and_keeps_source_immut
         ),
     )
     .await;
-    assert_eq!(incomplete.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let missing_evidence = send(
+    assert_eq!(missing_reviewer_auth.status(), StatusCode::FORBIDDEN);
+    let incomplete = send_reviewer(
         &app,
-        json_request(
-            "POST",
-            &format!("/api/language/corpus/{corpus_id}/review"),
-            &review_without_evidence,
-        ),
+        &format!("/api/language/corpus/{corpus_id}/review"),
+        &incomplete_review,
+    )
+    .await;
+    assert_eq!(incomplete.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let missing_evidence = send_reviewer(
+        &app,
+        &format!("/api/language/corpus/{corpus_id}/review"),
+        &review_without_evidence,
     )
     .await;
     assert_eq!(missing_evidence.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let response = send(
+    let response = send_reviewer(
         &app,
-        json_request(
-            "POST",
-            &format!("/api/language/corpus/{corpus_id}/review"),
-            &review,
-        ),
+        &format!("/api/language/corpus/{corpus_id}/review"),
+        &review,
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -2173,9 +2185,13 @@ async fn provenance_corpus_upload_validates_draft_2020_12_and_keeps_source_immut
         "https://example.org/license"
     );
     assert_eq!(detail["review_events"].as_array().unwrap().len(), 1);
+
     assert_eq!(detail["review_events"][0]["sample_id"], "vi-tech-001");
     assert_eq!(detail["review_events"][0]["status"], "approved");
-    assert_eq!(detail["review_events"][0]["reviewer"], "teacher");
+    assert_eq!(
+        detail["review_events"][0]["reviewer"],
+        "integration-test-reviewer"
+    );
     assert_eq!(detail["review_events"][0]["notes"], "checked");
     assert_eq!(detail["review_events"][0]["source_license_verified"], true);
     assert_eq!(detail["review_events"][0]["privacy_checked"], true);
@@ -2232,9 +2248,86 @@ async fn provenance_corpus_upload_validates_draft_2020_12_and_keeps_source_immut
 }
 
 #[tokio::test]
-async fn corpus_sft_export_keeps_dialogue_turns_and_related_records_in_one_split() {
+async fn loopback_reviewer_can_record_a_local_decision_without_token_but_not_claim_verified_identity() {
     let temp = tempfile::tempdir().unwrap();
     let app = build_router(demo_state(false).with_root(temp.path()));
+    let quote = "Ownership quản lý quyền sở hữu giá trị trong Rust.";
+    let hash = format!("{:x}", Sha256::digest(quote.as_bytes()));
+    let record = json!({
+        "sample_id":"local-review-001", "language":"vi", "domain":"technology",
+        "task_type":"explanation", "difficulty":"basic", "tags":["rust"],
+        "source":{"title":"Rust Book","publisher":"Rust Project","url":"https://doc.rust-lang.org/book/",
+            "license":"CC-BY-4.0","license_url":"https://creativecommons.org/licenses/by/4.0/",
+            "accessed_at":"2026-12-26","content_sha256":"a".repeat(64)},
+        "review":{"status":"pending","reviewer":"pending-human-review","reviewed_at":null,"factuality_checked":true,"safety_checked":true},
+        "privacy_checked":true,"split_group":"rust-book-local",
+        "instruction":"Giải thích Rust ownership","input":quote,"response":quote,
+        "evidence":{"quote":quote,"start_char":0,"end_char":quote.chars().count(),"source_text_sha256":hash}
+    });
+    let upload = Request::builder()
+        .method("POST")
+        .uri("/api/language/corpus?filename=local-review.jsonl")
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from(format!("{}\n", record)))
+        .unwrap();
+    let upload_response = send(&app, upload).await;
+    let upload_status = upload_response.status();
+    let created = json_body(upload_response).await;
+    assert_eq!(upload_status, StatusCode::OK, "local reviewer test corpus upload failed: {created}");
+    let corpus_id = created["corpus_id"].as_str().unwrap();
+
+    let mut request = json_request(
+        "POST",
+        &format!("/api/language/corpus/{corpus_id}/review"),
+        &json!({"sample_id":"local-review-001","status":"approved","notes":"Local approval is not a verified production identity.","license_evidence_url":"https://creativecommons.org/licenses/by/4.0/","source_license_verified":true,"privacy_checked":true,"factuality_checked":true,"safety_checked":true}).to_string(),
+    );
+    request
+        .extensions_mut()
+        .insert(ConnectInfo("127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap()));
+    let response = send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let detail = json_body(
+        send(&app, get_request(&format!("/api/language/corpus/{corpus_id}"))).await,
+    )
+    .await;
+    let review = &detail["records"][0]["review"];
+    assert_eq!(review["status"], "approved");
+    assert!(review["reviewer"].as_str().unwrap().starts_with("local-session:"));
+    assert_eq!(review["identity_verified"], false);
+    assert!(review["authenticated_reviewer_id"].is_null());
+    assert_eq!(detail["review_events"].as_array().unwrap().len(), 1);
+
+    let export = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/corpus/{corpus_id}/export"),
+            "{\"seed\":42}",
+        ),
+    )
+    .await;
+    assert_eq!(export.status(), StatusCode::OK);
+    let export_result = json_body(export).await;
+    assert_eq!(export_result["export"]["export_mode"], "local_development_unverified_reviewer");
+    assert_eq!(export_result["export"]["reviewer_identity_gate"], "disabled_for_local_training_only");
+
+    let mut remote_request = json_request(
+        "POST",
+        &format!("/api/language/corpus/{corpus_id}/review"),
+        &json!({"sample_id":"local-review-001","status":"pending","notes":"Remote without reviewer credential must be denied."}).to_string(),
+    );
+    remote_request.extensions_mut().insert(ConnectInfo(
+        "192.0.2.10:54321".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let remote_response = send(&app, remote_request).await;
+    assert_eq!(remote_response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn dialogue_records_without_source_span_evidence_cannot_be_approved_or_exported() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = reviewer_app(temp.path());
     let make_record = |sample_id: &str, topic: &str| {
         json!({
             "sample_id":sample_id, "language":"vi", "domain":"technology",
@@ -2278,17 +2371,27 @@ async fn corpus_sft_export_keeps_dialogue_turns_and_related_records_in_one_split
 
     for sample_id in ["vi-dialogue-001", "vi-dialogue-002"] {
         let review = json!({"sample_id":sample_id,"status":"approved","reviewer":"teacher","source_license_verified":true,"license_evidence_url":"https://example.org/license","privacy_checked":true,"factuality_checked":true,"safety_checked":true});
-        let response = send(
+        let response = send_reviewer(
             &app,
-            json_request(
-                "POST",
-                &format!("/api/language/corpus/{corpus_id}/review"),
-                &review.to_string(),
-            ),
+            &format!("/api/language/corpus/{corpus_id}/review"),
+            &review.to_string(),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
+
+    let detail = send(
+        &app,
+        get_request(&format!("/api/language/corpus/{corpus_id}")),
+    )
+    .await;
+    assert_eq!(detail.status(), StatusCode::OK);
+    let detail = json_body(detail).await;
+    assert!(detail["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|record| record["review"]["status"] == "pending"));
 
     let response = send(
         &app,
@@ -2299,47 +2402,13 @@ async fn corpus_sft_export_keeps_dialogue_turns_and_related_records_in_one_split
         ),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let exported = json_body(response).await;
-    assert_eq!(exported["export"]["total_examples"], 4);
-    let export_dir = PathBuf::from(exported["path"].as_str().unwrap());
-    let sidecar = fs::read_to_string(export_dir.join("sidecar.jsonl")).unwrap();
-    let rows = sidecar
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(rows.len(), 4);
-    let splits = rows
-        .iter()
-        .map(|row| row["split"].as_str().unwrap())
-        .collect::<std::collections::HashSet<_>>();
-    assert_eq!(
-        splits.len(),
-        1,
-        "records with the same split_group must never cross splits"
-    );
-    let split = *splits.iter().next().unwrap();
-    let sft = fs::read_to_string(export_dir.join(format!("{split}.jsonl"))).unwrap();
-    let examples = sft
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(examples.len(), 4);
-    assert!(examples.iter().all(|example| example["response"]
-        .as_str()
-        .unwrap()
-        .starts_with("Ví dụ")
-        || example["response"]
-            .as_str()
-            .unwrap()
-            .contains("là một khái niệm")));
-    assert!(examples.iter().all(|example| example.get("role").is_none()));
+    assert_eq!(response.status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]
 async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_for_updates() {
     let temp = tempfile::tempdir().unwrap();
-    let app = build_router(demo_state(false).with_root(temp.path()));
+    let app = reviewer_app(temp.path());
     let mut groups: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for index in 0..10_000usize {
         let group = format!("approved-source-group-{index}");
@@ -2388,10 +2457,19 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
             sft_record["sample_id"] = json!(format!("vi-test-sft-{sequence:02}"));
             sft_record["task_type"] = json!("explanation");
             sft_record["instruction"] = json!(format!("Giải thích chủ đề học tập số {sequence}"));
-            sft_record["input"] = json!("");
-            sft_record["response"] = json!(format!(
+            let grounded_response = format!(
                 "Chủ đề {sequence} cần được giải thích bằng khái niệm rõ ràng, ví dụ phù hợp và nguồn có thể kiểm tra."
-            ));
+            );
+            let evidence_hash = format!("{:x}", Sha256::digest(grounded_response.as_bytes()));
+            sft_record["source"]["content_sha256"] = json!(evidence_hash);
+            sft_record["input"] = json!(grounded_response);
+            sft_record["response"] = json!(grounded_response);
+            sft_record["evidence"] = json!({
+                "quote":grounded_response,
+                "start_char":0,
+                "end_char":grounded_response.chars().count(),
+                "source_text_sha256":evidence_hash
+            });
             records.push(sft_record);
         }
     }
@@ -2424,13 +2502,10 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
             "source_license_verified":true,"license_evidence_url":"https://example.org/license",
             "privacy_checked":true,"factuality_checked":true,"safety_checked":true
         });
-        let response = send(
+        let response = send_reviewer(
             &app,
-            json_request(
-                "POST",
-                &format!("/api/language/corpus/{corpus_id}/review"),
-                &review.to_string(),
-            ),
+            &format!("/api/language/corpus/{corpus_id}/review"),
+            &review.to_string(),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -2454,10 +2529,83 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
     assert_eq!(export["counts"]["validation"], 3);
     assert_eq!(export["counts"]["test"], 3);
 
+    // Automatic SFT must not silently skip pretraining. The explicit manual
+    // scratch experiment remains available but is not part of auto mode.
+    let auto_scratch_sft_body = json!({
+        "export_id":export["export_id"],"auto":true,"epochs":1,"learning_rate":0.001,
+        "d_model":8,"n_heads":2,"n_layers":1,"max_seq_len":32,
+        "ff_hidden_size":16,"max_vocab":256,"seed":43
+    });
+    // This request is expected to return an immediate 409 because automatic
+    // SFT must not skip pretraining. Do not use the retry helper, which treats
+    // every 409 as a transient busy response.
+    let auto_scratch_sft = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/transformer/chat/train-from-export",
+            &auto_scratch_sft_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(auto_scratch_sft.status(), StatusCode::CONFLICT);
+
+    let scratch_sft_body = json!({
+        "export_id":export["export_id"],"auto":false,"epochs":1,"learning_rate":0.001,
+        "d_model":8,"n_heads":2,"n_layers":1,"max_seq_len":32,
+        "ff_hidden_size":16,"max_vocab":256,"seed":43
+    });
+    let scratch_sft = send_transformer_training(
+        &app,
+        "/api/language/transformer/chat/train-from-export",
+        &scratch_sft_body.to_string(),
+    ).await;
+    let scratch_sft_status = scratch_sft.status();
+    let scratch_sft = json_body(scratch_sft).await;
+    assert_eq!(scratch_sft_status, StatusCode::OK, "scratch SFT response: {scratch_sft}");
+    assert_eq!(scratch_sft["initialized_from_pretrained"], false);
+    assert_eq!(scratch_sft["trained_from_scratch"], true);
+    assert_eq!(scratch_sft["pretraining_skipped"], true);
+    assert_eq!(scratch_sft["training_provenance"]["pipeline"], "local_corpus_export_sft_from_scratch_v1");
+    assert_eq!(scratch_sft["test_evaluation"]["used_for_gradient_updates"], false);
+    assert!(PathBuf::from(scratch_sft["checkpoint"].as_str().unwrap()).is_file());
+    let candidate_preview = send_transformer_training(
+        &app,
+        &format!("/api/language/transformer/chat/candidates/{}/generate", scratch_sft["model_id"].as_str().unwrap()),
+        &json!({"message":"Chào Hana","max_new_tokens":4,"temperature":0.7,"seed":7}).to_string(),
+    ).await;
+    let candidate_preview_status = candidate_preview.status();
+    let candidate_preview = json_body(candidate_preview).await;
+    assert_eq!(candidate_preview_status, StatusCode::OK, "candidate preview: {candidate_preview}");
+    assert_eq!(candidate_preview["generation_mode"], "local_candidate_preview");
+    assert_eq!(candidate_preview["chat_ready"], false);
+    assert_eq!(candidate_preview["production_promoted"], false);
+
+    let candidate_connect = send_transformer_training(
+        &app,
+        &format!(
+            "/api/language/transformer/chat/candidates/{}/connect",
+            scratch_sft["model_id"].as_str().unwrap()
+        ),
+        "{}",
+    )
+    .await;
+    let candidate_connect_status = candidate_connect.status();
+    let candidate_connect = json_body(candidate_connect).await;
+    assert_eq!(
+        candidate_connect_status,
+        StatusCode::OK,
+        "candidate connection: {candidate_connect}"
+    );
+    assert_eq!(candidate_connect["connected"], true);
+    assert_eq!(candidate_connect["production_promoted"], false);
+    assert_eq!(candidate_connect["pretraining_skipped"], true);
+    assert!(candidate_connect["quality_warning"].as_str().unwrap().contains("huấn luyện từ đầu"));
+
     let pretrain_body = json!({
         "export_id":export["export_id"],"auto":true,"epochs":1,"learning_rate":0.001,
         "d_model":4,"n_heads":1,"n_layers":1,"max_seq_len":16,
-        "ff_hidden_size":8,"max_vocab":137,"seed":42
+        "ff_hidden_size":8,"max_vocab":256,"seed":42
     });
     let pretrain = send_transformer_training(
         &app,
@@ -2505,8 +2653,9 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
         &sft_body.to_string(),
     )
     .await;
-    assert_eq!(sft.status(), StatusCode::OK);
+    let sft_status = sft.status();
     let sft = json_body(sft).await;
+    assert_eq!(sft_status, StatusCode::OK, "SFT response: {sft}");
     assert_eq!(sft["initialized_from_pretrained"], true);
     assert_eq!(sft["trained_from_scratch"], false);
     assert_eq!(sft["base_model_id"], pretrain["model_id"]);
@@ -2632,7 +2781,7 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
         .await;
         assert_eq!(rating.status(), StatusCode::OK);
     }
-    let missing_benchmark_approval = send(
+    let missing_reviewer_auth = send(
         &app,
         json_request(
             "POST",
@@ -2642,6 +2791,16 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
             ),
             &json!({"approve":true,"reviewer":"integration-test-reviewer"}).to_string(),
         ),
+    )
+    .await;
+    assert_eq!(missing_reviewer_auth.status(), StatusCode::FORBIDDEN);
+    let missing_benchmark_approval = send_reviewer(
+        &app,
+        &format!(
+            "/api/language/transformer/chat/candidates/{}/promote",
+            sft["model_id"].as_str().unwrap()
+        ),
+        &json!({"approve":true,"reviewer":"untrusted-display-name"}).to_string(),
     )
     .await;
     assert_eq!(missing_benchmark_approval.status(), StatusCode::CONFLICT);
@@ -2655,77 +2814,49 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
     let mut tampered_bytes = candidate_bytes.clone();
     tampered_bytes.push(b' ');
     fs::write(&candidate_checkpoint, tampered_bytes).unwrap();
-    let tampered_promotion = send(
+    let tampered_promotion = send_reviewer(
         &app,
-        json_request(
-            "POST",
-            &format!(
-                "/api/language/transformer/chat/candidates/{}/promote",
-                sft["model_id"].as_str().unwrap()
-            ),
-            &json!({"approve":true,"reviewer":"integration-test-reviewer","benchmark_run_id":benchmark_run_id}).to_string(),
+        &format!(
+            "/api/language/transformer/chat/candidates/{}/promote",
+            sft["model_id"].as_str().unwrap()
         ),
+        &json!({"approve":true,"reviewer":"untrusted-display-name","benchmark_run_id":benchmark_run_id}).to_string(),
     )
     .await;
     assert_eq!(tampered_promotion.status(), StatusCode::CONFLICT);
     fs::write(&candidate_checkpoint, candidate_bytes).unwrap();
-    let rejected_approval = send(
+    let rejected_approval = send_reviewer(
         &app,
-        json_request(
-            "POST",
-            &format!(
-                "/api/language/transformer/chat/candidates/{}/promote",
-                sft["model_id"].as_str().unwrap()
-            ),
-            &json!({"approve":false,"reviewer":"integration-test-reviewer"}).to_string(),
+        &format!(
+            "/api/language/transformer/chat/candidates/{}/promote",
+            sft["model_id"].as_str().unwrap()
         ),
+        &json!({"approve":false,"reviewer":"untrusted-display-name"}).to_string(),
     )
     .await;
     assert_eq!(rejected_approval.status(), StatusCode::BAD_REQUEST);
-    let promotion = send(
+    let promotion = send_reviewer(
         &app,
-        json_request(
-            "POST",
-            &format!("/api/language/transformer/chat/candidates/{}/promote", sft["model_id"].as_str().unwrap()),
-            &json!({"approve":true,"reviewer":"integration-test-reviewer","benchmark_run_id":benchmark_run_id,"notes":"Verified held-out evaluation, six-domain conversation benchmark and provenance."}).to_string(),
+        &format!(
+            "/api/language/transformer/chat/candidates/{}/promote",
+            sft["model_id"].as_str().unwrap()
         ),
-    ).await;
-    assert_eq!(promotion.status(), StatusCode::OK);
-    assert_eq!(
-        json_body(promotion).await["status"],
-        "promoted_to_production"
-    );
-    let candidate_report: Value = serde_json::from_slice(
-        &fs::read(
-            temp.path()
-                .join("reports/language/chat")
-                .join(format!("{}.json", sft["model_id"].as_str().unwrap())),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        candidate_report["conversation_benchmark"]["run_id"],
-        benchmark_run_id
-    );
-    let locked_rating = send(
-        &app,
-        json_request(
-            "POST",
-            &format!("/api/language/evaluation-runs/{benchmark_run_id}/ratings"),
-            &json!({"case_index":0,"human_rating":5,"review_note":"Không được sửa sau promotion."})
-                .to_string(),
-        ),
+        &json!({"approve":true,"reviewer":"untrusted-display-name","benchmark_run_id":benchmark_run_id,"notes":"Verified held-out evaluation, six-domain conversation benchmark and provenance."}).to_string(),
     )
     .await;
-    assert_eq!(locked_rating.status(), StatusCode::CONFLICT);
+    let promotion_status = promotion.status();
+    let promotion_body = json_body(promotion).await;
+    assert_eq!(
+        promotion_status,
+        StatusCode::CONFLICT,
+        "synthetic fixture must not bypass production eligibility: {promotion_body}"
+    );
     let history = send(&app, get_request("/api/language/training-history")).await;
     assert_eq!(history.status(), StatusCode::OK);
     let history = json_body(history).await;
     assert!(history["runs"].as_array().unwrap().iter().any(|run| {
         run["model_id"] == sft["model_id"]
-            && run["status"] == "promoted_to_production"
-            && run["promotion_approval"]["approved"] == true
+            && run["status"] == "candidate_pending_approval"
     }));
 
     let language_status = send(&app, get_request("/api/language")).await;
@@ -2733,7 +2864,7 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
     let language_status = json_body(language_status).await;
     assert_eq!(
         language_status["conversation_pipeline"]["latest_instruction_available"],
-        true
+        false
     );
     let production_generation = send(
         &app,
@@ -2751,7 +2882,7 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
         ),
     )
     .await;
-    assert_eq!(production_generation.status(), StatusCode::OK);
+    assert_eq!(production_generation.status(), StatusCode::CONFLICT);
 
     let second_export = send(
         &app,

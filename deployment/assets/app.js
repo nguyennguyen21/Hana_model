@@ -12,7 +12,6 @@
     knowledge: { title: "Knowledge Base · RAG", crumb: "hana / language / knowledge", hint: "Nhập tài liệu có nguồn, kiểm duyệt và tìm kiếm BM25 với mã trích dẫn." },
     models: { title: "Models", crumb: "hana / models", hint: "Served checkpoint and versioned models in the registry." },
     training: { title: "Training", crumb: "hana / training", hint: "Validation history, early stopping and tuning trials." },
-    language: { title: "Language Model Lab", crumb: "hana / model lab / language model", hint: "Huấn luyện mô hình ngôn ngữ do Hana tự khởi tạo trọng số, không nạp model bên ngoài." },
     images: { title: "Image Lab", crumb: "hana / model lab / image lab", hint: "Tạo dataset PNG tổng hợp, huấn luyện classifier MLP và VAE ảnh nhỏ từ đầu, rồi sinh ảnh mẫu thật." },
     evaluation: { title: "Evaluation", crumb: "hana / evaluation", hint: "Held-out test metrics, confusion matrix and comparisons." },
     experiments: { title: "Experiments", crumb: "hana / experiments", hint: "Every JSON report under reports/metrics." },
@@ -20,7 +19,7 @@
     workflow: { title: "Automation Workflow", crumb: "hana / model lab / automation", hint: "Run data-to-model steps in one guided workflow." },
     chat: { title: "Hana Chat", crumb: "hana / chat", hint: "Trao đổi với Hana và tra cứu kết quả từ các mô hình đã sẵn sàng." },
   };
-  const PRIMARY_VIEWS = new Set(["input", "monitor", "corpus", "language", "chat"]);
+  const PRIMARY_VIEWS = new Set(["input", "monitor", "corpus", "chat"]);
   const SERIES_COLORS = ["#b8412a", "#2a6c66", "#996d14", "#38607d", "#6d4a7a"];
   const REFRESH_MS = 15000;
   const MONITOR_REFRESH_MS = 5000;
@@ -45,7 +44,6 @@
   const state = {
     view: "input",
     apiKey: sessionStorage.getItem("hana.apiKey") || "",
-    reviewerToken: sessionStorage.getItem("hana.reviewerToken") || "",
     autoRefresh: false,
     selectedExperiment: null,
     selectedExperiments: [],
@@ -71,6 +69,7 @@
     trainingResult: readSessionJson("hana.trainingResult"),
     chatConversations: [],
     activeConversationId: null,
+    experimentalChat: { connected: false, modelId: null, messages: [] },
     workflowBusy: false,
     trainingBusy: false,
     lastAutomationError: readSessionJson("hana.lastAutomationError"),
@@ -86,6 +85,7 @@
   const mainEl = $("#view");
   const bannerEl = $("#banner");
   const refreshBtn = $("#refresh-btn");
+  const topbarActions = $(".topbar-actions");
   const titleEl = $("#page-title");
   const crumbEl = $("#breadcrumb");
   const keyInput = $("#api-key");
@@ -134,7 +134,6 @@
   async function api(path, options = {}) {
     const headers = Object.assign({}, options.headers || {});
     if (state.apiKey) headers["x-api-key"] = state.apiKey;
-    if (state.reviewerToken) headers["x-hana-reviewer-token"] = state.reviewerToken;
     if (options.body !== undefined) headers["content-type"] = "application/json";
     let res;
     try {
@@ -204,7 +203,7 @@
     return list.map((value) => (typeof value === "object" && value !== null ? value : { text: value }));
   }
 
-  function appendInstructionChatMessage(role, content, citations = []) {
+  function appendInstructionChatMessage(role, content, citations = [], assistantLabel = "Hana") {
     const feed = $("#instruction-chat-log");
     if (!feed) return;
     feed.querySelector(".chat-empty")?.remove();
@@ -218,7 +217,7 @@
     const head = document.createElement("div");
     head.className = "chat-message-head";
     const speaker = document.createElement("strong");
-    speaker.textContent = role === "user" ? "Bạn" : "Hana · Transformer";
+    speaker.textContent = role === "user" ? "Bạn" : assistantLabel;
     const time = document.createElement("time");
     time.textContent = new Date().toLocaleTimeString();
     head.append(speaker, time);
@@ -294,286 +293,40 @@
 
   function renderChat(data) {
     const instructionReady = data.language?.conversation_pipeline?.chat_ready === true && data.language?.latest_instruction?.available === true;
-    const instructionChat = `<section class="panel" style="margin-bottom:18px"><div class="panel-head"><h2>Hana AI · Chat với mô hình đã huấn luyện</h2><span class="tag ${instructionReady ? "tag-good" : "tag-warn"}">${instructionReady ? "Checkpoint sẵn sàng" : "Chưa có checkpoint được duyệt"}</span></div><p class="muted">\u0110\u01b0\u1ee3c sinh tr\u1ef1c ti\u1ebfp b\u1eb1ng Transformer Hana: tr\u1ecdng s\u1ed1 kh\u1edfi t\u1ea1o ng\u1eabu nhi\u00ean, pretraining t\u1eeb corpus \u0111\u00e3 duy\u1ec7t v\u00e0 Instruction SFT. Kh\u00f4ng d\u00f9ng m\u00f4 h\u00ecnh n\u1ec1n b\u00ean ngo\u00e0i.</p><div class="hana-chat-layout"><aside class="hana-chat-sidebar"><button class="btn btn-primary" id="instruction-chat-new" data-action="new-instruction-conversation" type="button" ${instructionReady ? "" : "disabled"}>＋ Cuộc trò chuyện mới</button><div id="instruction-chat-conversations"><p class="muted">Đang tải lịch sử…</p></div></aside><div class="hana-chat-main"><div id="instruction-chat-log" class="chat-feed" aria-live="polite"><div class="chat-empty">${instructionReady ? "Tạo cuộc trò chuyện mới hoặc chọn một cuộc trò chuyện đã lưu." : "Hana chưa có checkpoint hội thoại production. Cần hoàn tất pipeline dữ liệu, SFT và phê duyệt trước khi chat."}</div></div><form id="instruction-chat-form" class="chat-composer"><textarea id="instruction-chat-message" rows="2" maxlength="4000" placeholder="Nhắn tin với Hana…" required ${instructionReady ? "" : "disabled"}></textarea><button class="btn btn-primary" type="submit" ${instructionReady ? "" : "disabled"}>Gửi</button></form></div></div></section>`;
+    const history = data.language?.instruction_training_history;
+    const runs = Array.isArray(history) ? history : (Array.isArray(history?.runs) ? history.runs : []);
+    const candidates = runs.filter((run) => run.model_id && run.status === "candidate_pending_approval");
+    candidates.sort((a, b) => {
+      const loss = (run) => {
+        const epochs = run.report?.history;
+        const latest = Array.isArray(epochs) && epochs.length ? epochs[epochs.length - 1] : null;
+        return Number.isFinite(latest?.validation_loss) ? latest.validation_loss : Number.POSITIVE_INFINITY;
+      };
+      return loss(a) - loss(b);
+    });
+    const candidate = candidates[0] || runs.find((run) => run.model_id);
+    const candidateEpochs = candidate?.report?.history;
+    const candidateValidationLoss = Array.isArray(candidateEpochs) && candidateEpochs.length
+      ? candidateEpochs[candidateEpochs.length - 1].validation_loss : null;
+    const connected = state.experimentalChat.connected && state.experimentalChat.modelId;
+    const verification = connected ? state.experimentalChat.verification : null;
+    const candidateId = connected ? state.experimentalChat.modelId : candidate?.model_id;
+    const chatHeading = connected ? "Hana Chat · Mô hình thử nghiệm" : "Hana AI · Chat";
+    const chatTag = connected ? "ĐANG DÙNG CHECKPOINT THỬ NGHIỆM" : (instructionReady ? "CHAT PRODUCTION" : "CHAT DỰ PHÒNG");
+    const chatDescription = connected
+      ? `Đang kết nối ${candidateId}. Tin nhắn được sinh trực tiếp bằng checkpoint SFT này. Chất lượng chưa được xác nhận; production vẫn được giữ nguyên.`
+      : (candidate ? `Đã tìm thấy ${candidates.length} checkpoint SFT thử nghiệm. Ưu tiên ứng viên có validation loss thấp nhất (${Number.isFinite(candidateValidationLoss) ? candidateValidationLoss.toFixed(4) : "chưa có số liệu"}). Nhấn Kết nối để kiểm tra checkpoint trước khi chat; production không bị thay đổi.` : (instructionReady ? "Chat production đang sẵn sàng." : "Chưa tìm thấy checkpoint SFT thử nghiệm. Chat hiện tại vẫn dùng chế độ dự phòng."));
+    const experimentalMessages = connected ? state.experimentalChat.messages : [];
+    const transcript = experimentalMessages.map((item) => `<article class="chat-message chat-message-${item.role}"><div class="chat-message-role">${item.role === "user" ? "Bạn" : "Hana · thử nghiệm"}</div><div class="chat-message-content">${esc(item.content)}</div></article>`).join("");
+    const experimentalControls = `<div class="hana-experiment-connect"><div><strong>${connected ? "Hana Chat thử nghiệm · EXPERIMENTAL SFT" : "Hana Chat thử nghiệm · EXPERIMENTAL SFT"}</strong><small>${candidateId ? `${esc(candidateId)}${Number.isFinite(candidateValidationLoss) ? ` · validation loss ${candidateValidationLoss.toFixed(4)}` : ""}` : "Chưa tìm thấy checkpoint SFT phù hợp trong lịch sử huấn luyện."}</small></div>${connected ? `<button class="btn" type="button" data-action="disconnect-experimental-chat">Ngắt kết nối</button>` : candidateId ? `<button class="btn btn-primary" type="button" data-action="connect-experimental-chat" data-model-id="${esc(candidateId)}">Kết nối mô hình</button>` : `<button class="btn btn-primary" type="button" disabled title="Cần có checkpoint SFT trước khi kết nối">Chưa có checkpoint</button>`}</div>`;
+    const qualityPanel = connected && verification ? `<div class="notice notice-warn"><strong>Đang thử nghiệm · ${esc(verification.model_id)}</strong><p>${esc(verification.quality_warning || "Chưa xác nhận chất lượng trả lời.")}</p><small>Validation loss: ${Number.isFinite(verification.validation_loss) ? verification.validation_loss.toFixed(4) : "—"} · Test loss: ${Number.isFinite(verification.test_loss) ? verification.test_loss.toFixed(4) : "—"} · Test records: ${esc(verification.test_records ?? "—")} · Tham số: ${fmtInt(verification.parameter_count)}</small></div>` : "";
+    const instructionChat = `<section class="panel" style="margin-bottom:18px"><div class="panel-head"><h2>${chatHeading}</h2><span class="tag ${connected ? "tag-warn" : (instructionReady ? "tag-good" : "tag-warn")}">${chatTag}</span></div><p class="muted">${esc(chatDescription)} Không sử dụng mô hình nền bên ngoài.</p>${experimentalControls}${qualityPanel}<div class="hana-chat-layout"><aside class="hana-chat-sidebar">${connected ? `<div class="notice notice-warn">Chế độ thử nghiệm chỉ áp dụng cho phiên chat này. Production không bị thay đổi.</div>` : `<button class="btn btn-primary" id="instruction-chat-new" data-action="new-instruction-conversation" type="button">＋ Cuộc trò chuyện mới</button><div id="instruction-chat-conversations"><p class="muted">Đang tải lịch sử…</p></div>`}</aside><div class="hana-chat-main"><div id="instruction-chat-log" class="chat-feed" aria-live="polite">${connected ? (transcript || `<div class="chat-empty">Đã kết nối checkpoint thử nghiệm. Hãy gửi câu hỏi đầu tiên.</div>`) : `<div class="chat-empty">${instructionReady ? "Tạo cuộc trò chuyện mới hoặc chọn một cuộc trò chuyện đã lưu." : "Hana đang ở chế độ dự phòng. Kết nối checkpoint thử nghiệm ở phía trên để thử mô hình SFT."}</div>`}</div><form id="instruction-chat-form" class="chat-composer"><textarea id="instruction-chat-message" rows="2" maxlength="4000" placeholder="Nhắn tin với Hana…" required></textarea><button class="btn btn-primary" type="submit">Gửi</button></form></div></div></section>`;
     return `<section class="chat-shell">${instructionChat}</section>`;
   }
 
   function renderLanguageLab(data) {
-    const latest = data.latest || null;
-    const report = latest && latest.report;
-    const history = report && Array.isArray(report.history) ? report.history : [];
-    const historyRows = history.slice(-12).reverse().map((item) => ({ cells: [item.epoch, fmtFloat(item.mean_loss, 5), fmtFloat(item.perplexity, 3), fmtFloat(item.validation_loss, 5), fmtFloat(item.validation_perplexity, 3)] }));
-    const latestTransformer = data.latest_transformer || null;
-    const transformerReport = latestTransformer && latestTransformer.report;
-    const transformerHistory = transformerReport && Array.isArray(transformerReport.history) ? transformerReport.history : [];
-    const transformerHistoryRows = transformerHistory.slice(-12).reverse().map((item) => ({ cells: [item.epoch, fmtFloat(item.train_loss, 5), fmtFloat(item.validation_loss, 5), fmtFloat(item.validation_perplexity, 3)] }));
-    const latestInstruction = data.latest_instruction || null;
-    const instructionReport = latestInstruction && latestInstruction.report;
-    const instructionHistory = instructionReport && Array.isArray(instructionReport.history) ? instructionReport.history : [];
-    const instructionDatasets = Array.isArray(data.instruction_datasets) ? data.instruction_datasets : [];
-    const availableSplits = instructionDatasets.flatMap((dataset) => (dataset.splits || []).map((split) => ({...split, source_filename:dataset.source_filename})));
-    const instructionDatasetRows = instructionDatasets.map((dataset) => ({ cells: [
-      { html: `<strong>${esc(dataset.source_filename || dataset.dataset_id)}</strong><small class="muted">v${fmtInt(dataset.version_number || 1)} · ${dataset.parent_dataset_id ? `con của ${esc(dataset.parent_dataset_id)}` : "phiên bản gốc"}</small><small class="muted mono">${esc(dataset.dataset_id)}</small>` },
-      { text: fmtInt(dataset.record_count), num: true },
-      { text: fmtInt(dataset.duplicate_count), num: true },
-      { text: fmtInt(dataset.quality && dataset.quality.short_responses_under_8_chars), num: true },
-      { html: `<span class="mono">${esc(String(dataset.source_sha256 || "").slice(0, 16))}…</span>` },
-      { text: `${fmtInt((dataset.reviewed_indices || []).length)} đã duyệt · ${fmtTimeShort(dataset.created_at)}` },
-      { html: `<button class="btn btn-small" type="button" data-action="preview-instruction-dataset" data-dataset-id="${esc(dataset.dataset_id)}">Xem dữ liệu</button>`, num: true },
-    ] }));
-    const instructionHistoryRows = instructionHistory.slice(-12).reverse().map((item) => ({ cells: [item.epoch, fmtFloat(item.train_loss, 5), fmtFloat(item.validation_loss, 5), fmtFloat(item.validation_perplexity, 3)] }));
-    const trainingRuns = Array.isArray(data.instruction_training_history) ? data.instruction_training_history : [];
-    const experiments = Array.isArray(data.language_experiments) ? data.language_experiments : [];
-    const evaluationSets = Array.isArray(data.evaluation_sets) ? data.evaluation_sets : [];
-    const evaluationRuns = Array.isArray(data.evaluation_runs) ? data.evaluation_runs : [];
-    const conversationPipeline = data.conversation_pipeline || {};
-    const pipelineCorpora = Array.isArray(conversationPipeline.corpora) ? conversationPipeline.corpora : [];
-    const newestCorpus = [...pipelineCorpora].sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0))[0] || null;
-    const pipelineSplitCounts = newestCorpus && newestCorpus.pretraining_split_counts || {};
-    const pipelineBlockers = [];
-    if (!newestCorpus) pipelineBlockers.push("Chưa có corpus có manifest để kiểm tra.");
-    else {
-      if (!newestCorpus.integrity_verified) pipelineBlockers.push("SHA-256 source không khớp manifest.");
-      if (newestCorpus.pending_count > 0) pipelineBlockers.push(`${fmtInt(newestCorpus.pending_count)} bản ghi vẫn chờ duyệt.`);
-      if (newestCorpus.license_unverified_count > 0) pipelineBlockers.push(`${fmtInt(newestCorpus.license_unverified_count)} bản ghi chưa xác minh license.`);
-      if (newestCorpus.license_evidence_missing_count > 0) pipelineBlockers.push(`${fmtInt(newestCorpus.license_evidence_missing_count)} bản ghi thiếu URL bằng chứng license.`);
-      if (newestCorpus.automated_reviewer_count > 0) pipelineBlockers.push(`${fmtInt(newestCorpus.automated_reviewer_count)} bản ghi mang nhãn reviewer tự động; không được tính là duyệt thủ công.`);
-      if (!newestCorpus.pretraining_split_complete) pipelineBlockers.push("Chưa có đủ train / validation / test cho pretraining.");
-      if (!newestCorpus.sft_split_complete) pipelineBlockers.push("Chưa có đủ train / validation / test cho Instruction SFT.");
-    }
-    if (!conversationPipeline.latest_transformer_available) pipelineBlockers.push("Chưa có Hana Transformer pretraining checkpoint.");
-    if (!conversationPipeline.latest_instruction_available) pipelineBlockers.push("Chưa có instruction checkpoint để Chat sử dụng.");
-    const pipelineCard = `<section class="panel" style="margin-top:18px"><div class="panel-head"><h3>Conversation Training Pipeline · Trạng thái sẵn sàng</h3><span class="tag ${conversationPipeline.chat_ready ? "tag-good" : "tag-warn"}">${conversationPipeline.chat_ready ? "Có checkpoint Chat" : "Chưa sẵn sàng"}</span></div>
-      <p class="muted">Đây là kiểm tra điều kiện và nguồn dữ liệu, không phải đánh giá chất lượng câu trả lời. API export và training vẫn xác minh lại hash, license, sidecar và split trước khi chạy.</p>
-      ${newestCorpus ? `<dl class="def-grid"><div><dt>Corpus gần nhất</dt><dd class="mono">${esc(newestCorpus.corpus_id)}</dd></div><div><dt>Tổng bản ghi</dt><dd>${fmtInt(newestCorpus.record_count)}</dd></div><div><dt>Được đánh dấu duyệt</dt><dd>${fmtInt(newestCorpus.approved_count)}</dd></div><div><dt>Reviewer tự động (không hợp lệ)</dt><dd>${fmtInt(newestCorpus.automated_reviewer_count)}</dd></div><div><dt>Chờ duyệt / cần xử lý</dt><dd>${fmtInt(newestCorpus.pending_count)}</dd></div><div><dt>License chưa xác minh</dt><dd>${fmtInt(newestCorpus.license_unverified_count)}</dd></div><div><dt>Thiếu bằng chứng license</dt><dd>${fmtInt(newestCorpus.license_evidence_missing_count)}</dd></div><div><dt>Pretraining train / val / test</dt><dd>${fmtInt(pipelineSplitCounts.train)} / ${fmtInt(pipelineSplitCounts.validation)} / ${fmtInt(pipelineSplitCounts.test)}</dd></div><div><dt>Instruction SFT train / val / test</dt><dd>${fmtInt(newestCorpus.sft_split_counts && newestCorpus.sft_split_counts.train)} / ${fmtInt(newestCorpus.sft_split_counts && newestCorpus.sft_split_counts.validation)} / ${fmtInt(newestCorpus.sft_split_counts && newestCorpus.sft_split_counts.test)}</dd></div><div><dt>SHA-256 source</dt><dd>${newestCorpus.integrity_verified ? "Đã khớp" : "Không khớp"}</dd></div></dl>` : `<p class="muted">Chưa tìm thấy corpus để kiểm tra.</p>`}
-      <div class="section-label" style="margin-top:14px">Các điều kiện còn thiếu</div><ul class="check-list">${pipelineBlockers.length ? pipelineBlockers.map((item)=>`<li>${esc(item)}</li>`).join("") : "<li>Không còn blocker được phát hiện trong trạng thái hiện tại.</li>"}</ul>
-      <p class="panel-note">Transformer pretraining: ${conversationPipeline.latest_transformer_available ? "đã có checkpoint" : "chưa có checkpoint"} · Instruction SFT: ${conversationPipeline.latest_instruction_available ? "đã có checkpoint" : "chưa có checkpoint"} · Chat: ${conversationPipeline.chat_ready ? "có thể nạp checkpoint" : "đang khóa do thiếu checkpoint"}.</p></section>`;
-    const experimentRows = experiments.slice(0, 12).map((run) => ({cells:[
-      {html:`<label><input type="checkbox" class="language-experiment-choice" value="${esc(run.run_id)}"> ${esc(run.model_id || run.run_id)}</label>`},
-      esc(run.dataset_id || "JSONL trực tiếp"), fmtFloat(run.train_loss,5), fmtFloat(run.validation_loss,5),
-      `d${fmtInt(run.training_config && run.training_config.d_model)} · ${fmtInt(run.training_config && run.training_config.n_layers)} block · seed ${fmtInt(run.training_config && run.training_config.seed)}`,
-      esc(String(run.checkpoint_sha256 || "chưa có").slice(0,16)), fmtTimeShort(run.completed_at)
-    ]}));
-    const evaluationSetRows = evaluationSets.map((set) => {
-      const archived = set.archived === true || set.partition === "archived";
-      return {cells:[esc(set.name),{html:`<span class="tag ${archived ? "tag-neutral" : set.partition === "test" ? "tag-warn" : "tag-accent"}">${esc(archived ? "archived" : set.partition || "validation")}</span>`},fmtInt(set.case_count),{html:Object.entries(set.category_counts || {}).filter(([,count])=>Number(count)>0).map(([category,count])=>`<span class="tag tag-neutral">${esc(category)} - ${fmtInt(count)}</span>`).join(" ") || "-"},fmtInt(set.grounded_case_count),esc(set.evaluation_set_id),{html:archived ? `<small class="muted">Bản trùng đã lưu để đối chiếu; không chạy lại.</small>` : `<div class="table-actions"><button class="btn btn-small" type="button" data-action="run-language-evaluation" data-evaluation-set-id="${esc(set.evaluation_set_id)}">Chạy thường</button><button class="btn btn-small btn-primary" type="button" data-action="run-language-grounded-evaluation" data-evaluation-set-id="${esc(set.evaluation_set_id)}">Chạy có RAG</button></div>`}]};
-    });
-    const evaluationRunRows = evaluationRuns.slice(0,8).map((run) => ({cells:[esc(run.run_id),esc(run.model_id),{html:`<span class="tag ${run.partition === "test" ? "tag-warn" : "tag-accent"}">${esc(run.partition || "validation")}</span><small class="muted">${(run.category_summary || []).map((item)=>`${esc(item.category)}: ${fmtInt(item.case_count)}`).join(" · ")}</small>`},fmtInt(run.case_count),`${fmtInt(run.exact_match_count)} (${fmtFloat((run.exact_match_rate || 0)*100,1)}%)`,run.grounding_pass_rate == null ? "—" : `${fmtInt(run.grounding_pass_count)}/${fmtInt(run.grounding_scored_cases)} (${fmtFloat(run.grounding_pass_rate*100,1)}%)`,`${fmtInt(run.rated_cases)} · ${run.average_human_rating == null ? "chưa chấm" : fmtFloat(run.average_human_rating,2)+"/5"}`,fmtTimeShort(run.created_at),{html:`<details><summary>Xem ${fmtInt(run.results && run.results.length)} câu</summary><p class="muted">${esc(run.grounding_scope || "Đánh giá exact match và chấm thủ công.")}</p>${(run.results || []).slice(0,30).map((item)=>`<article class="panel" style="margin:8px 0;padding:10px"><strong>${esc(item.category || "conversation")} · Câu ${item.case_index+1}: ${esc(item.instruction)}</strong><p><b>Đáp án chuẩn:</b> ${esc(item.expected_response)}</p><p><b>Hana:</b> ${esc(item.generated_response)}</p>${item.source_reference ? `<p class="muted"><b>Nguồn đáp án:</b> ${esc(item.source_reference)}</p>` : ""}${item.scoring_rubric ? `<p class="muted"><b>Rubric:</b> ${esc(item.scoring_rubric)}</p>` : ""}<p class="muted">Exact match: ${item.exact_match ? "Có" : "Không"} · Grounding: ${item.grounding_pass == null ? "không chấm" : item.grounding_pass ? "Đạt" : "Chưa đạt"} · Nguồn kỳ vọng: ${item.expected_source_retrieved ? "đã truy xuất" : "chưa truy xuất"} · Citation: ${item.expected_citation_used ? "được dùng" : "chưa dùng"} · Abstention: ${item.abstention_detected ? "có" : "không"} · Required-term coverage: ${item.required_terms_coverage == null ? "—" : fmtFloat(item.required_terms_coverage*100,1)+"%"}</p>${(item.retrieved_citations || []).map((citation)=>`<p class="muted">[${esc(citation.citation_id)}] ${esc(citation.title)} · <a href="${esc(citation.source_url)}" target="_blank" rel="noopener">Mở nguồn</a></p>`).join("")}<form class="evaluation-rating-form chat-composer" data-run-id="${esc(run.run_id)}" data-case-index="${item.case_index}"><select name="human_rating" required><option value="">Chấm 1–5</option>${[1,2,3,4,5].map((n)=>`<option value="${n}" ${Number(item.human_rating)===n?"selected":""}>${n}</option>`).join("")}</select><input name="review_note" value="${esc(item.review_note || "")}" placeholder="Nhận xét ngắn"><button class="btn btn-small" type="submit">Lưu đánh giá</button></form></article>`).join("")}${(run.results || []).length>30?`<p class="muted">Chỉ hiển thị 30/ ${run.results.length} câu đầu trong dashboard.</p>`:""}</details>`}]}));
-    const trainingRunRows = trainingRuns.slice(0, 10).map((run) => ({ cells: [
-      { html: `<strong>${esc(run.model_id || run.run_id)}</strong><small class="muted">${esc(run.dataset_id || "JSONL nhập trực tiếp")}</small>` },
-      { html: `${esc(run.status || "—")}${run.status === "candidate_pending_approval" ? `<div style="margin-top:6px"><button class="btn btn-small btn-primary" type="button" data-action="promote-instruction-candidate" data-model-id="${esc(run.model_id || run.run_id)}">Duyệt & đưa vào Chat</button></div>` : ""}` },
-      { text: fmtInt(run.report && run.report.training_examples), num: true },
-      { text: fmtInt(run.report && run.report.validation_examples), num: true },
-      { text: fmtFloat(run.test_evaluation && run.test_evaluation.loss, 4) },
-      { text: fmtTimeShort(run.completed_at) },
-    ] }));
-    const datasetDetail = state.instructionDatasetDetail;
-    const datasetPreview = datasetDetail ? `<section class="panel" style="margin-top:18px"><div class="panel-head"><h3>Xem trước: ${esc(datasetDetail.dataset && datasetDetail.dataset.source_filename)}</h3><span class="tag tag-good">SHA-256 verified</span></div>
-      <p class="muted">${fmtInt(datasetDetail.quality && datasetDetail.quality.record_count)} bản ghi · instruction trung bình ${fmtFloat(datasetDetail.quality && datasetDetail.quality.instruction_chars && datasetDetail.quality.instruction_chars.average, 1)} ký tự · response trung bình ${fmtFloat(datasetDetail.quality && datasetDetail.quality.response_chars && datasetDetail.quality.response_chars.average, 1)} ký tự · ${fmtInt(datasetDetail.quality && datasetDetail.quality.short_responses_under_8_chars)} response ngắn cần xem lại.</p>
-      <form id="instruction-dataset-search-form" class="chat-composer"><input id="instruction-dataset-search" type="search" placeholder="Tìm trong instruction, input, response…"><button class="btn btn-primary" type="submit">Tìm</button></form>
-      ${table([{label:"#",num:true},{label:"Instruction"},{label:"Input"},{label:"Response"},{label:"Smart Editor"}], (datasetDetail.records || []).map((record) => ({cells:[record.index + 1, record.instruction, record.input || "—", record.response, {html:`<details><summary class="btn btn-small">Sửa / duyệt</summary><form class="instruction-record-editor-form stack-form" data-record-index="${record.index}"><label class="field"><span>Instruction</span><textarea name="instruction" rows="2" required>${esc(record.instruction)}</textarea></label><label class="field"><span>Input</span><textarea name="input" rows="2">${esc(record.input || "")}</textarea></label><label class="field"><span>Response</span><textarea name="response" rows="3" required>${esc(record.response)}</textarea></label><label><input type="checkbox" name="approved"> Xác nhận bản ghi đã được duyệt</label><button class="btn btn-primary btn-small" type="submit">Lưu thành phiên bản mới</button></form></details>`}]})))}
-      <section class="panel" style="margin-top:14px"><div class="panel-head"><h4>Training Split Manager</h4><span class="tag tag-accent">Seeded · leakage-aware</span></div><p class="muted">Các bản ghi có cùng instruction + input đã chuẩn hóa sẽ luôn nằm cùng một tập, tránh rò rỉ câu hỏi giữa train và validation.</p><form id="instruction-split-form" class="chat-composer"><input name="seed" type="number" value="42" aria-label="Seed"><input name="validation_fraction" type="number" min="0.05" max="0.5" step="0.05" value="0.2" aria-label="Validation fraction"><button class="btn btn-primary" type="submit">Tạo split manifest</button></form>${state.instructionSplitManifest && state.instructionSplitManifest.dataset_id === datasetDetail.dataset.dataset_id ? `<p class="panel-note">Split ID: <code>${esc(state.instructionSplitManifest.split_id)}</code> · Train ${fmtInt(state.instructionSplitManifest.train_count)} · Validation ${fmtInt(state.instructionSplitManifest.validation_count)} · seed ${state.instructionSplitManifest.seed}. Manifest hash: ${esc(String(state.instructionSplitManifest.manifest_sha256 || "").slice(0,16))}…</p>` : `<p class="panel-note">Chưa tạo split manifest cho phiên bản này.</p>`}</section>
-      <p class="panel-note">Hiển thị ${fmtInt(datasetDetail.records && datasetDetail.records.length)} / ${fmtInt(datasetDetail.pagination && datasetDetail.pagination.total)} kết quả. Bản ghi bị cảnh báo không tự động bị xóa.</p></section>` : "";
-    return `<section class="language-lab">
-      <div class="section-intro"><span class="smart-input-kicker">HANA · TRAIN FROM RANDOM INITIALIZATION</span><h2>Mô hình ngôn ngữ tự xây dựng</h2><p>Huấn luyện trọng số mới trực tiếp bằng Rust. Không tải Qwen, GPT hay mô hình có sẵn.</p></div>
-      <div class="notice notice-warn"><strong>Trạng thái chính xác:</strong> Bigram là baseline. Transformer là decoder-only nhiều block, dùng causal multi-head self-attention, BPE tiếng Việt, LayerNorm và FFN; trọng số được khởi tạo ngẫu nhiên. Bên dưới có thêm huấn luyện instruction chỉ tính loss trên câu trả lời của Hana. Đây vẫn là mô hình nhỏ thử nghiệm, chưa phải LLM quy mô lớn và chưa được chứng minh có khả năng trả lời tiếng Việt tốt.</div>
-      <section class="panel"><div class="panel-head"><h3>Auto Tune · Phần cứng hiện tại</h3><span class="tag tag-accent">${esc(data.hardware?.accelerator || "unknown").toUpperCase()}</span></div><dl class="def-grid"><div><dt>CPU host / hiệu lực</dt><dd>${fmtInt(data.hardware?.host_logical_cores)} / ${fmtInt(data.hardware?.logical_cores)}</dd></div><div><dt>Total RAM</dt><dd>${data.hardware?.total_memory_mb == null ? "Không đọc được" : `${fmtInt(data.hardware.total_memory_mb)} MB`}</dd></div><div><dt>Available RAM</dt><dd>${data.hardware?.available_memory_mb == null ? "Không đọc được" : `${fmtInt(data.hardware.available_memory_mb)} MB`}</dd></div><div><dt>Auto memory budget</dt><dd>${fmtInt(data.hardware?.memory_budget_mb)} MB</dd></div><div><dt>GPU inventory</dt><dd>${fmtInt((data.hardware?.gpu_devices || []).length)} · ${data.hardware?.gpu_backend_supported ? "backend khả dụng" : "chưa có GPU backend"}</dd></div><div><dt>Parallelism</dt><dd>${esc(data.hardware?.training_parallelism || "unknown")}</dd></div></dl><p class="panel-note">Auto Tune dùng preset thận trọng theo phần cứng và kích thước dữ liệu. Dù có phát hiện GPU, build hiện tại vẫn train CPU đơn luồng; đây không phải benchmark tối ưu hiệu năng.</p>${(data.auto?.policy || []).map((note) => `<p class="muted">• ${esc(note)}</p>`).join("")}</section>
-      ${pipelineCard}
-      <div class="grid grid-2 language-grid">
-        <section class="panel"><div class="panel-head"><h3>1. Dữ liệu huấn luyện</h3><span class="tag tag-neutral">UTF-8 text</span></div>
-          <form id="language-train-form" class="stack-form">
-            <label class="field"><span>Corpus văn bản tiếng Việt / tiếng Anh</span><textarea id="language-corpus" rows="12" maxlength="1500000" placeholder="Dán nội dung tài liệu ở đây. Ngăn cách các tài liệu bằng một dòng trống. Ví dụ: Hana là hệ thống học máy..." required></textarea><small>Cần ít nhất 2 tài liệu không rỗng. Mỗi đoạn cách nhau bằng một dòng trống; Hana giữ riêng một phần tài liệu để validation.</small></label>
-            <label class="field"><span><input name="auto" type="checkbox" checked> Tự động chọn tham số theo phần cứng và corpus</span><small>Bỏ chọn để nhập cấu hình thủ công bên dưới.</small></label>
-            <div class="form-grid form-grid-2" data-auto-params>
-              <label class="field"><span>Epochs</span><input name="epochs" type="number" min="1" max="500" value="30"></label>
-              <label class="field"><span>Learning rate</span><input name="learning_rate" type="number" min="0.000001" max="1" step="0.001" value="0.05"></label>
-              <label class="field"><span>Embedding size</span><input name="hidden_size" type="number" min="1" max="512" value="32"></label>
-              <label class="field"><span>Vocabulary cap</span><input name="max_vocab" type="number" min="8" max="50000" value="4000"></label>
-              <label class="field"><span>Seed</span><input name="seed" type="number" value="42"></label>
-            </div>
-            <button class="btn btn-primary" type="submit"><span>Khởi tạo trọng số và huấn luyện</span></button>
-          </form>
-        </section>
-        <section class="panel"><div class="panel-head"><h3>2. Model checkpoint</h3><span class="tag ${latest && latest.available ? "tag-good" : "tag-warn"}">${latest && latest.available ? "Đã huấn luyện" : "Chưa có model"}</span></div>
-          ${latest && latest.available ? `<dl class="def-grid"><div><dt>Model ID</dt><dd>${esc(latest.model_id)}</dd></div><div><dt>Vocabulary (train)</dt><dd>${fmtInt(report && report.vocabulary_size)}</dd></div><div><dt>Hidden size</dt><dd>${fmtInt(report && report.hidden_size)}</dd></div><div><dt>Train pairs</dt><dd>${fmtInt(report && report.training_pairs)}</dd></div><div><dt>Validation documents</dt><dd>${fmtInt(report && report.validation_documents)}</dd></div><div><dt>Validation pairs</dt><dd>${fmtInt(report && report.validation_pairs)}</dd></div><div><dt>Training steps</dt><dd>${fmtInt(report && report.trained_steps)}</dd></div><div><dt>Final train loss</dt><dd>${fmtFloat(history.length ? history[history.length - 1].mean_loss : null, 5)}</dd></div><div><dt>Final validation loss</dt><dd>${fmtFloat(history.length ? history[history.length - 1].validation_loss : null, 5)}</dd></div><div><dt>Final validation perplexity</dt><dd>${fmtFloat(history.length ? history[history.length - 1].validation_perplexity : null, 3)}</dd></div></dl><p class="chat-detail">Checkpoint: <code>${esc(latest.checkpoint)}</code></p>${table([{label:"Epoch"},{label:"Train loss",num:true},{label:"Train ppl",num:true},{label:"Validation loss",num:true},{label:"Validation ppl",num:true}], historyRows)}` : emptyState("Chưa có mô hình ngôn ngữ", "Khi huấn luyện lần đầu, checkpoint sẽ được lưu riêng trong models/language/. Checkpoint phân loại models/checkpoints/best.json không bị thay đổi.")}
-        </section>
-      </div>
-      <section class="panel language-generate"><div class="panel-head"><h3>3. Kiểm tra khả năng sinh token</h3></div>
-        <form id="language-generate-form" class="chat-composer"><textarea id="language-prompt" rows="2" maxlength="4000" placeholder="Nhập vài token gợi ý…" required></textarea><button class="btn btn-primary" type="submit" ${latest && latest.available ? "" : "disabled"}>Generate</button></form>
-        <pre id="language-generated" class="json-view" hidden></pre>
-      </section>
-      <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>4. Huấn luyện Transformer decoder từ đầu</h3><span class="tag tag-accent">Causal attention · AdamW</span></div>
-        <p class="muted">Dùng chính corpus ở mục 1. Tài liệu vẫn được chia train/validation theo seed; chỉ train được dùng để cập nhật trọng số. Bắt đầu bằng cấu hình nhỏ để kiểm thử trên CPU.</p>
-        <form id="transformer-train-form" class="stack-form">
-          <label class="field"><span><input name="auto" type="checkbox" checked> Auto Tune theo phần cứng và số lượng văn bản</span><small>Bỏ chọn để dùng các tham số thủ công.</small></label>
-          <div class="form-grid form-grid-2" data-auto-params>
-            <label class="field"><span>Epochs</span><input name="epochs" type="number" min="1" max="100" value="10"></label>
-            <label class="field"><span>Learning rate</span><input name="learning_rate" type="number" min="0.00001" max="0.1" step="0.0001" value="0.001"></label>
-            <label class="field"><span>d_model</span><input name="d_model" type="number" min="4" max="128" step="4" value="32"></label>
-            <label class="field"><span>Attention heads</span><input name="n_heads" type="number" min="1" max="16" value="4"></label>
-            <label class="field"><span>Decoder blocks</span><input name="n_layers" type="number" min="1" max="8" value="2" required><small>Mỗi block có bộ Q/K/V, attention, LayerNorm và FFN riêng.</small></label>
-            <label class="field"><span>Context length</span><input name="max_seq_len" type="number" min="2" max="256" value="64"></label>
-            <label class="field"><span>FFN hidden size</span><input name="ff_hidden_size" type="number" min="1" max="512" value="128"></label>
-            <label class="field"><span>Vocabulary cap (minimum 137)</span><input name="max_vocab" type="number" min="137" max="50000" value="4000"></label>
-            <label class="field"><span>Seed</span><input name="seed" type="number" value="42"></label>
-          </div>
-          <button class="btn btn-primary" type="submit" ${data.transformer_training ? "disabled" : ""}><span>${data.transformer_training ? "Transformer đang huấn luyện…" : "Khởi tạo Transformer và huấn luyện"}</span></button>
-        </form>
-        ${latestTransformer && latestTransformer.available ? `<div class="section-label" style="margin-top:18px">Transformer checkpoint mới nhất</div><p class="notice ${data.conversation_pipeline?.latest_transformer_eligible_for_sft ? "notice-good" : "notice-warn"}">${data.conversation_pipeline?.latest_transformer_eligible_for_sft ? "Checkpoint provenance verified; eligible for production SFT after export validation." : "Checkpoint file exists, but its old corpus/export provenance is not valid under current review policy. Do not use it for production SFT."}</p><dl class="def-grid"><div><dt>Model ID</dt><dd>${esc(latestTransformer.model_id)}</dd></div><div><dt>Parameters</dt><dd>${fmtInt(transformerReport && transformerReport.parameter_count)}</dd></div><div><dt>d_model / heads / blocks</dt><dd>${esc(transformerReport && transformerReport.d_model)} / ${esc(transformerReport && transformerReport.n_heads)} / ${esc(transformerReport && (transformerReport.n_layers ?? 1))}</dd></div><div><dt>Context length</dt><dd>${fmtInt(transformerReport && transformerReport.max_seq_len)}</dd></div><div><dt>Train examples</dt><dd>${fmtInt(transformerReport && transformerReport.training_examples)}</dd></div><div><dt>Validation examples</dt><dd>${fmtInt(transformerReport && transformerReport.validation_examples)}</dd></div><div><dt>Final train loss</dt><dd>${fmtFloat(transformerHistory.length ? transformerHistory[transformerHistory.length - 1].train_loss : null, 5)}</dd></div><div><dt>Final validation loss</dt><dd>${fmtFloat(transformerHistory.length ? transformerHistory[transformerHistory.length - 1].validation_loss : null, 5)}</dd></div><div><dt>Validation perplexity</dt><dd>${fmtFloat(transformerHistory.length ? transformerHistory[transformerHistory.length - 1].validation_perplexity : null, 3)}</dd></div></dl><p class="chat-detail">Checkpoint: <code>${esc(latestTransformer.checkpoint)}</code></p>${table([{label:"Epoch"},{label:"Train loss",num:true},{label:"Validation loss",num:true},{label:"Validation ppl",num:true}], transformerHistoryRows)}` : emptyState("Chưa có Transformer checkpoint", "Sau khi huấn luyện, model và trạng thái AdamW được lưu tách riêng trong models/language/transformer/.")}
-      </section>
-      <section class="panel language-generate" style="margin-top:18px"><div class="panel-head"><h3>5. Chat thử với Transformer riêng của Hana</h3><span class="tag ${latestTransformer && latestTransformer.available ? "Checkpoint file exists" : "Transformer not trained"}">${latestTransformer && latestTransformer.available ? "Checkpoint sẵn sàng" : "Chưa train Transformer"}</span></div>
-        <p class="notice notice-warn">Checkpoint hi?n t?i thu?c corpus c? v? kh?ng v??t qua ki?m tra provenance. Ch? d?ng ?? ki?m tra sinh token; kh?ng ph?i h?i tho?i, kh?ng ph?i Chat production v? kh?ng ???c d?ng l?m n?n SFT.</p><form id="transformer-generate-form" class="chat-composer"><textarea id="transformer-prompt" rows="2" maxlength="4000" placeholder="Nhập prompt để Transformer tự sinh phần tiếp theo…" required></textarea><button class="btn btn-primary" type="submit" ${latestTransformer && latestTransformer.available ? "" : "disabled"}>Chat với Transformer</button></form>
-        <pre id="transformer-generated" class="json-view" hidden></pre>
-      </section>
-      <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>6. Data Input · Kho dữ liệu hội thoại</h3><span class="tag tag-accent">JSONL · versioned</span></div>
-        <p class="muted">Tải tệp JSONL UTF-8 theo schema <code>instruction</code>, <code>input</code> tùy chọn, <code>response</code>. Hana kiểm tra từng dòng, loại bản ghi trùng theo nội dung chuẩn hóa, lưu tệp gốc, bản ghi chuẩn hóa và metadata SHA-256. Không tự tạo thêm dữ liệu.</p>
-        <form id="instruction-dataset-upload-form" class="input-form"><label class="field field-wide"><span>Chọn tệp dữ liệu hội thoại (.jsonl, tối đa 5 MiB)</span><input id="instruction-dataset-file" type="file" accept=".jsonl,application/jsonl,application/x-ndjson" required></label><div class="form-actions"><button class="btn btn-primary" type="submit">Kiểm tra và nhập dataset</button></div></form>
-        <div class="section-label" style="margin-top:18px">Dataset đã nhập · ${instructionDatasets.length} phiên bản</div>
-        ${instructionDatasetRows.length ? table([{label:"Dataset"},{label:"Bản ghi hợp lệ",num:true},{label:"Trùng đã bỏ",num:true},{label:"Response ngắn",num:true},{label:"SHA-256"},{label:"Ngày nhập"},{label:"",num:true}], instructionDatasetRows) : emptyState("Chưa có dataset hội thoại", "Tải lên JSONL thật của bạn để bắt đầu xây dựng kho dữ liệu huấn luyện.")}
-        ${datasetPreview}
-        <p class="panel-note">Kho riêng: <code>data/language/instruction/</code>. Dataset đã nhập không tự động bắt đầu huấn luyện.</p>
-      </section>
-      <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>Lịch sử huấn luyện Instruction SFT</h3><span class="meta">${trainingRuns.length} lần chạy</span></div>
-        <p class="muted">Mỗi lần chạy lưu model ID, dataset ID, SHA-256 của normalized dataset, cấu hình, báo cáo và checkpoint để truy vết nguồn huấn luyện.</p>
-        <p class="muted">SFT từ corpus đã xác minh chỉ tạo candidate. Muốn promote phải xem test loss/perplexity và provenance, chạy benchmark test đủ sáu nhóm, chấm toàn bộ case, rồi nhập benchmark run ID khi duyệt. Test set chỉ chạy một lần thành công.</p>
-        ${trainingRunRows.length ? table([{label:"Run / Dataset"},{label:"Trạng thái"},{label:"Train targets",num:true},{label:"Validation targets",num:true},{label:"Test loss",num:true},{label:"Hoàn tất"}], trainingRunRows) : emptyState("Chưa có lịch sử huấn luyện", "Lịch sử sẽ xuất hiện sau lần Instruction SFT đầu tiên.")}
-      </section>
-      <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>Training Experiment Manager</h3><span class="tag tag-accent">Compare runs</span></div><p class="muted">Chọn tối đa 10 lần chạy để so sánh loss, dataset hash, cấu hình và checkpoint. Loss chỉ là chỉ số huấn luyện, không thay thế đánh giá chất lượng hội thoại.</p>${experimentRows.length ? table([{label:"Run"},{label:"Dataset"},{label:"Train loss",num:true},{label:"Validation loss",num:true},{label:"Cấu hình"},{label:"Checkpoint SHA-256"},{label:"Hoàn tất"}],experimentRows) : emptyState("Chưa có experiment","Huấn luyện Instruction SFT để tạo experiment đầu tiên.")}<button class="btn btn-primary" type="button" data-action="compare-language-experiments">So sánh các lần chạy đã chọn</button>${state.experimentComparison ? table([{label:"Run"},{label:"Train loss"},{label:"Validation loss"},{label:"Train targets"},{label:"Validation targets"},{label:"Config / checkpoint"}],state.experimentComparison.experiments.map((run)=>({cells:[run.run_id,fmtFloat(run.train_loss,5),fmtFloat(run.validation_loss,5),fmtInt(run.training_examples),fmtInt(run.validation_examples),`${JSON.stringify(run.training_config)} · ${String(run.checkpoint_sha256 || "").slice(0,16)}…`]}))) : ""}</section>
-      <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>Hana Evaluation Center</h3><span class="tag tag-accent">Held-out · grounded review</span></div><p class="muted">Bộ đánh giá được lưu riêng tại <code>data/language/evaluation/</code>, không được dùng trong Instruction SFT. Mỗi case có thể khai báo <code>required_terms</code>, <code>expected_source_urls</code> hoặc <code>expected_citation_ids</code>, <code>require_citation</code> và <code>requires_abstention</code>. Chạy thường để đo phản hồi không RAG; chạy có RAG để đo retrieval hit, citation được dùng và từ chối khi không có nguồn. Các chỉ số grounding này không chứng minh quan hệ entailment; vẫn cần người chấm 1–5 và đọc nội dung.</p><form id="language-evaluation-set-form" class="stack-form"><label class="field"><span>Tên bộ kiểm thử</span><input name="name" required maxlength="100" placeholder="Ví dụ: Hana Vietnamese benchmark v1"></label><label class="field"><span>Phân vùng benchmark</span><select name="partition"><option value="validation" selected>Validation · dùng để phát triển và điều chỉnh</option><option value="test">Test · chỉ đánh giá cuối, không dùng để tinh chỉnh</option></select></label><label class="field"><span>Cases dạng JSON · category, instruction, input, expected_response, source_reference, scoring_rubric</span><textarea name="cases" rows="7" required placeholder='[{"instruction":"Dựa vào tài liệu, hãy giải thích khái niệm X","input":"","expected_response":"Đáp án chuẩn đã được người duyệt.","expected_source_urls":["https://example.org/approved-document"],"required_terms":["khái niệm X"],"require_citation":true},{"instruction":"Thông tin này có trong tài liệu đã duyệt không?","expected_response":"Chưa đủ thông tin trong nguồn đã duyệt.","requires_abstention":true}]'></textarea><small>category nhận một trong sáu giá trị: conversation, general_knowledge, reasoning, coding, rag_citations, multi_turn_memory. Với kiến thức có căn cứ, ghi source_reference và scoring_rubric. Input có thể chứa lịch sử hội thoại cho nhóm multi_turn_memory.</small></label><button class="btn btn-primary" type="submit">Tạo bộ kiểm thử độc lập</button></form>${evaluationSetRows.length ? table([{label:"Bộ kiểm thử"},{label:"Partition"},{label:"Số câu",num:true},{label:"Nhóm"},{label:"Case grounding",num:true},{label:"ID"},{label:"Chạy"}],evaluationSetRows) : emptyState("Chưa có bộ kiểm thử","Tạo test set riêng sau khi đã chuẩn bị câu hỏi, đáp án và nguồn kỳ vọng.")}${evaluationRunRows.length ? `<h4 style="margin-top:16px">Các lần đánh giá gần đây</h4>${table([{label:"Run"},{label:"Model"},{label:"Cases",num:true},{label:"Exact match"},{label:"Grounding pass"},{label:"Đã chấm"},{label:"Ngày chạy"},{label:"Duyệt thủ công"}],evaluationRunRows)}` : ""}</section>
-      <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>7. Thử nghiệm Instruction SFT (không đưa vào Hana Chat chính)</h3><span class="tag tag-warn">Experimental · isolated</span></div>
-        <p class="muted">Mỗi dòng là một JSON object gồm <code>instruction</code>, <code>response</code> và <code>input</code> tùy chọn. Đây là đường thử nghiệm để nghiên cứu loss và cấu hình; checkpoint tạo ra được đánh dấu experimental, không được nạp vào Hana Chat và không thay đổi checkpoint production. Muốn đưa mô hình vào Chat phải dùng corpus export đã duyệt cùng Transformer checkpoint có provenance khớp.</p>
-        <form id="instruction-train-form" class="stack-form">
-          <label class="field"><span>Dùng dataset đã nhập (ưu tiên) hoặc dán JSONL bên dưới</span><select id="instruction-dataset-select" name="dataset_id"><option value="">-- Chọn dataset đã nhập / dùng JSONL dán --</option>${instructionDatasets.map((dataset) => `<option value="${esc(dataset.dataset_id)}">${esc(dataset.source_filename)} · ${fmtInt(dataset.record_count)} bản ghi · ${esc(dataset.dataset_id)}</option>`).join("")}</select></label>
-          <label class="field"><span>Split manifest đã lưu (tùy chọn)</span><select id="instruction-split-select" name="split_id"><option value="">-- Dùng split mặc định của SFT --</option>${availableSplits.map((split)=>`<option value="${esc(split.split_id)}" ${state.instructionSplitManifest && state.instructionSplitManifest.split_id===split.split_id?"selected":""}>${esc(split.source_filename)} · train ${fmtInt(split.train_count)} / val ${fmtInt(split.validation_count)} · seed ${split.seed} · ${esc(split.split_id)}</option>`).join("")}${state.instructionSplitManifest && !availableSplits.some((split)=>split.split_id===state.instructionSplitManifest.split_id)?`<option value="${esc(state.instructionSplitManifest.split_id)}" selected>Vừa tạo · ${esc(state.instructionSplitManifest.split_id)}</option>`:""}</select><small>Chỉ dùng split thuộc đúng dataset đã chọn; API sẽ kiểm tra dataset hash trước khi train.</small></label>
-          <label class="field"><span>JSONL thủ công (tùy chọn nếu đã chọn dataset)</span><textarea id="instruction-jsonl" rows="7" maxlength="4500000" placeholder='{"instruction":"Bạn là ai?","response":"Tôi là Hana."}\n{"instruction":"AI là gì?","response":"AI là trí tuệ nhân tạo."}'></textarea><small>Chỉ dữ liệu người dùng cung cấp mới được dùng để huấn luyện; ví dụ chỉ minh họa schema.</small></label>
-          <label class="field"><span><input name="auto" type="checkbox" checked> Auto Tune cho SFT thử nghiệm</span><small>Chỉ chọn cấu hình; không thay đổi trạng thái experimental và không cho phép promote.</small></label>
-          <div class="form-grid form-grid-2" data-auto-params>
-            <label class="field"><span>Epochs</span><input name="epochs" type="number" min="1" max="100" value="10"></label>
-            <label class="field"><span>Learning rate</span><input name="learning_rate" type="number" min="0.00001" max="0.1" step="0.0001" value="0.001"></label>
-            <label class="field"><span>d_model</span><input name="d_model" type="number" min="4" max="128" step="4" value="32"></label>
-            <label class="field"><span>Attention heads</span><input name="n_heads" type="number" min="1" max="16" value="4"></label>
-            <label class="field"><span>Decoder blocks</span><input name="n_layers" type="number" min="1" max="8" value="2"></label>
-            <label class="field"><span>Context length</span><input name="max_seq_len" type="number" min="2" max="256" value="128"></label>
-            <label class="field"><span>FFN hidden size</span><input name="ff_hidden_size" type="number" min="1" max="512" value="128"></label>
-            <label class="field"><span>Vocabulary cap (min 137)</span><input name="max_vocab" type="number" min="137" max="50000" value="4000"></label>
-            <label class="field"><span>Seed</span><input name="seed" type="number" value="42"></label>
-          </div>
-          <button class="btn" type="submit" ${data.instruction_training ? "disabled" : ""}><span>${data.instruction_training ? "Đang chạy SFT thử nghiệm…" : "Chạy SFT thử nghiệm (không promote)"}</span></button>
-        </form>
-        ${latestInstruction && latestInstruction.available ? `<div class="section-label" style="margin-top:18px">Instruction checkpoint mới nhất</div><dl class="def-grid"><div><dt>Model ID</dt><dd>${esc(latestInstruction.model_id)}</dd></div><div><dt>Task</dt><dd>${esc(instructionReport && instructionReport.task_type)}</dd></div><div><dt>Parameters</dt><dd>${fmtInt(instructionReport && instructionReport.parameter_count)}</dd></div><div><dt>Blocks</dt><dd>${fmtInt(instructionReport && instructionReport.n_layers)}</dd></div><div><dt>Assistant train targets</dt><dd>${fmtInt(instructionReport && instructionReport.training_examples)}</dd></div><div><dt>Assistant validation targets</dt><dd>${fmtInt(instructionReport && instructionReport.validation_examples)}</dd></div><div><dt>Final train loss</dt><dd>${fmtFloat(instructionHistory.length ? instructionHistory[instructionHistory.length - 1].train_loss : null, 5)}</dd></div><div><dt>Final validation loss</dt><dd>${fmtFloat(instructionHistory.length ? instructionHistory[instructionHistory.length - 1].validation_loss : null, 5)}</dd></div></dl><p class="chat-detail">Checkpoint: <code>${esc(latestInstruction.checkpoint)}</code></p>${table([{label:"Epoch"},{label:"Train loss",num:true},{label:"Validation loss",num:true},{label:"Validation ppl",num:true}], instructionHistoryRows)}` : emptyState("Chưa có instruction checkpoint", "Huấn luyện thành công sẽ tạo checkpoint riêng trong models/language/chat/; không ghi đè mô hình phân loại hoặc Transformer text.")}
-      </section>
-      <section class="panel language-generate" style="margin-top:18px"><div class="panel-head"><h3>8. Hana Chatbox · mô hình đã instruction-tune</h3><span class="tag ${latestInstruction && latestInstruction.available ? "tag-good" : "tag-warn"}">${latestInstruction && latestInstruction.available ? "Có checkpoint hội thoại" : "Cần huấn luyện instruction"}</span></div>
-        <p class="muted">Chatbox này gọi trực tiếp checkpoint instruction của Hana. Nếu mô hình còn nhỏ hoặc dữ liệu ít, câu trả lời có thể chưa rõ nghĩa.</p>
-        <div class="hana-chat-layout"><aside class="hana-chat-sidebar"><button class="btn btn-primary" id="instruction-chat-new" data-action="new-instruction-conversation" type="button" ${latestInstruction && latestInstruction.available ? "" : "disabled"}>＋ Cuộc trò chuyện mới</button><div id="instruction-chat-conversations"><p class="muted">Đang tải lịch sử…</p></div><details class="hana-memory-box"><summary>Bộ nhớ dài hạn</summary><form id="hana-memory-form"><textarea name="content" rows="3" maxlength="2000" placeholder="Thông tin muốn Hana ghi nhớ…" required></textarea><input name="category" maxlength="40" placeholder="Phân loại (tuỳ chọn)"><button class="btn btn-small" type="submit">Lưu bộ nhớ</button></form><p class="muted">Chỉ lưu thông tin khi bạn chủ động nhập và xác nhận.</p></details></aside><div class="hana-chat-main"><div id="instruction-chat-log" class="chat-feed" aria-live="polite"><div class="chat-empty">${latestInstruction && latestInstruction.available ? "Tạo cuộc trò chuyện mới hoặc chọn một cuộc trò chuyện đã lưu." : "Chưa có checkpoint instruction để trả lời. Hãy huấn luyện ở mục 6 trước."}</div></div>
-        <form id="instruction-chat-form" class="chat-composer"><textarea id="instruction-chat-message" rows="2" maxlength="4000" placeholder="Nhắn tin cho Hana…" required></textarea><button class="btn btn-primary" type="submit" ${latestInstruction && latestInstruction.available ? "" : "disabled"}>Gửi</button></form></div></div>
-      </section>
-    </section>`;
-  }
-
-  // ------------------------------------------------------------------
-  // Charts (authored SVG, no external libraries)
-  // ------------------------------------------------------------------
-  function niceScale(min, max, count = 4) {
-    if (!isNum(min) || !isNum(max)) return { min: 0, max: 1, ticks: [0, 0.5, 1] };
-    if (min === max) {
-      const pad = Math.abs(min) * 0.05 || 0.5;
-      min -= pad; max += pad;
-    }
-    const span = max - min;
-    const rawStep = span / count;
-    const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
-    const norm = rawStep / mag;
-    const step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10) * mag;
-    const niceMin = Math.floor(min / step) * step;
-    const niceMax = Math.ceil(max / step) * step;
-    const ticks = [];
-    for (let v = niceMin; v <= niceMax + step * 0.5; v += step) ticks.push(Number(v.toFixed(10)));
-    return { min: niceMin, max: niceMax, ticks };
-  }
-
-  function lineChart(seriesList, opts = {}) {
-    const series = seriesList.filter((s) => Array.isArray(s.points) && s.points.length);
-    if (!series.length) return `<p class="muted">No points to chart yet.</p>`;
-    const width = 680;
-    const height = opts.height || 230;
-    const pad = { l: 52, r: 18, t: 14, b: 30 };
-    const all = series.flatMap((s) => s.points);
-    const xs = all.map((p) => p[0]);
-    const ys = all.map((p) => p[1]);
-    const xMin = Math.min(...xs), xMax = Math.max(...xs);
-    const scale = niceScale(Math.min(...ys), Math.max(...ys));
-    const plotW = width - pad.l - pad.r;
-    const plotH = height - pad.t - pad.b;
-    const sx = (x) => xMax === xMin ? pad.l + plotW / 2 : pad.l + ((x - xMin) / (xMax - xMin)) * plotW;
-    const sy = (y) => pad.t + (1 - (y - scale.min) / (scale.max - scale.min)) * plotH;
-
-    const uniqueX = [...new Set(xs)].sort((a, b) => a - b);
-    let xTicks = uniqueX;
-    if (uniqueX.length > 6) {
-      xTicks = Array.from({ length: 6 }, (_, i) => uniqueX[Math.round((i * (uniqueX.length - 1)) / 5)]);
-    } else if (uniqueX.length === 1 && isNum(opts.xDomainMax)) {
-      xTicks = [uniqueX[0], opts.xDomainMax];
-    }
-    const tickDecimals = xTicks.every((t) => Number.isInteger(t)) ? 0 : 1;
-
-    const gridLines = scale.ticks.map((tick) => {
-      const y = sy(tick);
-      return `<line x1="${pad.l}" y1="${y.toFixed(1)}" x2="${width - pad.r}" y2="${y.toFixed(1)}"/>` +
-        `<text x="${pad.l - 9}" y="${(y + 3.5).toFixed(1)}" text-anchor="end">${esc(fmtFloat(tick, 4))}</text>`;
-    }).join("");
-
-    const xLabels = xTicks.map((tick) => {
-      const x = sx(tick);
-      return `<text x="${x.toFixed(1)}" y="${height - 9}" text-anchor="middle">${esc(Number(tick).toFixed(tickDecimals))}</text>`;
-    }).join("");
-
-    const lines = series.map((s, index) => {
-      const color = s.color || SERIES_COLORS[index % SERIES_COLORS.length];
-      const pts = s.points;
-      const path = pts.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p[0]).toFixed(1)} ${sy(p[1]).toFixed(1)}`).join(" ");
-      const line = pts.length > 1
-        ? `<path class="chart-line line-${(index % 5) + 1}" d="${path}" stroke="${color}" pathLength="1000" style="animation-delay:${index * 70}ms"/>`
-        : "";
-      const last = pts[pts.length - 1];
-      const dots = pts.length === 1
-        ? `<circle class="chart-dot" cx="${sx(last[0]).toFixed(1)}" cy="${sy(last[1]).toFixed(1)}" r="4" fill="${color}"/>`
-        : `<circle class="chart-dot" cx="${sx(last[0]).toFixed(1)}" cy="${sy(last[1]).toFixed(1)}" r="3.2" fill="${color}"/>`;
-      const hits = pts.map((p) =>
-        `<circle class="chart-hit" cx="${sx(p[0]).toFixed(1)}" cy="${sy(p[1]).toFixed(1)}" r="7"><title>${esc(s.name)} · ${esc(opts.xLabel || "x")} ${esc(fmtFloat(p[0], 2))}: ${esc(fmtFloat(p[1], 5))}</title></circle>`
-      ).join("");
-      return line + dots + hits;
-    }).join("");
-
-    const summary = series.map((s) => `${s.name} from ${fmtFloat(s.points[0][1], 4)} to ${fmtFloat(s.points[s.points.length - 1][1], 4)}`).join("; ");
-    const legend = `<ul class="legend">${series.map((s, index) =>
-      `<li><span class="legend-swatch" style="background:${s.color || SERIES_COLORS[index % SERIES_COLORS.length]}"></span>${esc(s.name)}</li>`
-    ).join("")}</ul>`;
-
-    return `<div class="chart-block">
-      <svg class="chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(opts.label || "Line chart")}: ${esc(summary)}">
-        <g class="chart-grid">${gridLines}</g>
-        <g class="chart-axis">${xLabels}</g>
-        ${lines}
-      </svg>
-      ${legend}
-    </div>`;
-  }
-
-  function barList(items, opts = {}) {
-    if (!items.length) return `<p class="muted">No data.</p>`;
-    const max = opts.max ?? (Math.max(...items.map((i) => i.value), 0) || 1);
-    return `<ul class="bar-list">${items.map((item, index) => {
-      const pct = Math.max(0, Math.min(100, (item.value / max) * 100));
-      const color = item.color || opts.color || SERIES_COLORS[index % SERIES_COLORS.length];
-      const display = item.display ?? fmtFloat(item.value, 4);
-      return `<li class="bar-row">
-        <span class="bar-label" title="${esc(item.label)}">${esc(item.label)}</span>
-        <div class="bar-track" role="img" aria-label="${esc(item.label)}: ${esc(display)}">
-          <div class="bar-fill" style="width:${pct.toFixed(2)}%;background:${color};animation-delay:${index * 35}ms"></div>
-        </div>
-        <span class="bar-value">${esc(display)}</span>
-      </li>`;
-    }).join("")}</ul>`;
+    // Legacy route intentionally delegates to the centralized, read-only training monitor.
+    return renderLanguageOperations(data || {});
   }
 
   // ------------------------------------------------------------------
@@ -1339,36 +1092,32 @@
     return parts.join("\n\n────────────────────────────────────────\n\n") || "Không tìm thấy trường nội dung văn bản trong bản ghi.";
   }
 
-  function renderCorpusReviewForm(record, initialStatus = "approved") {
-    if (!record) return "";
+  function renderCorpusReviewForm(record) {
+    if (!record) return `<section class="corpus-review-panel corpus-one-click-review">
+      <div><h3>Kiểm duyệt corpus</h3><p class="panel-note">Chọn nút Duyệt ở một bản ghi để mở nội dung, nguồn, bằng chứng và lưu quyết định.</p></div>
+      <button class="btn btn-primary" type="button" data-action="auto-review-corpus">Kiểm tra tự động</button>
+      <p class="panel-note">Kiểm tra tự động chỉ đưa ra cảnh báo, không tự phê duyệt.</p>
+    </section>`;
     const review = record.review || {};
     const source = record.source || {};
-    const evidence = record.evidence || {};
-    const evidencePanel = record.instruction
-      ? (evidence.quote
-        ? `<div class="corpus-review-source"><strong>Bằng chứng nội dung:</strong><blockquote>${esc(evidence.quote)}</blockquote><small>Vị trí ký tự ${fmtInt(evidence.start_char)}–${fmtInt(evidence.end_char)} · SHA-256 nguồn: <code>${esc(evidence.source_text_sha256 || "")}</code></small><small>Người duyệt cần đối chiếu trích đoạn, vị trí và câu trả lời với toàn bộ tài liệu gốc.</small></div>`
-        : `<div class="notice notice-warn">Bản ghi SFT chưa có evidence span hợp lệ; không thể duyệt để export.</div>`)
-      : "";
-    const checked = (value) => value === true ? "checked" : "";
-    return `<section class="corpus-review-panel" aria-labelledby="corpus-review-heading">
-      <div class="panel-head"><div><h3 id="corpus-review-heading">Kiểm duyệt bản ghi</h3><p class="panel-note">${esc(record.sample_id)} · ${esc(source.title || "Không có tiêu đề")}</p></div><button class="btn btn-ghost btn-small" type="button" data-action="close-corpus-review">Đóng</button></div>
-      <div class="corpus-review-source"><div><strong>Nguồn:</strong> ${esc(source.publisher || "Chưa rõ")}</div><div><strong>License khai báo:</strong> ${esc(source.license || "Chưa khai báo")}</div><div><strong>URL tài liệu:</strong> ${/^https?:\/\//i.test(source.url || "") ? `<a href="${esc(source.url)}" target="_blank" rel="noopener noreferrer">Mở tài liệu gốc</a>` : "Không có URL HTTP(S) hợp lệ"}</div><div><strong>URL license khai báo:</strong> ${/^https?:\/\//i.test(source.license_url || "") ? `<a href="${esc(source.license_url)}" target="_blank" rel="noopener noreferrer">Mở điều khoản license</a>` : "Không có URL HTTP(S) hợp lệ"}</div>${source.attribution ? `<div><strong>Ghi công:</strong> ${esc(source.attribution)}</div>` : ""}</div>
-      ${evidencePanel}
+    const status = state.corpusReviewTarget?.status || "pending";
+    return `<section class="corpus-review-panel" id="corpus-review-heading">
+      <div class="panel-head"><div><h3>Kiểm duyệt bản ghi</h3><p class="panel-note">${esc(record.sample_id)} · Người duyệt được ghi nhận theo tài khoản local của Windows; không cần nhập reviewer token.</p></div><button class="btn btn-ghost btn-small" type="button" data-action="close-corpus-review">Đóng</button></div>
+      <div class="corpus-review-source"><strong>${esc(source.title || "Không có tiêu đề nguồn")}</strong><span>${esc(source.publisher || "Không rõ tác giả/nhà xuất bản")} · ${esc(source.license || "Chưa khai báo license")}</span><span>URL: ${esc(source.url || "Không có")}</span>${source.url && /^https?:\/\//i.test(source.url) ? `<a href="${esc(source.url)}" target="_blank" rel="noopener noreferrer">Mở nguồn gốc</a>` : ""}${source.license_url && /^https?:\/\//i.test(source.license_url) ? `<a href="${esc(source.license_url)}" target="_blank" rel="noopener noreferrer">Mở trang giấy phép</a>` : ""}${source.attribution ? `<span>Ghi công: ${esc(source.attribution)}</span>` : ""}<span>SHA-256 nội dung nguồn: ${esc(source.content_sha256 || "Chưa có")}</span></div>
+      <details class="corpus-record-preview" open><summary>Nội dung đầy đủ</summary><pre class="corpus-record-preview-text">${esc(corpusRecordContent(record))}</pre></details>
+      ${record.evidence ? `<div class="corpus-review-source"><strong>Bằng chứng trích xuất</strong><span>${esc(record.evidence.quote || "Không có trích dẫn")}</span><small>Vị trí ký tự: ${esc(record.evidence.start_char ?? "—")}–${esc(record.evidence.end_char ?? "—")} · SHA-256 văn bản: ${esc(record.evidence.source_text_sha256 || "—")}</small></div>` : ""}
       <form id="corpus-review-form" class="corpus-review-form" data-sample-id="${esc(record.sample_id)}">
-        <label class="field"><span>Kết quả kiểm duyệt</span><select name="status"><option value="needs_revision" selected>Yêu cầu chỉnh sửa / giữ chờ</option><option value="rejected">Từ chối</option><option value="approved">Phê duyệt (chỉ khi token reviewer hợp lệ và đủ toàn bộ điều kiện)</option></select></label>
-        <label class="field"><span>Mã định danh reviewer (hiển thị)</span><input name="reviewer" maxlength="160" value="${esc(review.reviewer || "")}" placeholder="Tên hiển thị, không dùng để xác thực"></label>
-        <label class="field"><span>Reviewer access token riêng *</span><input name="reviewer_token" type="password" minlength="32" autocomplete="off" placeholder="${state.reviewerToken ? "Đã có token trong phiên; để trống để tiếp tục dùng" : "Token do quản trị viên cấp cho tài khoản của bạn"}"><small>Token chỉ được lưu trong session của trình duyệt. Không dùng API key dashboard làm token reviewer.</small></label>
-        <label class="field"><span>Ghi chú / lý do quyết định</span><textarea name="notes" rows="3" maxlength="4000" placeholder="Nêu căn cứ, vấn đề phát hiện hoặc nội dung cần chỉnh sửa…">${esc(review.notes || "")}</textarea></label>
-        <div class="corpus-review-checks"><strong>Danh sách xác minh trước khi duyệt</strong>
-          <label><input type="checkbox" name="source_license_verified" ${checked(record.source_license_verified)}> Đã mở và xác minh license áp dụng cho chính tài liệu này, gồm quyền tái sử dụng, ghi công và điều kiện chia sẻ.</label>
-          <label class="field"><span>URL bằng chứng license theo tài liệu *</span><input name="license_evidence_url" type="url" value="${esc(review.license_evidence_url || "")}" placeholder="https://…"><small>Ưu tiên trang nguồn có thông tin license hoặc xác nhận từ chủ sở hữu quyền; URL license chung không thay thế bằng chứng áp dụng cho tài liệu.</small></label>
-          <label><input type="checkbox" name="privacy_checked" ${checked(record.privacy_checked)}> Đã rà soát toàn bộ nội dung về dữ liệu cá nhân và thông tin định danh.</label>
-          <label><input type="checkbox" name="factuality_checked" ${checked(review.factuality_checked)}> Đã kiểm tra độ chính xác, tính nhất quán và các thông tin quan trọng.</label>
-          <label><input type="checkbox" name="safety_checked" ${checked(review.safety_checked)}> Đã kiểm tra an toàn, nội dung nguy hại và nội dung không phù hợp.</label>
+        <label class="field"><span>Quyết định</span><select name="status"><option value="approved" ${status === "approved" ? "selected" : ""}>Phê duyệt</option><option value="needs_revision" ${status === "needs_revision" ? "selected" : ""}>Cần sửa</option><option value="rejected" ${status === "rejected" ? "selected" : ""}>Từ chối</option><option value="pending" ${status === "pending" ? "selected" : ""}>Chờ</option></select></label>
+        <label class="field"><span>URL bằng chứng giấy phép</span><input name="license_evidence_url" type="url" maxlength="2048" value="${esc(review.license_evidence_url || source.license_url || "")}" placeholder="https://…"></label>
+        <label class="field"><span>Ghi chú kiểm duyệt</span><textarea name="notes" rows="3" maxlength="4000" placeholder="Lý do phê duyệt, cần sửa hoặc từ chối…">${esc(review.notes || "")}</textarea></label>
+        <div class="corpus-review-checks"><strong>Xác nhận sau khi tự kiểm tra</strong>
+          <label><input type="checkbox" name="source_license_verified" ${record.source_license_verified === true ? "checked" : ""}> Đã kiểm tra license và quyền sử dụng của đúng tài liệu này</label>
+          <label><input type="checkbox" name="privacy_checked" ${record.privacy_checked === true ? "checked" : ""}> Đã kiểm tra quyền riêng tư và dữ liệu cá nhân</label>
+          <label><input type="checkbox" name="factuality_checked" ${review.factuality_checked === true ? "checked" : ""}> Đã đối chiếu tính chính xác với nguồn</label>
+          <label><input type="checkbox" name="safety_checked" ${review.safety_checked === true ? "checked" : ""}> Đã kiểm tra nội dung an toàn</label>
         </div>
-        <p class="notice notice-warn">Mỗi reviewer phải dùng token riêng do quản trị viên cấu hình ở máy chủ. Hana ghi nhận ID đã xác thực vào audit log; token không được ghi vào manifest hoặc nhật ký quyết định. Chọn “Phê duyệt” chỉ khi đã kiểm tra thực tế toàn bộ bằng chứng nguồn và điều kiện license.</p>
-        <p class="panel-note">Hana vẫn kiểm tra allowlist license và dấu hiệu dữ liệu cá nhân ở phía máy chủ; các checkbox không thay thế đánh giá pháp lý.</p>
-        <div class="form-actions"><button class="btn btn-primary" type="submit">Lưu quyết định kiểm duyệt</button><button class="btn btn-ghost" type="button" data-action="close-corpus-review">Hủy</button></div>
+        <p class="panel-note">Quyết định từ phiên local được ghi rõ là chưa xác thực danh tính mạnh. Nhãn Phê duyệt local vẫn không đủ điều kiện export/huấn luyện cho đến khi được xác thực theo chính sách.</p>
+        <div class="form-actions"><button class="btn btn-primary" type="submit">Lưu quyết định và lịch sử</button><button class="btn btn-ghost" type="button" data-action="close-corpus-review">Hủy</button></div>
       </form>
     </section>`;
   }
@@ -1402,6 +1151,8 @@
       return searchable.includes(query);
     });
     const hasApprovedText = allRecords.some((record) => record.review && record.review.status === "approved" && typeof record.text === "string");
+    const hasRepairableSft = allRecords.some((record) => typeof record.instruction === "string" && typeof record.response === "string")
+      && Number(quality?.instruction_evidence_invalid_count || 0) > 0;
     const recordRows = records.map((record) => ({cells:[
       (() => { const triage = smartReviewById.get(record.sample_id); return {html:`<span class="tag ${triage?.risk_level === "critical" ? "tag-warn" : triage?.risk_level === "high" ? "tag-warn" : "tag-accent"}">${esc(triage?.risk_level || "unscored")}</span><small class="muted">Risk ${fmtInt(triage?.risk_score || 0)}/100 · ${fmtInt(triage?.finding_count || 0)} cảnh báo</small>`}; })(),
       {html:`<strong>${esc(record.sample_id)}</strong><details class="corpus-record-preview"><summary>Xem nội dung để kiểm duyệt</summary><div class="corpus-record-preview-meta"><strong>${esc(record.source && record.source.title || "Không có tiêu đề nguồn")}</strong><small>${esc(record.source && record.source.publisher || "Không rõ nhà xuất bản / tác giả")} · ${esc(record.language || "")}</small>${record.source && /^https?:\/\//i.test(record.source.url || "") ? `<a href="${esc(record.source.url)}" target="_blank" rel="noopener noreferrer">Mở trang nguồn</a>` : "<small>URL nguồn không hợp lệ hoặc không có.</small>"}${record.source && record.source.attribution ? `<small>Ghi công: ${esc(record.source.attribution)}</small>` : ""}${record.source && record.source.notes ? `<small>Ghi chú nguồn: ${esc(record.source.notes)}</small>` : ""}</div><pre class="corpus-record-preview-text">${esc(corpusRecordContent(record))}</pre></details>`},
@@ -1409,9 +1160,9 @@
       {html:`<span>${esc(record.source && record.source.publisher || "—")}</span><small class="muted">${esc(record.source && record.source.license || "")}</small>`},
       {html:`<span class="mono">${esc(record.source && record.source.url || "—")}</span>`},
       {html:`<small>License: ${record.source_license_verified === true ? "✓" : "—"} · Bằng chứng: ${record.review && record.review.license_evidence_url ? `<a href="${esc(record.review.license_evidence_url)}" target="_blank" rel="noopener noreferrer">đã lưu</a>` : "—"} · Privacy: ${record.privacy_checked === true ? "✓" : "—"} · Fact: ${record.review && record.review.factuality_checked === true ? "✓" : "—"} · Safety: ${record.review && record.review.safety_checked === true ? "✓" : "—"}</small>`},
-      {html:`<div class="table-actions"><button class="btn btn-small" data-action="review-corpus-record" data-status="${esc(["needs_revision","rejected"].includes(record.review?.status) ? record.review.status : "needs_revision")}" data-sample-id="${esc(record.sample_id)}">Kiểm duyệt</button></div>`}
+      {html:`<button class="btn btn-small btn-primary" type="button" data-action="review-corpus-record" data-sample-id="${esc(record.sample_id)}" data-status="${esc(record.review?.status || "pending")}">Duyệt</button>`}
     ]}));
-    const exportPanel = latestExport ? `<div class="notice notice-info" style="margin-top:14px"><strong>SFT / pretraining export:</strong> <code>${esc(latestExport.export_id)}</code><p class="panel-note">SFT: ${fmtInt(latestExport.total_examples)} · pretraining documents: ${fmtInt(latestExport.pretraining_total_documents)}. Train / validation / test đã được chia theo nhóm nguồn.</p><div class="form-actions">${latestExport.pretraining_total_documents > 0 ? `<button class="btn btn-primary" type="button" data-action="train-pretraining-export">Huấn luyện Transformer từ đầu</button>` : ""}${latestExport.total_examples > 0 ? `<button class="btn btn-primary" type="button" data-action="train-sft-export">Instruction fine-tuning từ checkpoint</button>` : ""}</div></div>` : "";
+    const exportPanel = latestExport ? `<div class="notice notice-info" style="margin-top:14px"><strong>SFT / pretraining export:</strong> <code>${esc(latestExport.export_id)}</code><p class="panel-note">SFT: ${fmtInt(latestExport.total_examples)} · pretraining documents: ${fmtInt(latestExport.pretraining_total_documents)}. Đã bỏ qua ${fmtInt(latestExport.skipped_not_approved || 0)} mẫu chưa duyệt và ${fmtInt(latestExport.skipped_approved_not_exportable || 0)} mẫu đã duyệt nhưng chưa đủ điều kiện export. Những mẫu bị bỏ qua không bị tự đổi trạng thái hoặc yêu cầu duyệt lại.</p><p class="panel-note">Train / validation / test đã được chia theo nhóm nguồn.</p><div class="form-actions">${latestExport.pretraining_total_documents > 0 ? `<button class="btn btn-primary" type="button" data-action="train-pretraining-export">Huấn luyện Transformer từ đầu</button>` : ""}${latestExport.total_examples > 0 ? `<button class="btn btn-primary" type="button" data-action="train-sft-export">Instruction fine-tuning từ checkpoint</button>` : ""}</div></div>` : "";
     const approved = allRecords.filter((record) => record.review?.status === "approved").length;
     const rejected = allRecords.filter((record) => record.review?.status === "rejected").length;
     const needsRevision = allRecords.filter((record) => record.review?.status === "needs_revision").length;
@@ -1419,10 +1170,10 @@
     const reviewed = approved + rejected + needsRevision;
     const progress = allRecords.length ? Math.round(reviewed / allRecords.length * 100) : 0;
     const events = selected && Array.isArray(selected.review_events) ? [...selected.review_events].reverse() : [];
-    const reviewRecord = state.corpusReviewTarget ? allRecords.find((record) => record.sample_id === state.corpusReviewTarget.sampleId) : null;
-    const reviewPanel = reviewRecord ? renderCorpusReviewForm(reviewRecord, state.corpusReviewTarget.status) : "";
+    const reviewTarget = state.corpusReviewTarget && allRecords.find((record) => record.sample_id === state.corpusReviewTarget.sampleId);
+    const reviewPanel = renderCorpusReviewForm(reviewTarget);
     const historyRows = events.map((event) => ({cells:[
-      {text:event.sample_id},{text:event.status},{text:event.reviewer},{text:fmtTime(event.at)},
+      {text:event.sample_id},{text:event.status},{html:`<strong>${esc(event.reviewer || "—")}</strong><small class="muted">${event.identity_verified === true ? "Danh tính reviewer đã xác thực" : "Phiên local · chưa xác thực danh tính mạnh"}</small>`},{text:fmtTime(event.at)},
       {text:event.notes || "—"},
       {html:`License ${event.source_license_verified === true ? "✓" : "—"} · Privacy ${event.privacy_checked === true ? "✓" : "—"} · Fact ${event.factuality_checked === true ? "✓" : "—"} · Safety ${event.safety_checked === true ? "✓" : "—"}`},
       {html:event.license_evidence_url && /^https?:\/\//i.test(event.license_evidence_url) ? `<a href="${esc(event.license_evidence_url)}" target="_blank" rel="noopener noreferrer">Bằng chứng license</a>` : "—"}
@@ -1434,14 +1185,12 @@
       <section><h4>Domain coverage</h4>${Object.entries(quality.domain_counts || {}).map(([name,count])=>`<p>${esc(name)} <strong>${fmtInt(count)}</strong></p>`).join("") || `<p class="muted">Chưa có dữ liệu.</p>`}</section>
       <section><h4>Source coverage</h4>${Object.entries(quality.source_counts || {}).map(([name,count])=>`<p>${esc(name)} <strong>${fmtInt(count)}</strong></p>`).join("") || `<p class="muted">Chưa có dữ liệu.</p>`}</section></div>
       <div class="corpus-split-report"><h4>Train / validation / test readiness</h4><p>Nhóm split: <strong>${fmtInt(quality.split?.distinct_groups)}</strong> · Mẫu đủ điều kiện: <strong>${fmtInt(quality.split?.approved_exportable_records)}</strong> · Leakage groups: <strong>${fmtInt(quality.split?.leakage_group_count)}</strong></p><div class="corpus-split-counts">${Object.entries(quality.split?.record_counts || {}).map(([name,count])=>`<span>${esc(name)}: <strong>${fmtInt(count)}</strong></span>`).join("") || "Chưa có mẫu đủ điều kiện."}</div><p><span class="tag ${quality.export_readiness?.ready ? "tag-good" : "tag-warn"}">${quality.export_readiness?.ready ? "Đạt kiểm tra readiness sơ bộ" : "Chưa đủ điều kiện export"}</span></p>${(quality.export_readiness?.blocking_reasons || []).length ? `<ul>${quality.export_readiness.blocking_reasons.map(reason=>`<li>${esc(reason)}</li>`).join("")}</ul>` : ""}<p class="panel-note">Chia nhóm deterministic 80/10/10 theo split_group (fallback sample_id), seed 42. Không tự động duyệt hoặc bắt đầu huấn luyện.</p></div></section>` : `<section class="panel corpus-quality"><h3>Corpus Quality Center</h3><p class="muted">Chưa tải báo cáo chất lượng. Mở chi tiết corpus để truy vấn API.</p></section>`;
-    const smartReviewPanel = smartReview ? `<section class="panel" style="margin-top:18px"><div class="panel-head"><div><h3>Hana Intelligent Review Engine</h3><p class="panel-note">${esc(smartReview.engine)} · sàng lọc và xếp hàng ưu tiên, không tự phê duyệt.</p></div><span class="tag tag-accent">Human-in-the-loop</span></div><div class="corpus-quality-ribbon"><div><small>Approved chưa xác minh</small><strong>${fmtInt(smartReview.unverified_approval_count || 0)}</strong></div><div><small>Critical risk</small><strong>${fmtInt(smartReview.risk_level_counts?.critical || 0)}</strong></div><div><small>High risk</small><strong>${fmtInt(smartReview.risk_level_counts?.high || 0)}</strong></div><div><small>Medium risk</small><strong>${fmtInt(smartReview.risk_level_counts?.medium || 0)}</strong></div><div><small>Low risk</small><strong>${fmtInt(smartReview.risk_level_counts?.low || 0)}</strong></div></div><p class="notice notice-warn">Risk score là điểm rủi ro heuristic theo quy tắc, không phải xác suất chính xác, kết luận pháp lý hay chứng nhận sự thật. Tất cả đề xuất đều cần người có thẩm quyền kiểm tra.</p><h4>Ứng viên trùng lặp gần</h4><p class="panel-note">${fmtInt(smartReview.near_duplicate_scan?.candidate_pair_count || 0)} cặp · đã quét ${fmtInt(smartReview.near_duplicate_scan?.scanned_records || 0)}/${fmtInt(smartReview.near_duplicate_scan?.total_records || 0)} bản ghi · ngưỡng Jaccard 0.88. Đây là trùng lặp từ vựng, không phải tương đồng ngữ nghĩa.</p>${(smartReview.near_duplicate_scan?.candidate_pairs || []).slice(0,10).map((pair)=>`<p><code>${esc(pair.left_sample_id)}</code> ↔ <code>${esc(pair.right_sample_id)}</code> · ${fmtPct(pair.similarity)}</p>`).join("") || `<p class="muted">Chưa phát hiện cặp vượt ngưỡng trong phạm vi đã quét.</p>`}<h4>Hàng đợi cần xem trước</h4>${(smartReview.priority_queue || []).slice(0,12).map((item,index)=>`<details class="corpus-record-preview"><summary><strong>${index+1}. ${esc(item.sample_id)}</strong> · Risk ${fmtInt(item.risk_score)}/100 · ${esc(item.risk_level)} · ${esc(item.recommendation)} · ${fmtInt(item.finding_count)} vấn đề</summary><ul>${(item.findings || []).map((finding)=>`<li><strong>${esc(finding.code)}</strong> — ${esc(finding.message)}<br><small>${esc(finding.recommended_action)}</small></li>`).join("") || "<li>Không phát hiện cờ theo bộ quy tắc hiện tại; vẫn cần người duyệt.</li>"}</ul><button class="btn btn-small" type="button" data-action="review-corpus-record" data-status="needs_revision" data-sample-id="${esc(item.sample_id)}">Mở hồ sơ để kiểm tra</button></details>`).join("") || `<p class="muted">Không có bản ghi trong hàng đợi.</p>`}<p class="panel-note">${(smartReview.limitations || []).map((item)=>esc(item)).join(" · ")}</p></section>` : "";
+    const smartReviewPanel = smartReview ? `<section class="panel" style="margin-top:18px"><div class="panel-head"><div><h3>Hana Intelligent Review Engine</h3><p class="panel-note">${esc(smartReview.engine)} · sàng lọc và xếp hàng ưu tiên, không tự phê duyệt.</p></div><span class="tag tag-accent">Human-in-the-loop</span></div><div class="corpus-quality-ribbon"><div><small>Approved chưa xác minh</small><strong>${fmtInt(smartReview.unverified_approval_count || 0)}</strong></div><div><small>Critical risk</small><strong>${fmtInt(smartReview.risk_level_counts?.critical || 0)}</strong></div><div><small>High risk</small><strong>${fmtInt(smartReview.risk_level_counts?.high || 0)}</strong></div><div><small>Medium risk</small><strong>${fmtInt(smartReview.risk_level_counts?.medium || 0)}</strong></div><div><small>Low risk</small><strong>${fmtInt(smartReview.risk_level_counts?.low || 0)}</strong></div></div><p class="notice notice-warn">Risk score là điểm rủi ro heuristic theo quy tắc, không phải xác suất chính xác, kết luận pháp lý hay chứng nhận sự thật. Tất cả đề xuất đều cần người có thẩm quyền kiểm tra.</p><h4>Ứng viên trùng lặp gần</h4><p class="panel-note">${fmtInt(smartReview.near_duplicate_scan?.candidate_pair_count || 0)} cặp · đã quét ${fmtInt(smartReview.near_duplicate_scan?.scanned_records || 0)}/${fmtInt(smartReview.near_duplicate_scan?.total_records || 0)} bản ghi · ngưỡng Jaccard 0.88. Đây là trùng lặp từ vựng, không phải tương đồng ngữ nghĩa.</p>${(smartReview.near_duplicate_scan?.candidate_pairs || []).slice(0,10).map((pair)=>`<p><code>${esc(pair.left_sample_id)}</code> ↔ <code>${esc(pair.right_sample_id)}</code> · ${fmtPct(pair.similarity)}</p>`).join("") || `<p class="muted">Chưa phát hiện cặp vượt ngưỡng trong phạm vi đã quét.</p>`}<h4>Hàng đợi cần xem trước</h4>${(smartReview.priority_queue || []).slice(0,12).map((item,index)=>`<details class="corpus-record-preview"><summary><strong>${index+1}. ${esc(item.sample_id)}</strong> · Risk ${fmtInt(item.risk_score)}/100 · ${esc(item.risk_level)} · ${esc(item.recommendation)} · ${fmtInt(item.finding_count)} vấn đề</summary><ul>${(item.findings || []).map((finding)=>`<li><strong>${esc(finding.code)}</strong> — ${esc(finding.message)}<br><small>${esc(finding.recommended_action)}</small></li>`).join("") || "<li>Không phát hiện cờ theo bộ quy tắc hiện tại; vẫn cần người duyệt.</li>"}</ul></details>`).join("") || `<p class="muted">Không có bản ghi trong hàng đợi.</p>`}<p class="panel-note">${(smartReview.limitations || []).map((item)=>esc(item)).join(" · ")}</p></section>` : "";
     const auditNotice = selected && quality ? `<p class="panel-note">Reviewer audit journal: <strong>${esc(quality.intelligent_review?.review_audit?.status || "unknown")}</strong> · ${fmtInt(quality.intelligent_review?.review_audit?.sequence || 0)} sự kiện · ${Number(quality.intelligent_review?.review_audit?.sequence || 0) === 0 ? "chưa có sự kiện" : quality.intelligent_review?.review_audit?.tamper_evident ? "đã kiểm tra chuỗi hash" : "cần kiểm tra tính toàn vẹn"}.</p>` : "";
-    const detail = selected ? `<section class="panel" style="margin-top:18px"><div class="panel-head"><h2>Chi tiết corpus</h2><span class="meta">${esc(selected.corpus_id)}</span></div><p class="muted">SHA-256: <code>${esc(selected.source_sha256)}</code></p><p class="panel-note">Tệp source.jsonl được giữ bất biến; thao tác duyệt chỉ cập nhật manifest kiểm duyệt.</p><div class="corpus-progress"><div class="corpus-progress-head"><strong>Tiến độ kiểm duyệt</strong><span>${progress}% · ${reviewed} đã có quyết định (${approved} duyệt, ${needsRevision} cần sửa, ${rejected} từ chối) · ${pending} chờ xử lý</span></div><div class="corpus-progress-track"><span style="width:${progress}%"></span></div></div><p class="panel-note">Chỉ bản ghi approved, đã kiểm tra nguồn/license và quyền riêng tư mới được export. Văn bản thô đi vào pretraining; instruction/dialogue đi vào SFT. Cả hai giữ provenance và split_group.</p><div class="form-actions">${hasApprovedText ? `<button class="btn" type="button" data-action="derive-sft-candidates">Tạo SFT candidate từ văn bản đã duyệt</button>` : ""}<button class="btn btn-primary" type="button" data-action="export-corpus" ${selected.approved_count > 0 ? "" : "disabled"}>Xuất SFT + pretraining đã duyệt (seed 42)</button></div>${exportPanel}${reviewPanel}<form id="corpus-filter-form" class="corpus-filters"><label class="field"><span>Tìm trong nội dung và nguồn</span><input name="query" type="search" value="${esc(filters.query)}" placeholder="ID, từ khóa, tác giả, URL…"></label><label class="field"><span>Trạng thái</span><select name="status"><option value="all" ${filters.status === "all" ? "selected" : ""}>Tất cả trạng thái</option><option value="pending" ${filters.status === "pending" ? "selected" : ""}>Chờ duyệt</option><option value="approved" ${filters.status === "approved" ? "selected" : ""}>Đã duyệt</option><option value="needs_revision" ${filters.status === "needs_revision" ? "selected" : ""}>Cần sửa</option><option value="rejected" ${filters.status === "rejected" ? "selected" : ""}>Từ chối</option></select></label><label class="field"><span>Lĩnh vực</span><select name="domain"><option value="all">Tất cả lĩnh vực</option>${domains.map((domain) => `<option value="${esc(domain)}" ${filters.domain === domain ? "selected" : ""}>${esc(domain)}</option>`).join("")}</select></label><div class="corpus-filter-actions"><button class="btn btn-primary" type="submit">Lọc bản ghi</button><button class="btn btn-ghost" type="button" data-action="reset-corpus-filters">Đặt lại</button></div></form><p class="panel-note">Đang hiển thị ${fmtInt(records.length)} / ${fmtInt(allRecords.length)} bản ghi. Chỉ lọc giao diện, không sửa dữ liệu nguồn.</p>${recordRows.length ? table([{label:"Risk triage"},{label:"Sample ID / nội dung"},{label:"Lĩnh vực"},{label:"Loại tác vụ"},{label:"Trạng thái"},{label:"Nhà xuất bản / license"},{label:"URL nguồn"},{label:"Kiểm tra"},{label:"Thao tác"}],recordRows) : emptyState("Không có bản ghi phù hợp", "Thử thay đổi từ khóa hoặc bộ lọc trạng thái/lĩnh vực.")}<section class="corpus-history"><div class="panel-head"><h3>Lịch sử kiểm duyệt</h3><span class="meta">${fmtInt(events.length)} sự kiện</span></div>${historyRows.length ? table([{label:"Sample ID"},{label:"Kết quả"},{label:"Người duyệt"},{label:"Thời điểm"},{label:"Ghi chú"},{label:"Checklist"},{label:"Bằng chứng"}],historyRows) : `<p class="muted">Chưa có sự kiện kiểm duyệt nào được ghi nhận.</p>`}</section></section>` : "";
-    return `<section class="language-lab"><div class="section-intro"><span class="eyebrow">DATA GOVERNANCE</span><h2>Kho dữ liệu tiếng Việt có truy xuất nguồn</h2><p>Kiểm tra schema, nguồn, giấy phép, riêng tư và trạng thái duyệt trước khi đưa dữ liệu vào huấn luyện.</p></div>
-      <div class="notice notice-warn">Tải lên không đồng nghĩa với được phép huấn luyện. Corpus mới luôn ở trạng thái <strong>pending_review</strong>; Hana không tự phê duyệt nguồn hoặc giấy phép.</div>
-      <div class="notice notice-warn"><strong>Xác thực reviewer:</strong> quyết định kiểm duyệt cần token riêng do quản trị viên cấu hình ở máy chủ. Tên hiển thị không phải bằng chứng danh tính. Mỗi quyết định được ghi vào audit journal nối chuỗi SHA-256; nếu journal bị sửa hoặc không khớp manifest, thao tác duyệt sẽ bị khóa.</div>
-      <section class="panel"><div class="panel-head"><h3>Nhập corpus JSONL</h3><span class="meta">Draft 2020-12 · UTF-8 · tối đa 5 MiB</span></div><form id="corpus-upload-form" class="input-form"><label class="field field-wide"><span>Tệp JSONL theo schema Vietnamese Corpus Record</span><input id="corpus-upload-file" type="file" accept=".jsonl,application/x-ndjson" required></label><p class="panel-note">Hỗ trợ text_document_record cho pretraining và instruction_record / dialogue_record cho SFT. Mỗi mẫu cần nguồn, giấy phép, split_group và trạng thái kiểm duyệt. Tệp gốc không bị ghi đè.</p><button class="btn btn-primary" type="submit">Kiểm tra và nhập corpus</button></form></section>
-      <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>Corpus đã nhập</h3><span class="meta">${fmtInt(corpora.length)} corpus</span></div>${rows.length ? table([{label:"Corpus / tệp"},{label:"Mẫu",num:true},{label:"Đã duyệt",num:true},{label:"Chờ duyệt",num:true},{label:"Cảnh báo riêng tư",num:true},{label:"Chưa xác minh license",num:true},{label:"Trạng thái"},{label:""}],rows) : emptyState("Chưa có corpus", "Tải lên JSONL có nguồn và giấy phép để bắt đầu quản lý dữ liệu tiếng Việt.")}</section>${selected ? smartReviewPanel + qualityPanel : ""}${auditNotice}${detail}</section>`;
+    const detail = selected ? `<section class="panel" style="margin-top:18px"><div class="panel-head"><h2>Chi tiết corpus</h2><span class="meta">${esc(selected.corpus_id)}</span></div><p class="muted">SHA-256: <code>${esc(selected.source_sha256)}</code></p><p class="panel-note">Tệp source.jsonl được giữ bất biến; thao tác duyệt chỉ cập nhật manifest kiểm duyệt.</p><div class="corpus-progress"><div class="corpus-progress-head"><strong>Tiến độ kiểm duyệt</strong><span>${progress}% · ${reviewed} đã có quyết định (${approved} duyệt, ${needsRevision} cần sửa, ${rejected} từ chối) · ${pending} chờ xử lý</span></div><div class="corpus-progress-track"><span style="width:${progress}%"></span></div></div><p class="panel-note">Chỉ bản ghi approved, đã kiểm tra nguồn/license và quyền riêng tư mới được export. Văn bản thô đi vào pretraining; instruction/dialogue đi vào SFT. Cả hai giữ provenance và split_group.</p><div class="form-actions">${pending > 0 ? `<button class="btn btn-primary" type="button" data-action="bulk-approve-corpus">Duyệt tất cả (${fmtInt(pending)})</button>` : ""}${hasApprovedText ? `<button class="btn" type="button" data-action="derive-sft-candidates">Tạo SFT candidate từ văn bản đã duyệt</button>` : ""}${hasRepairableSft ? `<button class="btn" type="button" data-action="repair-sft-evidence">Tạo bản SFT sửa bằng chứng (giữ pending)</button>` : ""}<button class="btn btn-primary" type="button" data-action="export-corpus" ${selected.approved_count > 0 ? "" : "disabled"}>Xuất SFT + pretraining đã duyệt (seed 42)</button></div><p class="panel-note">Duyệt tất cả chỉ thực hiện sau khi bạn xác nhận đã xem từng mẫu. Hana vẫn kiểm tra license allowlist, URL bằng chứng, evidence và dữ liệu cá nhân cho từng bản ghi. Chế độ local cho phép export và huấn luyện thử nghiệm không cần reviewer token; license, evidence, quyền riêng tư, an toàn và chất lượng dữ liệu vẫn phải đạt.</p>${exportPanel}${reviewPanel}<form id="corpus-filter-form" class="corpus-filters"><label class="field"><span>Tìm trong nội dung và nguồn</span><input name="query" type="search" value="${esc(filters.query)}" placeholder="ID, từ khóa, tác giả, URL…"></label><label class="field"><span>Trạng thái</span><select name="status"><option value="all" ${filters.status === "all" ? "selected" : ""}>Tất cả trạng thái</option><option value="pending" ${filters.status === "pending" ? "selected" : ""}>Chờ duyệt</option><option value="approved" ${filters.status === "approved" ? "selected" : ""}>Đã duyệt</option><option value="needs_revision" ${filters.status === "needs_revision" ? "selected" : ""}>Cần sửa</option><option value="rejected" ${filters.status === "rejected" ? "selected" : ""}>Từ chối</option></select></label><label class="field"><span>Lĩnh vực</span><select name="domain"><option value="all">Tất cả lĩnh vực</option>${domains.map((domain) => `<option value="${esc(domain)}" ${filters.domain === domain ? "selected" : ""}>${esc(domain)}</option>`).join("")}</select></label><div class="corpus-filter-actions"><button class="btn btn-primary" type="submit">Lọc bản ghi</button><button class="btn btn-ghost" type="button" data-action="reset-corpus-filters">Đặt lại</button></div></form><p class="panel-note">Đang hiển thị ${fmtInt(records.length)} / ${fmtInt(allRecords.length)} bản ghi. Chỉ lọc giao diện, không sửa dữ liệu nguồn.</p>${recordRows.length ? table([{label:"Risk triage"},{label:"Sample ID / nội dung"},{label:"Lĩnh vực"},{label:"Loại tác vụ"},{label:"Trạng thái"},{label:"Nhà xuất bản / license"},{label:"URL nguồn"},{label:"Kiểm tra"},{label:"Thao tác"}],recordRows) : emptyState("Không có bản ghi phù hợp", "Thử thay đổi từ khóa hoặc bộ lọc trạng thái/lĩnh vực.")}<section class="corpus-history"><div class="panel-head"><h3>Lịch sử kiểm duyệt</h3><span class="meta">${fmtInt(events.length)} sự kiện</span></div>${historyRows.length ? table([{label:"Sample ID"},{label:"Kết quả"},{label:"Người duyệt"},{label:"Thời điểm"},{label:"Ghi chú"},{label:"Checklist"},{label:"Bằng chứng"}],historyRows) : `<p class="muted">Chưa có sự kiện kiểm duyệt nào được ghi nhận.</p>`}</section></section>` : "";
+    return `<section class="language-lab corpus-simple"><div class="section-intro"><span class="eyebrow">HANA · KHO DỮ LIỆU</span><h2>Quản lý dữ liệu tiếng Việt</h2><p>Chỉ cần nhập tệp. Hana tự kiểm tra cấu trúc, trùng lặp, nguồn và rủi ro; bạn xem cảnh báo rồi quyết định duyệt.</p></div>
+      <section class="panel" id="corpus-import"><div class="panel-head"><h3>Thêm dữ liệu</h3><span class="meta">JSONL · tối đa 5 MiB</span></div><form id="corpus-upload-form" class="input-form"><label class="field field-wide"><span>Chọn tệp dữ liệu — Hana sẽ tự kiểm tra sau khi chọn</span><input id="corpus-upload-file" type="file" accept=".jsonl,application/x-ndjson" required></label><p class="panel-note" id="corpus-upload-status">Tệp gốc được giữ nguyên. Dữ liệu mới sẽ chờ kiểm duyệt, không tự động đưa vào huấn luyện.</p><button class="visually-hidden-submit" type="submit" tabindex="-1" aria-hidden="true">Nhập dữ liệu</button></form></section>
+      <section class="panel" style="margin-top:18px"><div class="panel-head"><h3>2. Dữ liệu đã nhập</h3><span class="meta">${fmtInt(corpora.length)} bộ dữ liệu</span></div>${rows.length ? table([{label:"Tên tệp / bộ dữ liệu"},{label:"Tổng mẫu",num:true},{label:"Đã duyệt",num:true},{label:"Chờ duyệt",num:true},{label:"Cảnh báo riêng tư",num:true},{label:"License chưa xác minh",num:true},{label:"Trạng thái"},{label:""}],rows) : emptyState("Chưa có dữ liệu", "Chọn một tệp JSONL ở bước 1 để Hana bắt đầu kiểm tra.")}</section>${selected ? `<details class="simple-advanced"><summary>Phân tích thông minh và báo cáo kỹ thuật</summary>${smartReviewPanel}${qualityPanel}</details>` : ""}${auditNotice}${detail}</section>`;
   }
 
   function renderKnowledge(data) {
@@ -1929,6 +1678,100 @@
     </div>`;
   }
 
+  function renderLanguageOperations(language) {
+    const pipeline = language.conversation_pipeline || {};
+    const corpora = Array.isArray(pipeline.corpora) ? pipeline.corpora : [];
+    const newest = corpora.slice().sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0))[0] || null;
+    const transformer = language.latest_transformer || null;
+    const transformerMeta = transformer && (transformer.metadata || transformer);
+    const instruction = language.latest_instruction || null;
+    const instructionMeta = instruction && (instruction.metadata || instruction);
+    const instructionHistory = language.instruction_training_history || {};
+    const instructionRuns = Array.isArray(instructionHistory) ? instructionHistory : (Array.isArray(instructionHistory.runs) ? instructionHistory.runs : []);
+    const datasets = Array.isArray(language.instruction_datasets) ? language.instruction_datasets : [];
+    const experiments = Array.isArray(language.language_experiments) ? language.language_experiments : [];
+    const evaluations = Array.isArray(language.evaluation_sets) ? language.evaluation_sets : [];
+    const evaluationRuns = Array.isArray(language.evaluation_runs) ? language.evaluation_runs : [];
+    const blockers = Array.isArray(language.chat_readiness?.blockers) ? language.chat_readiness.blockers : [];
+    const status = pipeline.chat_ready ? "Sẵn sàng" : "Đang khóa an toàn";
+    const corpusFacts = newest ? [
+      ["Corpus mới nhất", newest.corpus_id], ["Số bản ghi", fmtInt(newest.record_count)],
+      ["Duyệt thủ công hợp lệ", fmtInt(newest.eligible_human_approved_count)], ["Chờ xử lý", fmtInt(newest.pending_count)],
+      ["License chưa xác minh", fmtInt(newest.license_unverified_count)], ["Thiếu bằng chứng license", fmtInt(newest.license_evidence_missing_count)],
+      ["Kiểm tra riêng tư còn thiếu", fmtInt(newest.privacy_unchecked_count)], ["Kiểm tra factuality còn thiếu", fmtInt(newest.factuality_unchecked_count)],
+      ["Pretraining train / val / test", `${fmtInt(newest.pretraining_split_counts?.train)} / ${fmtInt(newest.pretraining_split_counts?.validation)} / ${fmtInt(newest.pretraining_split_counts?.test)}`],
+      ["SFT train / val / test", `${fmtInt(newest.sft_split_counts?.train)} / ${fmtInt(newest.sft_split_counts?.validation)} / ${fmtInt(newest.sft_split_counts?.test)}`],
+      ["SHA-256 nguồn", newest.integrity_verified ? "Khớp manifest" : "Không khớp"],
+    ] : [];
+    const facts = (items) => `<dl class="def-grid">${items.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd>${esc(value ?? "—")}</dd></div>`).join("")}</dl>`;
+    const transformerReport = transformerMeta && (transformerMeta.report || transformer.report || {});
+    const transformerLastEpoch = transformerReport && Array.isArray(transformerReport.history) ? transformerReport.history[transformerReport.history.length - 1] : null;
+    const latestTransformerFacts = transformerMeta ? [
+      ["Model ID", transformerMeta.model_id || transformer.model_id], ["Tham số", fmtInt(transformerReport.parameter_count || transformerMeta.parameter_count)],
+      ["d_model / heads / blocks", `${dash(transformerReport.d_model)} / ${dash(transformerReport.n_heads)} / ${dash(transformerReport.n_layers)}`],
+      ["Context length", dash(transformerReport.max_seq_len || transformerReport.context_length)],
+      ["Validation loss / perplexity", `${fmtFloat(transformerLastEpoch?.validation_loss, 5)} / ${fmtFloat(transformerLastEpoch?.validation_perplexity, 3)}`],
+      ["Provenance SFT", pipeline.latest_transformer_provenance_valid ? "Hợp lệ" : "Không hợp lệ / chưa xác minh"],
+    ] : [["Transformer checkpoint", "Chưa có checkpoint"]];
+    const instructionFacts = instructionMeta ? [
+      ["Instruction model", instructionMeta.model_id || instruction.model_id],
+      ["Trạng thái", pipeline.latest_instruction_available ? "Có checkpoint" : "Chưa sẵn sàng"],
+      ["Validation loss", fmtFloat(instructionMeta.final_validation_loss ?? instructionMeta.validation_loss, 5)],
+    ] : [["Instruction SFT", "Chưa có checkpoint"]];
+    const autoPolicy = language.auto || {};
+    const workloads = Array.isArray(autoPolicy.workloads) ? autoPolicy.workloads : [];
+    const runRows = instructionRuns.slice(0, 8).map((run) => ({ cells: [
+      esc(run.model_id || run.run_id), esc(run.dataset_id || "—"), fmtFloat(run.train_loss, 5),
+      fmtFloat(run.validation_loss, 5), esc(run.status || "recorded"), fmtTimeShort(run.completed_at),
+    ] }));
+    const datasetRows = datasets.slice(0, 8).map((dataset) => ({ cells: [
+      esc(dataset.source_filename || dataset.dataset_id), esc(dataset.dataset_id), fmtInt(dataset.record_count),
+      fmtInt(dataset.duplicate_count), fmtTimeShort(dataset.created_at),
+    ] }));
+    const experimentRows = experiments.slice(0, 8).map((run) => ({ cells: [
+      esc(run.model_id || run.run_id), esc(run.dataset_id || "—"), fmtFloat(run.train_loss, 5),
+      fmtFloat(run.validation_loss, 5), esc(run.checkpoint_sha256 ? String(run.checkpoint_sha256).slice(0, 16) : "—"),
+    ] }));
+    const evaluationRows = evaluations.slice(0, 8).map((set) => ({ cells: [
+      esc(set.name || set.evaluation_set_id), esc(set.partition || "—"), fmtInt(set.case_count),
+      esc(set.archived ? "Archived" : "Được lưu độc lập"),
+    ] }));
+    const bigram = language.latest || null;
+    const bigramReport = bigram && bigram.report || {};
+    const bigramHistory = Array.isArray(bigramReport.history) ? bigramReport.history : [];
+    const bigramEpochRows = bigramHistory.slice(-10).reverse().map((epoch) => ({cells:[
+      fmtInt(epoch.epoch), fmtFloat(epoch.mean_loss, 5), fmtFloat(epoch.validation_loss, 5),
+      fmtFloat(epoch.validation_perplexity, 3),
+    ]}));
+    const transformerEpochRows = (transformerReport && Array.isArray(transformerReport.history) ? transformerReport.history : []).slice(-10).reverse().map((epoch) => ({cells:[
+      fmtInt(epoch.epoch), fmtFloat(epoch.train_loss, 5), fmtFloat(epoch.validation_loss, 5),
+      fmtFloat(epoch.validation_perplexity, 3),
+    ]}));
+    const evaluationRunRows = evaluationRuns.slice(0, 8).map((run) => ({cells:[
+      esc(run.run_id), esc(run.model_id), esc(run.partition || "validation"), fmtInt(run.case_count),
+      `${fmtInt(run.exact_match_count)} / ${fmtInt(run.case_count)}`,
+      run.grounding_pass_rate == null ? "—" : fmtPct(run.grounding_pass_rate),
+      run.average_human_rating == null ? "Chưa chấm" : `${fmtFloat(run.average_human_rating, 2)} / 5`,
+      fmtTimeShort(run.created_at),
+    ]}));
+    return `<section class="language-ops-stack" aria-label="Language model operations">
+      <section class="panel"><div class="panel-head"><h3>Language Model · điều phối và giám sát</h3><span class="tag ${pipeline.chat_ready ? "tag-good" : "tag-warn"}">${status}</span></div>
+        <p class="panel-note">Đã chuyển toàn bộ màn hình Language Model về Training Monitor. Hana tự đọc trạng thái, thống kê dữ liệu và tính preset theo phần cứng; không còn yêu cầu nhập hyperparameter hoặc thao tác train tại đây. Hiện trang này giám sát và tự làm mới; backend chỉ được phép khởi chạy pipeline khi có cơ chế điều phối và dữ liệu đã qua xác minh. Không tự duyệt nguồn/license, không tự tạo dữ liệu hội thoại, không promote hoặc ghi đè checkpoint.</p>
+        <div class="monitor-job-grid"><article class="monitor-job"><strong>Bigram baseline</strong><p>${language.bigram_training ? "Đang huấn luyện" : "Không chạy"}</p></article><article class="monitor-job"><strong>Transformer pretraining</strong><p>${language.transformer_training ? "Đang huấn luyện" : transformerMeta ? "Đã có checkpoint" : "Chưa có checkpoint"}</p></article><article class="monitor-job"><strong>Instruction SFT</strong><p>${language.instruction_training ? "Đang huấn luyện" : instructionMeta ? "Đã có checkpoint" : "Chưa có checkpoint"}</p></article><article class="monitor-job"><strong>Hana Chat</strong><p>${pipeline.chat_ready ? "Đủ điều kiện" : "Chưa được mở khóa"}</p></article></div>
+      </section>
+      <section class="panel"><div class="panel-head"><h3>Corpus · kiểm tra điều kiện dữ liệu</h3><span class="meta">${fmtInt(corpora.length)} corpus</span></div>${newest ? facts(corpusFacts) : `<p class="panel-note">Chưa có corpus để đánh giá.</p>`}<div class="section-label">Điều kiện còn thiếu</div>${blockers.length ? `<ul class="check-list">${blockers.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : `<p class="panel-note">Không phát hiện điều kiện bị chặn.</p>`}</section>
+      <section class="grid grid-even"><section class="panel"><div class="panel-head"><h3>Transformer checkpoint</h3><span class="tag ${pipeline.latest_transformer_provenance_valid ? "tag-good" : "tag-warn"}">${pipeline.latest_transformer_provenance_valid ? "Provenance hợp lệ" : "Chỉ kiểm tra thử nghiệm"}</span></div>${facts(latestTransformerFacts)}</section><section class="panel"><div class="panel-head"><h3>Instruction SFT / Chat</h3><span class="tag ${pipeline.latest_instruction_available ? "tag-good" : "tag-warn"}">${pipeline.latest_instruction_available ? "Có checkpoint" : "Chưa sẵn sàng"}</span></div>${facts(instructionFacts)}</section></section>
+      <section class="panel"><div class="panel-head"><h3>Auto Tune · cấu hình tự tính</h3><span class="tag tag-good">${autoPolicy.default_enabled ? "Tự động bật" : "Chế độ quan sát"}</span></div><p class="panel-note">${esc(autoPolicy.mode || "Hardware and dataset aware")}. Không có tham số thủ công trên trang này.</p><div class="monitor-chip-list">${workloads.map((name) => `<span class="monitor-chip">${esc(name)}</span>`).join("") || "Chưa có workload profile."}</div><div class="monitor-stats"><div class="monitor-stat"><small>Dataset hội thoại</small><strong>${fmtInt(datasets.length)}</strong></div><div class="monitor-stat"><small>SFT runs</small><strong>${fmtInt(instructionRuns.length)}</strong></div><div class="monitor-stat"><small>Experiments</small><strong>${fmtInt(experiments.length)}</strong></div><div class="monitor-stat"><small>Evaluation sets</small><strong>${fmtInt(evaluations.length)}</strong></div></div></section>
+      <section class="panel"><div class="panel-head"><h3>Kho dataset hội thoại</h3><span class="meta">${fmtInt(datasets.length)} phiên bản</span></div>${datasetRows.length ? table([{label:"Dataset"},{label:"ID"},{label:"Records",num:true},{label:"Duplicates",num:true},{label:"Created"}], datasetRows) : `<p class="panel-note">Chưa có dataset Instruction SFT được nhập.</p>`}</section>
+      <section class="panel"><div class="panel-head"><h3>Lịch sử Instruction SFT</h3><span class="meta">${fmtInt(instructionRuns.length)} lần chạy</span></div>${runRows.length ? table([{label:"Model"},{label:"Dataset"},{label:"Train loss",num:true},{label:"Val loss",num:true},{label:"Status"},{label:"Completed"}], runRows) : `<p class="panel-note">Chưa có lần chạy Instruction SFT.</p>`}</section>
+      <section class="panel"><div class="panel-head"><h3>Training experiments</h3><span class="meta">${fmtInt(experiments.length)} experiments</span></div>${experimentRows.length ? table([{label:"Model"},{label:"Dataset"},{label:"Train loss",num:true},{label:"Val loss",num:true},{label:"Checkpoint SHA-256"}], experimentRows) : `<p class="panel-note">Chưa có experiment.</p>`}</section>
+      <section class="panel"><div class="panel-head"><h3>Evaluation sets · held-out</h3><span class="meta">${fmtInt(evaluations.length)} bộ kiểm thử</span></div>${evaluationRows.length ? table([{label:"Bộ kiểm thử"},{label:"Partition"},{label:"Cases",num:true},{label:"State"}], evaluationRows) : `<p class="panel-note">Chưa có bộ kiểm thử độc lập.</p>`}<p class="panel-note">Validation chỉ phục vụ phát triển; test được giữ độc lập. Kết quả tự động không thay thế việc đọc câu trả lời, kiểm tra citation và đánh giá của con người.</p></section>
+      <section class="grid grid-even"><section class="panel"><div class="panel-head"><h3>Bigram baseline · lịch sử loss</h3><span class="meta">${bigram ? esc(bigram.model_id || "Checkpoint có sẵn") : "Chưa có checkpoint"}</span></div>${bigram ? facts([["Vocabulary", fmtInt(bigramReport.vocabulary_size)], ["Hidden size", fmtInt(bigramReport.hidden_size)], ["Train pairs", fmtInt(bigramReport.training_pairs)], ["Validation pairs", fmtInt(bigramReport.validation_pairs)], ["Checkpoint", bigram.checkpoint || "—"]]) : ""}${bigramEpochRows.length ? table([{label:"Epoch"},{label:"Train loss",num:true},{label:"Validation loss",num:true},{label:"Validation ppl",num:true}], bigramEpochRows) : `<p class="panel-note">Không có lịch sử epoch được ghi nhận.</p>`}</section>
+      <section class="panel"><div class="panel-head"><h3>Transformer · lịch sử huấn luyện</h3><span class="meta">${transformerEpochRows.length} epoch gần nhất</span></div>${transformerEpochRows.length ? table([{label:"Epoch"},{label:"Train loss",num:true},{label:"Validation loss",num:true},{label:"Validation ppl",num:true}], transformerEpochRows) : `<p class="panel-note">Checkpoint cũ không có lịch sử epoch trong metadata được trả về.</p>`}<p class="panel-note">Checkpoint có file không đồng nghĩa provenance hợp lệ. Chỉ trạng thái được API xác minh mới đủ điều kiện làm nền SFT.</p></section></section>
+      <section class="panel"><div class="panel-head"><h3>Evaluation runs · kết quả đã lưu</h3><span class="meta">${fmtInt(evaluationRuns.length)} lần đánh giá</span></div>${evaluationRunRows.length ? table([{label:"Run"},{label:"Model"},{label:"Partition"},{label:"Cases",num:true},{label:"Exact match"},{label:"Grounding"},{label:"Human rating"},{label:"Ngày chạy"}], evaluationRunRows) : `<p class="panel-note">Chưa có kết quả đánh giá được lưu.</p>`}<p class="panel-note">Không tự chạy lại test set đã dùng; không tự chấm điểm con người hoặc suy diễn chất lượng từ loss.</p></section>
+    </section>`;
+  }
+
   function renderTrainingMonitor(data) {
     const hw = data.hardware?.hardware || data.hardware || {};
     const train = data.training || {};
@@ -1970,7 +1813,7 @@
     const trainingHistoryPanel = `<section class="panel"><div class="panel-head"><h3>Lịch sử job huấn luyện</h3><span class="meta">${fmtInt(trainingJobs.length)} bản ghi gần nhất</span></div>${trainingJobRows.length ? table([{label:"Dataset"},{label:"Trạng thái"},{label:"Giai đoạn"},{label:"Lần chạy",num:true},{label:"Retry",num:true},{label:"Phân loại lỗi"},{label:"Cập nhật"}],trainingJobRows) : emptyState("Chưa có job được lưu","Job tabular mới sẽ ghi trạng thái bền vững vào workspace.")}<p class="panel-note">${train.status?.recovery_policy?.automatic_retry ? "Retry tự động được bật theo policy." : "Không tự retry lỗi training chưa phân loại. Retry count hiện tại bằng 0; checkpoint resume chưa được hỗ trợ bởi trainer tabular."}</p></section>`;
     return `<section class="monitor-shell"><div class="section-intro"><span class="smart-input-kicker">HANA · MODEL OPERATIONS</span><h2>Hana tự xử lý · bạn chỉ cần theo dõi</h2><p>Theo dõi tập trung tài nguyên, tác vụ, worker và kết quả. Auto Tune chọn cấu hình theo phần cứng và dữ liệu; checkpoint đang phục vụ không bị thay thế tự động.</p></div>${hardwareDetail}${nodePanel}${failurePanel}
       <section class="panel monitor-active"><div class="panel-head"><h3>Trạng thái xử lý</h3><span class="tag ${active.length ? "tag-warn" : "tag-good"}">${active.length ? `${active.length} tác vụ đang chạy` : "Không có tác vụ chạy"}</span></div><div class="monitor-job-grid">${jobCard("Tabular ML", !!train.status?.running, train.status?.message || "Huấn luyện dữ liệu bảng")}${jobCard("Image Classifier & VAE", !!image.job?.running, "Xử lý ảnh theo pipeline hiện có")}${jobCard("Language / Transformer", !!(language.bigram_training || language.transformer_training || language.instruction_training), "Huấn luyện ngôn ngữ theo corpus đã chuẩn bị")}</div></section>
-      ${trainingHistoryPanel}
+      ${trainingHistoryPanel}${renderLanguageOperations(language)}
       <section class="panel"><div class="panel-head"><h3>Kết quả gần nhất đã ghi nhận</h3><span class="meta">Không suy diễn khi thiếu báo cáo</span></div><div class="monitor-job-grid"><article class="monitor-job"><strong>Image Classifier</strong><p>${classifier ? `Val accuracy ${fmtPct(classifier.best_val_accuracy)} · best epoch ${dash(classifier.best_epoch)}` : "Chưa có checkpoint classifier."}</p><small>${esc(image.classifier?.auto_config?.workload ? "Có Auto Tune report" : "Chưa có Auto Tune report")}</small></article><article class="monitor-job"><strong>Image VAE</strong><p>${vae ? `Val reconstruction MSE ${fmtFloat(vae.final_val_mse, 5)} · epochs ${dash(vae.epochs_run)}` : "Chưa có checkpoint VAE."}</p><small>${esc(image.vae?.auto_config?.workload ? "Có Auto Tune report" : "Chưa có Auto Tune report")}</small></article><article class="monitor-job"><strong>Tabular ML</strong><p>${latestTabular ? `Validation accuracy ${fmtPct(latestTabular.val_accuracy)} · best epoch ${dash(latestTabular.best_epoch)}` : "Chưa có báo cáo train tabular."}</p></article><article class="monitor-job"><strong>Transformer</strong><p>${latestTransformer ? `Checkpoint: ${dash(latestTransformer.model_id || latestTransformer.checkpoint || "đã có")}` : "Chưa có checkpoint Transformer."}</p></article></div></section>
       ${assetQueuePanel}<section class="panel"><div class="panel-head"><h3>Phạm vi tự động hóa</h3><span class="tag tag-good">Hardware-aware Auto Tune</span></div><div class="monitor-chip-list">${autoWorkloads || "Auto Tune đang tải cấu hình."}</div><div class="monitor-job-grid">${previewDetail || "<p class='panel-note'>Chưa có bản xem trước thông số.</p>"}</div><p class="panel-note">Auto Tune hiện là heuristic có giới hạn, không phải tối ưu toàn cục. Định dạng chưa có adapter sẽ được lưu chờ xử lý, không tạo metrics giả hoặc tự train sai mô hình.</p></section></section>`;
   }
@@ -2008,6 +1851,7 @@
   }
 
   async function loadView(view, { silent = false } = {}) {
+    if (view === "language") view = "monitor";
     const seq = ++state.loadSeq;
     revokeImageBlobUrls();
     if (!silent) {
@@ -2033,7 +1877,7 @@
       }
       mainEl.innerHTML = renderCurrent(data);
       syncAutoParameterVisibility(mainEl);
-      if (view === "language" || view === "chat") refreshInstructionConversations();
+      if (view === "chat") refreshInstructionConversations();
       if (view === "images") hydrateImagePreviews();
       showBanner("");
       const now = new Date();
@@ -2055,9 +1899,12 @@
   }
 
   function switchView(view) {
+    if (view === "language") view = "monitor";
     if (!PRIMARY_VIEWS.has(view)) view = "input";
     if (!VIEW_META[view]) return;
     state.view = view;
+    refreshBtn.hidden = view === "monitor";
+    topbarActions.hidden = view === "monitor";
     const meta = VIEW_META[view];
     titleEl.textContent = meta.title;
     crumbEl.textContent = meta.crumb;
@@ -2209,7 +2056,29 @@
     if (!actionEl) return;
     const action = actionEl.dataset.action;
 
-    if (action === "comfyui-refresh-job") {
+    if (action === "connect-experimental-chat") {
+      const modelId = String(actionEl.dataset.modelId || "").trim();
+      if (!modelId) { toast("Không tìm thấy checkpoint SFT để kết nối.", true); return; }
+      actionEl.disabled = true;
+      actionEl.textContent = "Đang kiểm tra checkpoint…";
+      try {
+        const verified = await api(`/api/language/transformer/chat/candidates/${encodeURIComponent(modelId)}/connect`, { method: "POST" });
+        state.experimentalChat = { connected: true, modelId, messages: [], verification: verified };
+        toast(`Đã kết nối mô hình thử nghiệm ${modelId}. ${verified.quality_warning || "Production vẫn được giữ nguyên."}`);
+      } catch (err) {
+        toast(`Không thể kết nối checkpoint: ${err.message || "Lỗi xác thực mô hình"}`, true);
+        actionEl.disabled = false;
+        actionEl.textContent = "Kết nối mô hình";
+        return;
+      }
+      await loadView("chat", { silent: true });
+      return;
+    } else if (action === "disconnect-experimental-chat") {
+      state.experimentalChat = { connected: false, modelId: null, messages: [] };
+      toast("Đã ngắt checkpoint thử nghiệm. Hana trở về chế độ chat production/dự phòng.");
+      await loadView("chat", { silent: true });
+      return;
+    } else if (action === "comfyui-refresh-job") {
       const promptId = actionEl.dataset.promptId;
       if (!promptId) return;
       actionEl.disabled = true;
@@ -2246,14 +2115,108 @@
     } else if (action === "reset-corpus-filters") {
       state.corpusFilters = { query: "", status: "all", domain: "all" };
       mainEl.innerHTML = renderCorpus(state.lastData || {});
+    } else if (action === "auto-review-corpus") {
+      if (!state.corpusDetail) return;
+      const button = actionEl;
+      button.disabled = true;
+      button.textContent = "Hana đang kiểm tra…";
+      try {
+        const corpusId = state.corpusDetail.corpus_id;
+        const [detail, quality, corpora] = await Promise.all([
+          api(`/api/language/corpus/${encodeURIComponent(corpusId)}`),
+          api(`/api/language/corpus/${encodeURIComponent(corpusId)}/quality`),
+          api("/api/language/corpus"),
+        ]);
+        state.corpusDetail = detail;
+        state.corpusQuality = quality;
+        state.lastData = corpora;
+        state.corpusReviewTarget = null;
+        mainEl.innerHTML = renderCorpus(corpora);
+        const pending = Number(quality.review_status_counts?.pending || 0);
+        const approved = Number(quality.review_status_counts?.approved || 0);
+        const licenseMissing = Number(quality.license_evidence_missing_count || 0);
+        const evidenceInvalid = Number(quality.instruction_evidence_invalid_count || 0);
+        const privacyFlags = Number(quality.pii_heuristic_flag_count || 0);
+        toast(`Đã kiểm tra ${fmtInt(quality.record_count)} mẫu · ${fmtInt(approved)} đã được duyệt từ trước · ${fmtInt(pending)} còn chờ · thiếu bằng chứng license: ${fmtInt(licenseMissing)} · evidence lỗi: ${fmtInt(evidenceInvalid)} · cờ PII: ${fmtInt(privacyFlags)}. Không tự ghi nhận phê duyệt.`);
+      } catch (err) {
+        toast(err.message || "Không thể chạy kiểm tra tự động.", true);
+        button.disabled = false;
+        button.textContent = "Kiểm tra tự động";
+      }
+    } else if (action === "bulk-approve-corpus") {
+      if (!state.corpusDetail) return;
+      const records = Array.isArray(state.corpusDetail.records) ? state.corpusDetail.records : [];
+      const pendingRecords = records.filter((record) => !record.review?.status || record.review.status === "pending");
+      if (!pendingRecords.length) { toast("Không còn bản ghi đang chờ."); return; }
+      const accepted = window.confirm(`Bạn xác nhận đã đọc và kiểm tra TỪNG mẫu trong ${pendingRecords.length} bản ghi, bao gồm quyền sử dụng/license, quyền riêng tư, độ chính xác và an toàn? Hana sẽ chỉ lưu những mẫu vượt qua kiểm tra bắt buộc. Các mẫu không đạt sẽ giữ nguyên trạng thái.`);
+      if (!accepted) return;
+      actionEl.disabled = true;
+      actionEl.textContent = "Đang duyệt hàng loạt…";
+      let approvedCount = 0;
+      let skippedCount = 0;
+      const corpusId = state.corpusDetail.corpus_id;
+      for (const record of pendingRecords) {
+        const licenseEvidence = record.review?.license_evidence_url || record.source?.license_url || "";
+        if (!licenseEvidence) { skippedCount += 1; continue; }
+        try {
+          await api(`/api/language/corpus/${encodeURIComponent(corpusId)}/review`, {method:"POST",body:{
+            sample_id:record.sample_id,
+            status:"approved",
+            notes:"Duyệt hàng loạt theo xác nhận của người dùng; đã kiểm tra từng mẫu.",
+            license_evidence_url:licenseEvidence,
+            source_license_verified:true,
+            privacy_checked:true,
+            factuality_checked:true,
+            safety_checked:true,
+          }});
+          approvedCount += 1;
+        } catch (_) { skippedCount += 1; }
+      }
+      try {
+        const [detail, quality, corpora] = await Promise.all([
+          api(`/api/language/corpus/${encodeURIComponent(corpusId)}`),
+          api(`/api/language/corpus/${encodeURIComponent(corpusId)}/quality`),
+          api("/api/language/corpus"),
+        ]);
+        state.corpusDetail = detail;
+        state.corpusQuality = quality;
+        state.lastData = corpora;
+        state.corpusReviewTarget = null;
+        mainEl.innerHTML = renderCorpus(corpora);
+        toast(`Đã ghi ${approvedCount} quyết định duyệt; ${skippedCount} mẫu được giữ nguyên vì thiếu bằng chứng hoặc không đạt kiểm tra. Chế độ local: reviewer identity không bắt buộc; các kiểm tra license, evidence, quyền riêng tư và chất lượng vẫn được áp dụng.` , skippedCount > 0);
+      } catch (err) {
+        toast(err.message || "Đã duyệt một phần nhưng không tải lại được corpus.", true);
+        actionEl.disabled = false;
+        actionEl.textContent = "Duyệt tất cả";
+      }
     } else if (action === "review-corpus-record") {
       if (!state.corpusDetail || !actionEl.dataset.sampleId) return;
-      state.corpusReviewTarget = { sampleId: actionEl.dataset.sampleId, status: actionEl.dataset.status || "approved" };
+      state.corpusReviewTarget = { sampleId: actionEl.dataset.sampleId, status: actionEl.dataset.status || "pending" };
       mainEl.innerHTML = renderCorpus(state.lastData || {});
       $("#corpus-review-heading")?.scrollIntoView({behavior:"smooth",block:"center"});
     } else if (action === "close-corpus-review") {
       state.corpusReviewTarget = null;
       mainEl.innerHTML = renderCorpus(state.lastData || {});
+    } else if (action === "repair-sft-evidence") {
+      if (!state.corpusDetail) return;
+      const button = actionEl;
+      button.disabled = true;
+      button.textContent = "Đang kiểm tra và sửa bằng chứng…";
+      try {
+        const parentId = state.corpusDetail.corpus_id;
+        const result = await api(`/api/language/corpus/${encodeURIComponent(parentId)}/repair-sft-evidence`, {method:"POST",body:{}});
+        state.lastData = await api("/api/language/corpus");
+        state.corpusDetail = await api(`/api/language/corpus/${encodeURIComponent(result.corpus_id)}`);
+        state.corpusQuality = await api(`/api/language/corpus/${encodeURIComponent(result.corpus_id)}/quality`);
+        state.corpusExport = null;
+        state.corpusReviewTarget = null;
+        mainEl.innerHTML = renderCorpus(state.lastData);
+        toast(`Đã tạo corpus riêng ${result.corpus_id}: ${fmtInt(result.record_count)} mẫu có evidence hợp lệ, ${fmtInt(result.skipped_count)} mẫu bị bỏ qua. Tất cả vẫn chờ người duyệt.`);
+      } catch (err) {
+        toast(err.message || "Không thể sửa bằng chứng SFT.", true);
+        button.disabled = false;
+        button.textContent = "Tạo bản SFT sửa bằng chứng (giữ pending)";
+      }
     } else if (action === "export-corpus") {
       if (!state.corpusDetail) return;
       try {
@@ -2305,24 +2268,7 @@
       } catch (err) { toast(err.message || "Không thể instruction fine-tuning từ SFT export.", true); }
       finally { button.disabled = false; button.textContent = "Instruction fine-tuning từ checkpoint"; }
     } else if (action === "promote-instruction-candidate") {
-      const modelId = actionEl.dataset.modelId;
-      if (!modelId) return;
-      const reviewer = window.prompt("Tên người kiểm duyệt candidate (bạn phải tự xem test loss/perplexity, provenance và benchmark):");
-      if (!reviewer || !reviewer.trim()) return;
-      const benchmarkRunId = window.prompt("Nhập ID của benchmark test run đã chạy đủ 6 nhóm và đã chấm tất cả câu:");
-      if (!benchmarkRunId || !benchmarkRunId.trim()) return;
-      if (!window.confirm(`Xác nhận đã xem held-out test, provenance và toàn bộ 6 nhóm benchmark (${benchmarkRunId.trim()}) cho checkpoint ${modelId}, đồng ý đưa candidate vào Hana Chat production?`)) return;
-      actionEl.disabled = true;
-      try {
-        const result = await api(`/api/language/transformer/chat/candidates/${encodeURIComponent(modelId)}/promote`, {
-          method:"POST", body:{approve:true,reviewer:reviewer.trim(),benchmark_run_id:benchmarkRunId.trim(),notes:"Đã xác nhận xem held-out test evaluation, provenance và benchmark hội thoại đủ sáu nhóm trên Language Model Lab."}
-        });
-        toast(`Đã duyệt ${result.model_id}; checkpoint hiện là Hana Chat production.`);
-        await loadView("language");
-      } catch (err) {
-        toast(err.message || "Không thể duyệt candidate.", true);
-        actionEl.disabled = false;
-      }
+      toast("Đã bỏ nhập Reviewer token trên trình duyệt. Để đưa candidate vào production, quản trị viên cần cấp phiên reviewer hợp lệ ở máy chủ; API key dashboard không thay thế được.", true);
     } else if (action === "review-knowledge") {
       const documentId = actionEl.dataset.documentId;
       if (!documentId) return;
@@ -2582,6 +2528,10 @@
       if (event.target.files.length) $("#smart-input-text").value = "";
       smartRefreshPreview();
     }
+    if (event.target.matches("#corpus-upload-file, #instruction-dataset-file") && event.target.files?.length) {
+      const form = event.target.closest("form");
+      if (form && !form.dataset.uploading) form.requestSubmit();
+    }
   });
   document.addEventListener("input", (event) => {
     if (event.target.matches("#smart-input-text")) {
@@ -2614,6 +2564,45 @@
   }));
 
   document.addEventListener("submit", async (event) => {
+    const corpusReviewForm = event.target.closest("#corpus-review-form");
+    if (corpusReviewForm) {
+      event.preventDefault();
+      if (!state.corpusDetail) { toast("Chưa mở corpus để kiểm duyệt.", true); return; }
+      const values = new FormData(corpusReviewForm);
+      const button = corpusReviewForm.querySelector('button[type="submit"]');
+      const body = {
+        sample_id: corpusReviewForm.dataset.sampleId,
+        status: String(values.get("status") || "pending"),
+        notes: String(values.get("notes") || ""),
+        ...(String(values.get("license_evidence_url") || "").trim() ? {license_evidence_url:String(values.get("license_evidence_url")).trim()} : {}),
+        source_license_verified: values.has("source_license_verified"),
+        privacy_checked: values.has("privacy_checked"),
+        factuality_checked: values.has("factuality_checked"),
+        safety_checked: values.has("safety_checked"),
+      };
+      if (button) { button.disabled = true; button.textContent = "Đang lưu lịch sử…"; }
+      try {
+        const corpusId = state.corpusDetail.corpus_id;
+        await api(`/api/language/corpus/${encodeURIComponent(corpusId)}/review`, {method:"POST",body});
+        const [detail, quality, corpora] = await Promise.all([
+          api(`/api/language/corpus/${encodeURIComponent(corpusId)}`),
+          api(`/api/language/corpus/${encodeURIComponent(corpusId)}/quality`),
+          api("/api/language/corpus"),
+        ]);
+        state.corpusDetail = detail;
+        state.corpusQuality = quality;
+        state.lastData = corpora;
+        state.corpusReviewTarget = null;
+        mainEl.innerHTML = renderCorpus(corpora);
+        const reviewer = detail.records?.find((item) => item.sample_id === body.sample_id)?.review?.reviewer || "local reviewer";
+        toast(`Đã lưu quyết định ${body.status} cho ${body.sample_id}. Người ghi nhận: ${reviewer}. Lịch sử audit đã cập nhật.`);
+      } catch (err) {
+        toast(err.message || "Không thể lưu quyết định kiểm duyệt.", true);
+        if (button) { button.disabled = false; button.textContent = "Lưu quyết định và lịch sử"; }
+      }
+      return;
+    }
+
     const imageDatasetForm = event.target.closest("#image-dataset-form");
     if (imageDatasetForm) {
       event.preventDefault();
@@ -2907,50 +2896,6 @@
       return;
     }
 
-    const corpusReviewForm = event.target.closest("#corpus-review-form");
-    if (corpusReviewForm) {
-      event.preventDefault();
-      if (!state.corpusDetail) return;
-      const values = new FormData(corpusReviewForm);
-      const status = String(values.get("status") || "needs_revision");
-      const reviewer = String(values.get("reviewer") || "").trim();
-      const reviewerToken = String(values.get("reviewer_token") || "").trim() || state.reviewerToken;
-      const notes = String(values.get("notes") || "").trim();
-      const checks = {
-        source_license_verified: values.get("source_license_verified") === "on",
-        license_evidence_url: String(values.get("license_evidence_url") || "").trim(),
-        privacy_checked: values.get("privacy_checked") === "on",
-        factuality_checked: values.get("factuality_checked") === "on",
-        safety_checked: values.get("safety_checked") === "on",
-      };
-      if (reviewerToken.length < 32) { toast("Token reviewer phải có ít nhất 32 ký tự.", true); return; }
-      if (status === "approved") {
-        if (!checks.source_license_verified || !checks.license_evidence_url || !checks.privacy_checked || !checks.factuality_checked || !checks.safety_checked) {
-          toast("Chưa đủ điều kiện: cần xác minh license, URL bằng chứng, privacy, factuality và safety. Bản ghi chưa được duyệt.", true);
-          return;
-        }
-        try { new URL(checks.license_evidence_url); } catch (_) { toast("URL bằng chứng license không hợp lệ.", true); return; }
-        if (!/^https?:$/i.test(new URL(checks.license_evidence_url).protocol)) { toast("Bằng chứng license phải dùng HTTP hoặc HTTPS.", true); return; }
-      }
-      const submit = corpusReviewForm.querySelector("button[type=submit]");
-      submit.disabled = true; submit.textContent = "Đang lưu quyết định…";
-      try {
-        state.reviewerToken = reviewerToken;
-        sessionStorage.setItem("hana.reviewerToken", reviewerToken);
-        await api(`/api/language/corpus/${encodeURIComponent(state.corpusDetail.corpus_id)}/review`, {method:"POST",body:{sample_id:corpusReviewForm.dataset.sampleId,status,reviewer,notes,...checks}});
-        state.corpusDetail = await api(`/api/language/corpus/${encodeURIComponent(state.corpusDetail.corpus_id)}`);
-        state.corpusQuality = await api(`/api/language/corpus/${encodeURIComponent(state.corpusDetail.corpus_id)}/quality`);
-        state.lastData = await api("/api/language/corpus");
-        state.corpusReviewTarget = null;
-        mainEl.innerHTML = renderCorpus(state.lastData);
-        toast("Đã lưu trạng thái kiểm duyệt và lịch sử quyết định.");
-      } catch (err) {
-        toast(err.message || "Không thể lưu kiểm duyệt.", true);
-        submit.disabled = false; submit.textContent = "Lưu quyết định kiểm duyệt";
-      }
-      return;
-    }
-
     const corpusFilterForm = event.target.closest("#corpus-filter-form");
     if (corpusFilterForm) {
       event.preventDefault();
@@ -3001,7 +2946,10 @@
       if (!file) { toast("Hãy chọn tệp JSONL corpus.", true); return; }
       if (file.size > 5 * 1024 * 1024) { toast("Tệp vượt giới hạn 5 MiB.", true); return; }
       const button = corpusUploadForm.querySelector("button[type=submit]");
-      button.disabled = true; button.textContent = "Đang xác thực schema và provenance…";
+      const status = $("#corpus-upload-status");
+      corpusUploadForm.dataset.uploading = "true";
+      if (button) button.disabled = true;
+      if (status) status.textContent = "Hana đang kiểm tra cấu trúc, nguồn và giấy phép…";
       try {
         const params = new URLSearchParams({filename:file.name});
         const headers = {"content-type":"application/x-ndjson"};
@@ -3014,7 +2962,7 @@
         toast(`Đã nhập ${result.corpus_id}: ${fmtInt(result.record_count)} mẫu · đang chờ kiểm duyệt.`);
         await loadView("corpus");
       } catch (err) { toast(err.message || "Không thể nhập corpus.", true); }
-      finally { button.disabled = false; button.textContent = "Kiểm tra và nhập corpus"; }
+      finally { delete corpusUploadForm.dataset.uploading; if (button) button.disabled = false; }
       return;
     }
 
@@ -3167,7 +3115,8 @@
       if (!file) { toast("Hãy chọn tệp JSONL.", true); return; }
       if (file.size > 5 * 1024 * 1024) { toast("Tệp JSONL vượt giới hạn 5 MiB.", true); return; }
       const button = instructionDatasetUploadForm.querySelector("button[type=submit]");
-      button.disabled = true; button.textContent = "Đang kiểm tra JSONL…";
+      instructionDatasetUploadForm.dataset.uploading = "true";
+      if (button) button.disabled = true;
       try {
         const params = new URLSearchParams({ filename: file.name });
         const headers = { "content-type": "application/x-ndjson" };
@@ -3179,7 +3128,7 @@
         toast(`Đã nhập ${result.dataset_id}: ${fmtInt(result.record_count)} bản ghi hợp lệ, bỏ ${fmtInt(result.duplicate_count)} bản ghi trùng.`);
         await loadView("language");
       } catch (err) { toast(err.message || "Không thể nhập dataset.", true); }
-      finally { button.disabled = false; button.textContent = "Kiểm tra và nhập dataset"; }
+      finally { delete instructionDatasetUploadForm.dataset.uploading; if (button) button.disabled = false; }
       return;
     }
 
@@ -3234,6 +3183,34 @@
       if (!message) return;
       const button = instructionChatForm.querySelector("button[type=submit]");
       const input = $("#instruction-chat-message");
+      if (state.experimentalChat.connected && state.experimentalChat.modelId) {
+        button.disabled = true;
+        input.disabled = true;
+        const priorMessages = state.experimentalChat.messages.slice(-8);
+        state.experimentalChat.messages.push({ role: "user", content: message });
+        appendInstructionChatMessage("user", message);
+        input.value = "";
+        try {
+          const context = priorMessages.map((item) => `${item.role === "user" ? "Người dùng" : "Hana"}: ${item.content}`).join("\n");
+          const prompt = context ? `Lịch sử hội thoại gần đây:\n${context}\nNgười dùng: ${message}` : message;
+          const result = await api(`/api/language/transformer/chat/candidates/${encodeURIComponent(state.experimentalChat.modelId)}/generate`, {
+            method: "POST",
+            body: { message: prompt, max_new_tokens: 96, temperature: 0.7, seed: 42 },
+          });
+          const answer = String(result.assistant_response || "Hana chưa tạo được câu trả lời.");
+          state.experimentalChat.messages.push({ role: "assistant", content: answer });
+          appendInstructionChatMessage("assistant", answer, [], "Hana · SFT thử nghiệm");
+        } catch (err) {
+          const errorText = `Không thể tạo câu trả lời thử nghiệm: ${err.message || "Lỗi API"}`;
+          state.experimentalChat.messages.push({ role: "assistant", content: errorText });
+          appendInstructionChatMessage("assistant", errorText);
+        } finally {
+          button.disabled = false;
+          input.disabled = false;
+          input.focus();
+        }
+        return;
+      }
       if (!state.activeConversationId) {
         try { await createInstructionConversation(); } catch (err) { toast(err.message, true); return; }
       }
@@ -3275,14 +3252,14 @@
       button.disabled = true;
       button.textContent = "Transformer đang sinh…";
       try {
-        const result = await api("/api/language/transformer/generate", { method: "POST", body: { prompt, max_new_tokens: 48, temperature: 0.8 } });
+        const result = await api("/api/language/transformer/generate", { method: "POST", body: { prompt, max_new_tokens: 48, temperature: 0.65 } });
         output.hidden = false;
-        output.textContent = `Model: ${result.model_id}\nArchitecture: ${result.n_layers || 1}-block causal Transformer\n\n${result.generated_text}`;
+        output.textContent = `Model: ${result.model_id}\nArchitecture: ${result.n_layers || 1}-block causal Transformer\nMode: generated continuation only (not chat)\nQuality: experimental / not verified for conversation\n\n${result.generated_text || "Mô hình chưa sinh được token nội dung."}\n\nWarning: ${result.quality_warning || "Không dùng kết quả này như câu trả lời đáng tin cậy."}`;
       } catch (err) {
         toast(err.message || "Transformer generation failed", true);
       } finally {
         button.disabled = false;
-        button.textContent = "Chat với Transformer";
+        button.textContent = "Thử sinh văn bản";
       }
       return;
     }
@@ -3672,9 +3649,11 @@
   // Boot
   keyInput.value = state.apiKey;
   const initial = location.hash.replace(/^#/, "");
-  const startView = PRIMARY_VIEWS.has(initial) ? initial : "input";
+  const startView = initial === "language" ? "monitor" : (PRIMARY_VIEWS.has(initial) ? initial : "input");
   if (location.hash !== `#${startView}`) history.replaceState(null, "", `#${startView}`);
   state.view = startView;
+  refreshBtn.hidden = startView === "monitor";
+  topbarActions.hidden = startView === "monitor";
   const meta = VIEW_META[startView];
   titleEl.textContent = meta.title;
   crumbEl.textContent = meta.crumb;

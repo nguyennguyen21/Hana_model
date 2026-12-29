@@ -9,22 +9,22 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
-use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use hana::image::{
-    ImageClassifierCheckpoint, ImageClassifierConfig, ImageFormat, ImageLimits, SYNTHETIC_CLASSES,
-    SyntheticImageConfig, VaeCheckpoint, VaeGenerateConfig, VaeTrainConfig, classify_image,
-    cluster_images, decode_image, generate_images, generate_synthetic_images, inspect_image,
-    load_image_dataset, load_image_dataset_rgb, train_image_classifier, train_vae,
+    classify_image, cluster_images, decode_image, generate_images, generate_synthetic_images,
+    inspect_image, load_image_dataset, load_image_dataset_rgb, train_image_classifier, train_vae,
+    ImageClassifierCheckpoint, ImageClassifierConfig, ImageFormat, ImageLimits,
+    SyntheticImageConfig, VaeCheckpoint, VaeGenerateConfig, VaeTrainConfig, SYNTHETIC_CLASSES,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::{ApiError, AppState};
@@ -125,7 +125,10 @@ fn parse_upload_filename(raw: &str) -> Result<String, ApiError> {
         .and_then(|value| value.to_str())
         .map(|value| value.to_ascii_lowercase())
         .unwrap_or_default();
-    if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp") {
+    if !matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp"
+    ) {
         return Err(ApiError::bad_request(
             "Only PNG, JPEG, BMP, GIF and WebP image uploads are supported",
         ));

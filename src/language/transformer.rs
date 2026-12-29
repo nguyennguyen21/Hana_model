@@ -787,32 +787,21 @@ impl TransformerDecoderLanguageModel {
         }
         let mut ids = self.tokenizer.encode(prompt);
         ids.pop();
+        let prompt_len = ids.len();
         let mut rng = StdRng::seed_from_u64(seed);
         for _ in 0..max_new_tokens {
             let start = ids.len().saturating_sub(self.config.max_seq_len);
             let context = &ids[start..];
-            let mut probabilities = self.next_token_probabilities(context)?;
-            for probability in &mut probabilities {
-                *probability = probability.max(1e-12).ln() / temperature;
-            }
-            let maximum = probabilities
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max);
-            for probability in &mut probabilities {
-                *probability = (*probability - maximum).exp();
-            }
-            probabilities[0] = 0.0;
-            probabilities[self.tokenizer.bos_id()] = 0.0;
-            let distribution = WeightedIndex::new(&probabilities)
-                .map_err(|error| anyhow::anyhow!("cannot sample next token: {error}"))?;
-            let next_id = distribution.sample(&mut rng);
+            let probabilities = self.next_token_probabilities(context)?;
+            let next_id = sample_next_token(&probabilities, &ids, temperature, &mut rng)?;
             if next_id == self.tokenizer.eos_id() {
                 break;
             }
             ids.push(next_id);
         }
-        Ok(self.tokenizer.decode(&ids))
+        // This endpoint is a continuation generator, not a chat transcript:
+        // return only newly generated token IDs, never echo the user's prompt.
+        Ok(self.tokenizer.decode(&ids[prompt_len..]))
     }
 
     /// Generate incrementally and report newly decoded text after each sampled token.
@@ -838,32 +827,8 @@ impl TransformerDecoderLanguageModel {
         let mut generated = String::new();
         for _ in 0..max_new_tokens {
             let start = ids.len().saturating_sub(self.config.max_seq_len);
-            let mut probabilities = self.next_token_probabilities(&ids[start..])?;
-            for (token_id, probability) in probabilities.iter_mut().enumerate() {
-                *probability = probability.max(1e-12).ln() / temperature;
-                if ids
-                    .iter()
-                    .rev()
-                    .take(128)
-                    .filter(|&&seen| seen == token_id)
-                    .count()
-                    > 1
-                {
-                    *probability -= 0.8;
-                }
-            }
-            let maximum = probabilities
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max);
-            for probability in &mut probabilities {
-                *probability = (*probability - maximum).exp();
-            }
-            probabilities[0] = 0.0;
-            probabilities[self.tokenizer.bos_id()] = 0.0;
-            let distribution = WeightedIndex::new(&probabilities)
-                .map_err(|error| anyhow::anyhow!("cannot sample next token: {error}"))?;
-            let next_id = distribution.sample(&mut rng);
+            let probabilities = self.next_token_probabilities(&ids[start..])?;
+            let next_id = sample_next_token(&probabilities, &ids, temperature, &mut rng)?;
             if next_id == self.tokenizer.eos_id() {
                 break;
             }
@@ -884,6 +849,65 @@ impl TransformerDecoderLanguageModel {
     fn parameter_layout_for_test(&self) -> ParameterLayout {
         self.layout()
     }
+}
+
+/// Restrict sampling to the model's strongest candidates and discourage
+/// pathological repetition. This improves decoding stability; it cannot
+/// compensate for an under-trained or provenance-ineligible checkpoint.
+fn sample_next_token(
+    probabilities: &[f64],
+    history: &[usize],
+    temperature: f64,
+    rng: &mut StdRng,
+) -> Result<usize> {
+    const TOP_K: usize = 16;
+    if probabilities.len() < 4
+        || !temperature.is_finite()
+        || temperature <= 0.0
+        || probabilities.iter().any(|p| !p.is_finite() || *p < 0.0)
+    {
+        bail!("Invalid next-token probability distribution");
+    }
+
+    let mut candidates: Vec<(usize, f64)> = probabilities
+        .iter()
+        .enumerate()
+        // PAD, UNK and BOS are never valid generated text.
+        .filter(|(token_id, _)| *token_id > 2)
+        .map(|(token_id, probability)| {
+            let mut score = probability.max(1e-12).ln() / temperature;
+            let repeats = history
+                .iter()
+                .rev()
+                .take(64)
+                .filter(|&&seen| seen == token_id)
+                .count();
+            if repeats > 1 {
+                score -= 0.65 * (repeats - 1) as f64;
+            }
+            if history.last() == Some(&token_id) {
+                score -= 0.8;
+            }
+            (token_id, score)
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    candidates.truncate(TOP_K.min(candidates.len()));
+    if candidates.is_empty() {
+        bail!("No valid next-token candidates");
+    }
+
+    let maximum = candidates
+        .iter()
+        .map(|(_, score)| *score)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let weights: Vec<f64> = candidates
+        .iter()
+        .map(|(_, score)| (*score - maximum).exp())
+        .collect();
+    let distribution = WeightedIndex::new(&weights)
+        .map_err(|error| anyhow::anyhow!("cannot sample next token: {error}"))?;
+    Ok(candidates[distribution.sample(rng)].0)
 }
 
 fn initialize_linear(
@@ -1020,6 +1044,17 @@ mod tests {
             .generate_streaming("hana", 6, 0.8, 19, |delta| chunks.push(delta.to_string()))
             .unwrap();
         assert_eq!(chunks.concat(), generated);
+    }
+
+    #[test]
+    fn generation_sampler_never_emits_padding_unknown_or_bos_tokens() {
+        let probabilities = [0.70, 0.20, 0.08, 0.015, 0.005];
+        let mut rng = StdRng::seed_from_u64(42);
+        let token_id = sample_next_token(&probabilities, &[2, 4, 4], 0.65, &mut rng).unwrap();
+        assert!(
+            token_id > 2,
+            "special token {token_id} must not be generated"
+        );
     }
 
     #[test]

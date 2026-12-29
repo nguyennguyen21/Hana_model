@@ -14,7 +14,8 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
+use hana::language::Tokenizer;
 
 pub const WORKLOAD_IMAGE_DATASET: &str = "image_dataset";
 pub const WORKLOAD_IMAGE_CLASSIFIER: &str = "image_classifier";
@@ -1393,9 +1394,10 @@ fn tune_transformer_core(
     let approx_doc_tokens = (avg_doc_chars / 3).max(4);
     let max_seq_len = (((approx_doc_tokens + 15) / 16) * 16).clamp(16, 128);
     let ff_hidden_size = clamp_usize(d_model * 2, 32, 512);
-    let max_vocab = clamp_usize(chars / 4, 137, 4000)
-        .min((1_000_000 / d_model).max(137))
-        .clamp(137, 50_000);
+    let minimum_vocab = Tokenizer::minimum_bpe_vocab_size();
+    let max_vocab = clamp_usize(chars / 4, minimum_vocab, 4000)
+        .min((1_000_000 / d_model).max(minimum_vocab))
+        .clamp(minimum_vocab, 50_000);
     let approx_tokens = ((chars + 2) / 3).max(hint.documents.max(1));
     let sequences_per_epoch = (approx_tokens / max_seq_len).max(1);
     let target_updates = if instruction { 80usize } else { 60usize };
@@ -1600,12 +1602,10 @@ mod tests {
         assert!(profile.memory_budget_mb >= MIN_MEMORY_BUDGET_MB);
         assert!(profile.memory_budget_mb <= MAX_MEMORY_BUDGET_MB);
         assert!(profile.notes.iter().any(|note| note.contains("GPU")));
-        assert!(
-            profile
-                .notes
-                .iter()
-                .any(|note| note.contains("Ä‘Æ¡n luá»“ng"))
-        );
+        assert!(profile
+            .notes
+            .iter()
+            .any(|note| note.contains("Ä‘Æ¡n luá»“ng")));
         let value = serde_json::to_value(&profile).unwrap();
         assert_eq!(value["accelerator"], "cpu");
         assert_eq!(value["gpu_available"], !profile.gpu_devices.is_empty());
@@ -1847,7 +1847,7 @@ mod tests {
                 assert!((1..=8).contains(&tf.n_layers));
                 assert!((2..=256).contains(&tf.max_seq_len));
                 assert!((1..=512).contains(&tf.ff_hidden_size));
-                assert!((137..=50_000).contains(&tf.max_vocab));
+                assert!((Tokenizer::minimum_bpe_vocab_size()..=50_000).contains(&tf.max_vocab));
                 assert!(tf.max_vocab * tf.d_model <= 1_000_000);
                 assert!(tf.learning_rate >= 0.00001 && tf.learning_rate <= 0.1);
                 assert!((1..=100).contains(&tf.epochs));

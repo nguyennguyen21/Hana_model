@@ -1,0 +1,58 @@
+{
+  "conversation_id": "hana-chat-1798473811-1",
+  "created_at": 1798473811,
+  "messages": [
+    {
+      "content": "Hello",
+      "created_at": 1798473811,
+      "role": "user"
+    },
+    {
+      "citations": [],
+      "content": "Chào bạn! Mình là Hana, trợ lý AI đang được phát triển. Bạn muốn hỏi điều gì hoặc cần mình giúp thực hiện công việc nào?",
+      "created_at": 1798473811,
+      "kind": "greeting",
+      "role": "assistant"
+    },
+    {
+      "content": "Bạn có thể trả lời chủ đề gì",
+      "created_at": 1798473826,
+      "role": "user"
+    },
+    {
+      "citations": [],
+      "content": "Hana chưa có checkpoint Instruction SFT đủ điều kiện để tự tạo câu trả lời tổng quát. Mô hình hiện có chỉ được huấn luyện dự đoán token tiếp theo nên mình sẽ không dùng nó để đoán câu trả lời. Bạn có thể cung cấp tài liệu để Hana tìm thông tin trong nguồn đã xác minh.",
+      "created_at": 1798473826,
+      "kind": "instruction_model_unavailable",
+      "role": "assistant"
+    },
+    {
+      "content": "Bạn là ai",
+      "created_at": 1798473958,
+      "role": "user"
+    },
+    {
+      "citations": [],
+      "content": "Mình là Hana, trợ lý AI nội bộ của dự án Hana. Mình không phải con người và hiện khả năng trả lời tự do còn phụ thuộc vào checkpoint Instruction SFT đã được huấn luyện, đánh giá và duyệt.",
+      "created_at": 1798473958,
+      "kind": "identity",
+      "role": "assistant"
+    },
+    {
+      "content": "Bạn có thể học không",
+      "created_at": 1798473985,
+      "role": "user"
+    },
+    {
+      "citations": [],
+      "content": "Hana chưa có checkpoint Instruction SFT đủ điều kiện để tự tạo câu trả lời tổng quát. Mô hình hiện có chỉ được huấn luyện dự đoán token tiếp theo nên mình sẽ không dùng nó để đoán câu trả lời. Bạn có thể cung cấp tài liệu để Hana tìm thông tin trong nguồn đã xác minh.",
+      "created_at": 1798473985,
+      "kind": "instruction_model_unavailable",
+      "role": "assistant"
+    }
+  ],
+  "summarized_message_count": 0,
+  "summary": "",
+  "title": "Hello",
+  "updated_at": 1798473985
+}

@@ -1,0 +1,47 @@
+{
+  "experiment": "scratch_pretraining_smoke_only",
+  "status": "passed_training_pipeline_but_failed_language_quality_gate",
+  "external_model_weights_used": false,
+  "dataset": {
+    "kind": "synthetic_project_authored_smoke_text",
+    "path": "data/language/experiments/scratch_pretraining_smoke.txt",
+    "documents": 12,
+    "used_for_production": false
+  },
+  "model": {
+    "checkpoint": "models/language/experiments/scratch_pretraining_smoke.json",
+    "parameter_count": 26208,
+    "vocabulary_size": 256,
+    "architecture": "1_block_decoder_only_causal_multi_head_attention",
+    "trained_steps": 774
+  },
+  "metrics": {
+    "epoch": 1,
+    "train_loss": 2.896441871838814,
+    "train_perplexity": 18.10959433952006,
+    "validation_loss": 3.014556038271721,
+    "validation_perplexity": 20.38004097356535
+  },
+  "generation": {
+    "prompt": "Hana là",
+    "max_new_tokens": 12,
+    "text": "h?? t?ng ?ng cst",
+    "quality": "unreadable_vietnamese"
+  },
+  "corpus_blocker": {
+    "corpus_id": "hana-corpus-1798441676-1",
+    "status": "pending_review",
+    "approved_count_reported": 88,
+    "pending_count": 1,
+    "unverified_license_count": 89,
+    "export_id": "fe1804c73ad6-1798441862-1",
+    "pretraining_documents": 88,
+    "export_mode": null,
+    "eligible_for_training": false
+  },
+  "promotion": {
+    "production_enabled": false,
+    "sft_started": false,
+    "reason": "The available corpus export is not reviewer-verified; smoke model is far below usable chat quality."
+  }
+}

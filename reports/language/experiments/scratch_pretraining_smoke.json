@@ -1,0 +1,26 @@
+{
+  "model_type": "hana_transformer_decoder",
+  "architecture": "1_block_decoder_only_causal_multi_head_attention",
+  "task_type": "next_token_language_modeling",
+  "tokenizer_type": "character_bpe",
+  "vocabulary_size": 256,
+  "parameter_count": 26208,
+  "d_model": 32,
+  "n_heads": 4,
+  "n_layers": 1,
+  "max_seq_len": 32,
+  "training_examples": 774,
+  "validation_documents": 3,
+  "validation_examples": 257,
+  "validation_fraction": 0.25,
+  "trained_steps": 774,
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 2.896441871838814,
+      "train_perplexity": 18.10959433952006,
+      "validation_loss": 3.014556038271721,
+      "validation_perplexity": 20.38004097356535
+    }
+  ]
+}
