@@ -21,9 +21,12 @@ use hana::inference::predict::{
     parse_feature_row, predict_batched, predict_single, read_features_csv, write_predictions,
 };
 use hana::language::{
-    read_instruction_jsonl, train_language_model, train_transformer_instruction_model,
-    train_transformer_language_model, LanguageCheckpoint, LanguageTrainConfig,
-    TransformerCheckpoint, TransformerTrainConfig,
+    read_instruction_jsonl, read_instruction_jsonl_partition,
+    resume_transformer_instruction_model_with_split, resume_transformer_language_model_with_split,
+    train_language_model, train_transformer_instruction_model, train_transformer_language_model,
+    train_transformer_language_model_with_split, LanguageCheckpoint, LanguageTrainConfig,
+    TransformerCheckpoint, TransformerConfig, TransformerDecoderLanguageModel,
+    TransformerTrainConfig,
 };
 use hana::models::checkpoint::Checkpoint;
 use hana::models::registry::ModelRegistry;
@@ -305,6 +308,9 @@ enum Command {
     TrainTransformerText {
         #[arg(long)]
         input: PathBuf,
+        /// Optional explicit validation document file; enables exact checkpoint resume later
+        #[arg(long)]
+        validation_input: Option<PathBuf>,
         #[arg(long, default_value = "models/language/transformer/first_model.json")]
         checkpoint: PathBuf,
         #[arg(
@@ -329,8 +335,59 @@ enum Command {
         ff_hidden_size: usize,
         #[arg(long, default_value_t = 4000)]
         max_vocab: usize,
+        /// Number of next-token examples accumulated before each AdamW update (1..1024)
+        #[arg(long, default_value_t = 1)]
+        batch_size: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+    },
+    /// Resume a saved next-token Transformer using its original train/validation document split
+    ResumeTransformerText {
+        /// Exact same training documents used by the original run
+        #[arg(long)]
+        train_input: PathBuf,
+        /// Exact same validation documents used by the original run
+        #[arg(long)]
+        validation_input: PathBuf,
+        #[arg(long, default_value = "models/language/transformer/first_model.json")]
+        checkpoint: PathBuf,
+        #[arg(
+            long,
+            default_value = "reports/language/transformer/resume_metrics.json"
+        )]
+        report: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        additional_epochs: usize,
+        /// Override the checkpoint learning rate; defaults to the saved value
+        #[arg(long)]
+        learning_rate: Option<f64>,
+        /// Override the saved mini-batch size; defaults to the saved value
+        #[arg(long)]
+        batch_size: Option<usize>,
+    },
+    /// Resume a from-scratch assistant-only SFT checkpoint using its exact original split
+    ResumeTransformerChat {
+        /// JSONL records used for the original SFT training partition
+        #[arg(long)]
+        train_input: PathBuf,
+        /// JSONL records used for the original SFT validation partition
+        #[arg(long)]
+        validation_input: PathBuf,
+        #[arg(long, default_value = "models/language/chat/first_model.json")]
+        checkpoint: PathBuf,
+        /// New checkpoint path; existing files are never overwritten
+        #[arg(long, default_value = "models/language/chat/resumed_model.json")]
+        output_checkpoint: PathBuf,
+        #[arg(long, default_value = "reports/language/chat/resume_metrics.json")]
+        report: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        additional_epochs: usize,
+        /// Override the checkpoint learning rate; defaults to the saved value
+        #[arg(long)]
+        learning_rate: Option<f64>,
+        /// Override the saved mini-batch size; defaults to the saved value
+        #[arg(long)]
+        batch_size: Option<usize>,
     },
     /// Generate text with a saved Hana Transformer checkpoint
     GenerateTransformerText {
@@ -369,6 +426,9 @@ enum Command {
         ff_hidden_size: usize,
         #[arg(long, default_value_t = 4000)]
         max_vocab: usize,
+        /// Number of assistant-response examples accumulated before each AdamW update (1..1024)
+        #[arg(long, default_value_t = 1)]
+        batch_size: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
@@ -951,6 +1011,7 @@ fn run() -> Result<()> {
         }
         Command::TrainTransformerText {
             input,
+            validation_input,
             checkpoint,
             report,
             epochs,
@@ -961,9 +1022,14 @@ fn run() -> Result<()> {
             max_seq_len,
             ff_hidden_size,
             max_vocab,
+            batch_size,
             seed,
         } => {
             let documents = read_text_documents(&input)?;
+            let validation_documents = validation_input
+                .as_ref()
+                .map(|path| read_text_documents(path))
+                .transpose()?;
             let config = TransformerTrainConfig {
                 epochs,
                 learning_rate,
@@ -973,9 +1039,40 @@ fn run() -> Result<()> {
                 max_seq_len,
                 ff_hidden_size,
                 max_vocab,
+                batch_size,
                 seed,
             };
-            let (model, metrics) = train_transformer_language_model(&documents, &config)?;
+            let memory_estimate = TransformerDecoderLanguageModel::estimate_training_memory(
+                &TransformerConfig {
+                    d_model: config.d_model,
+                    n_heads: config.n_heads,
+                    n_layers: config.n_layers,
+                    max_seq_len: config.max_seq_len,
+                    ff_hidden_size: config.ff_hidden_size,
+                    seed: config.seed,
+                },
+                config.max_vocab,
+                config.batch_size,
+            )?;
+            println!(
+                "Preflight upper bound (max_vocab={}): params={} persistent={}B gradients={}B activations={}B peak~={}B CPU workers={}",
+                config.max_vocab,
+                memory_estimate.parameter_count,
+                memory_estimate.persistent_model_bytes,
+                memory_estimate.gradient_buffer_bytes,
+                memory_estimate.activation_cache_bytes,
+                memory_estimate.estimated_peak_training_bytes,
+                memory_estimate.cpu_parallel_workers
+            );
+            let (model, metrics) = match validation_documents {
+                Some(validation_documents) => train_transformer_language_model_with_split(
+                    &documents,
+                    &validation_documents,
+                    &config,
+                )?,
+                None => train_transformer_language_model(&documents, &config)?,
+            };
+            let configured_batch_size = config.batch_size;
             TransformerCheckpoint {
                 model,
                 config,
@@ -990,7 +1087,7 @@ fn run() -> Result<()> {
             fs::write(&report, serde_json::to_vec_pretty(&metrics)?)?;
             let last = metrics.history.last();
             println!(
-                "Trained {} | vocab={} params={} d_model={} heads={} layers={} context={} steps={}",
+                "Trained {} | vocab={} params={} d_model={} heads={} layers={} context={} examples={} optimizer_updates={} batch_size={} cpu_workers={}",
                 metrics.model_type,
                 metrics.vocabulary_size,
                 metrics.parameter_count,
@@ -998,7 +1095,10 @@ fn run() -> Result<()> {
                 metrics.n_heads,
                 metrics.n_layers,
                 metrics.max_seq_len,
-                metrics.trained_steps
+                metrics.trained_steps,
+                metrics.optimizer_updates,
+                configured_batch_size,
+                metrics.cpu_parallel_workers
             );
             if let Some(last) = last {
                 println!(
@@ -1011,6 +1111,110 @@ fn run() -> Result<()> {
             }
             println!("Transformer checkpoint: {}", checkpoint.display());
             println!("Transformer report: {}", report.display());
+        }
+        Command::ResumeTransformerText {
+            train_input,
+            validation_input,
+            checkpoint,
+            report,
+            additional_epochs,
+            learning_rate,
+            batch_size,
+        } => {
+            let training_documents = read_text_documents(&train_input)?;
+            let validation_documents = read_text_documents(&validation_input)?;
+            let existing = TransformerCheckpoint::load(&checkpoint)?;
+            let learning_rate = learning_rate.unwrap_or(existing.config.learning_rate);
+            let batch_size = batch_size.unwrap_or(existing.config.batch_size);
+            let resumed = resume_transformer_language_model_with_split(
+                &existing,
+                &training_documents,
+                &validation_documents,
+                additional_epochs,
+                learning_rate,
+                batch_size,
+            )?;
+            resumed.save(&checkpoint)?;
+            if let Some(parent) = report.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(&report, serde_json::to_vec_pretty(&resumed.report)?)?;
+            let last = resumed.report.history.last();
+            println!(
+                "Resumed {} | total_epochs={} trained_examples={} optimizer_updates={} batch_size={}",
+                resumed.report.model_type,
+                resumed.config.epochs,
+                resumed.report.trained_steps,
+                resumed.report.optimizer_updates,
+                resumed.report.batch_size
+            );
+            if let Some(last) = last {
+                println!(
+                    "Final metrics: train_loss={:.5} validation_loss={:.5} validation_ppl={:.3}",
+                    last.train_loss, last.validation_loss, last.validation_perplexity
+                );
+            }
+            println!("Transformer checkpoint: {}", checkpoint.display());
+            println!("Transformer report: {}", report.display());
+        }
+        Command::ResumeTransformerChat {
+            train_input,
+            validation_input,
+            checkpoint,
+            output_checkpoint,
+            report,
+            additional_epochs,
+            learning_rate,
+            batch_size,
+        } => {
+            if output_checkpoint.exists() {
+                anyhow::bail!("Refusing to overwrite an existing resumed SFT checkpoint");
+            }
+            let mut training_records = read_instruction_jsonl_partition(&train_input)?;
+            let validation_records = read_instruction_jsonl_partition(&validation_input)?;
+            let training_count = training_records.len();
+            training_records.extend(validation_records);
+            let validation_indices: Vec<usize> = (training_count..training_records.len()).collect();
+            let training_indices: Vec<usize> = (0..training_count).collect();
+            let existing = TransformerCheckpoint::load(&checkpoint)?;
+            let learning_rate = learning_rate.unwrap_or(existing.config.learning_rate);
+            let batch_size = batch_size.unwrap_or(existing.config.batch_size);
+            let resumed = resume_transformer_instruction_model_with_split(
+                &existing,
+                &training_records,
+                &training_indices,
+                &validation_indices,
+                additional_epochs,
+                learning_rate,
+                batch_size,
+            )?;
+            resumed.save(&output_checkpoint)?;
+            if let Some(parent) = report.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(&report, serde_json::to_vec_pretty(&resumed.report)?)?;
+            let last = resumed.report.history.last();
+            println!(
+                "Resumed {} | total_epochs={} trained_examples={} optimizer_updates={} batch_size={}",
+                resumed.report.model_type,
+                resumed.config.epochs,
+                resumed.report.trained_steps,
+                resumed.report.optimizer_updates,
+                resumed.report.batch_size
+            );
+            if let Some(last) = last {
+                println!(
+                    "Final metrics: train_loss={:.5} validation_loss={:.5} validation_ppl={:.3}",
+                    last.train_loss, last.validation_loss, last.validation_perplexity
+                );
+            }
+            println!("Source SFT checkpoint: {}", checkpoint.display());
+            println!("Resumed SFT checkpoint: {}", output_checkpoint.display());
+            println!("SFT resume report: {}", report.display());
         }
         Command::GenerateTransformerText {
             checkpoint,
@@ -1037,6 +1241,7 @@ fn run() -> Result<()> {
             max_seq_len,
             ff_hidden_size,
             max_vocab,
+            batch_size,
             seed,
         } => {
             let records = read_instruction_jsonl(&input)?;
@@ -1049,6 +1254,7 @@ fn run() -> Result<()> {
                 max_seq_len,
                 ff_hidden_size,
                 max_vocab,
+                batch_size,
                 seed,
             };
             let (model, metrics) = train_transformer_instruction_model(&records, &config)?;
@@ -1066,9 +1272,11 @@ fn run() -> Result<()> {
             fs::write(&report, serde_json::to_vec_pretty(&metrics)?)?;
             if let Some(last) = metrics.history.last() {
                 println!(
-                    "Trained {} | task={} assistant_targets={} validation_targets={} steps={} train_loss={:.5} validation_loss={:.5}",
+                    "Trained {} | task={} assistant_targets={} validation_targets={} examples={} optimizer_updates={} batch_size={} cpu_workers={} train_loss={:.5} validation_loss={:.5}",
                     metrics.model_type, metrics.task_type, metrics.training_examples,
                     metrics.validation_examples, metrics.trained_steps,
+                    metrics.optimizer_updates, metrics.batch_size,
+                    metrics.cpu_parallel_workers,
                     last.train_loss, last.validation_loss
                 );
             }

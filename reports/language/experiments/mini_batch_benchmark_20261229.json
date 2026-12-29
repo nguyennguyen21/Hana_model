@@ -1,0 +1,93 @@
+{
+    "audit_id":  "hana-transformer-mini-batch-benchmark-20261229",
+    "created_at":  "2026-12-29T02:06:31.2220044Z",
+    "status":  "completed_synthetic_smoke_benchmark_not_language_quality_evidence",
+    "model_policy":  {
+                         "architecture":  "Hana native decoder-only Transformer",
+                         "initialization":  "random",
+                         "external_pretrained_weights_used":  false,
+                         "production_enabled":  false
+                     },
+    "dataset":  {
+                    "path":  "data/language/experiments/scratch_pretraining_smoke.txt",
+                    "type":  "12 short synthetic Vietnamese passages written for pipeline smoke testing",
+                    "eligible_for_official_pretraining":  false,
+                    "note":  "Not a representative or approved Vietnamese corpus; benchmark only."
+                },
+    "shared_config":  {
+                          "epochs":  1,
+                          "learning_rate":  0.001,
+                          "d_model":  32,
+                          "n_heads":  4,
+                          "n_layers":  1,
+                          "max_seq_len":  32,
+                          "ff_hidden_size":  64,
+                          "max_vocab":  256,
+                          "seed":  42,
+                          "parameter_count":  26208,
+                          "training_examples":  774
+                      },
+    "runs":  [
+                 {
+                     "batch_size":  1,
+                     "optimizer_updates":  774,
+                     "train_loss":  2.8964418718388139,
+                     "validation_loss":  3.0145560382717211,
+                     "checkpoint":  "models/language/experiments/mini_batch_b1.json",
+                     "report":  "reports/language/experiments/mini_batch_b1.json",
+                     "elapsed_seconds_samples":  [
+                                                     20.896,
+                                                     20.465,
+                                                     63.112
+                                                 ],
+                     "cpu_parallel_workers":  1,
+                     "estimated_persistent_model_bytes":  628992,
+                     "estimated_gradient_buffer_bytes":  419328,
+                     "estimated_activation_cache_bytes":  198656,
+                     "estimated_peak_training_bytes":  1246976,
+                     "elapsed_seconds_median":  20.896
+                 },
+                 {
+                     "batch_size":  4,
+                     "optimizer_updates":  194,
+                     "train_loss":  3.0955352208588662,
+                     "validation_loss":  3.1329513610427053,
+                     "checkpoint":  "models/language/experiments/mini_batch_b4.json",
+                     "report":  "reports/language/experiments/mini_batch_b4.json",
+                     "elapsed_seconds_samples":  [
+                                                     12.906,
+                                                     12.837,
+                                                     13.046
+                                                 ],
+                     "cpu_parallel_workers":  4,
+                     "estimated_persistent_model_bytes":  628992,
+                     "estimated_gradient_buffer_bytes":  1886976,
+                     "estimated_activation_cache_bytes":  794624,
+                     "estimated_peak_training_bytes":  3310592,
+                     "elapsed_seconds_median":  12.906
+                 }
+             ],
+    "observations":  {
+                         "optimizer_updates_reduction_percent":  74.94,
+                         "elapsed_time_reduction_percent":  38.24,
+                         "train_loss_change_percent":  6.87,
+                         "validation_loss_change_percent":  3.93,
+                         "interpretation":  "Batch size 4 used four CPU workers and had a median elapsed time 38.24% lower than batch size 1 across three warm samples. It used 194 rather than 774 AdamW updates and had higher train/validation loss after one epoch. The result is a preliminary throughput observation, not evidence of improved language quality.",
+                         "cpu_parallel_workers":  {
+                                                      "batch_size_1":  1,
+                                                      "batch_size_4":  4,
+                                                      "max_workers":  4,
+                                                      "hardware":  "AMD Ryzen 7 8845HS, 8 cores / 16 logical processors"
+                                                  },
+                         "timing_method":  "median of three warm cargo-run samples per batch size; first compilation excluded; high outlier retained in raw samples"
+                     },
+    "limitations":  [
+                        "CPU-only manual f64 forward/backward; no GPU tensor execution or utilization verified.",
+                        "Parallel gradient accumulation is capped at four CPU workers to bound per-worker gradient memory.",
+                        "Timing is preliminary and variable; one batch_size=1 run was a 62.6-second outlier, so repeat with controlled CPU load before choosing production defaults.",
+                        "One epoch at batch size 4 performs fewer optimizer updates; loss is not a fair convergence comparison without tuning epochs/learning rate.",
+                        "Synthetic smoke corpus cannot establish Vietnamese language ability.",
+                        "Official corpus remains blocked pending authenticated human review and independent license verification."
+                    ],
+    "memory_estimate_method":  "Estimated f64 weights + two AdamW moments + gradient accumulators + conservative per-worker activation cache. Excludes allocator overhead, tokenizer, data buffers, OS and other processes; use as planning estimate, not a hard RAM guarantee."
+}

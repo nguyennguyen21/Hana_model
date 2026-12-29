@@ -1,0 +1,34 @@
+{
+    "audit_id":  "corpus_integrity_audit_20261229",
+    "generated_at_utc":  "2026-12-29T02:40:29.8534080Z",
+    "manifest_path":  "data/language/corpus/hana-corpus-1798441676-1/manifest.json",
+    "corpus_id":  "hana-corpus-1798441676-1",
+    "manifest_status":  "pending_review",
+    "record_count_actual":  89,
+    "record_count_manifest":  89,
+    "approved_record_count_actual":  88,
+    "approved_count_manifest":  88,
+    "manual_reviewer_label_count":  0,
+    "automated_or_untrusted_reviewer_label_count":  89,
+    "automated_reviewer_labels":  [
+                                      "opencode-agent"
+                                  ],
+    "source_license_verified_flag_count":  88,
+    "license_evidence_url_count":  88,
+    "unverified_license_count_manifest":  89,
+    "nfc_warning_count_actual":  0,
+    "mojibake_text_suspect_count":  0,
+    "mojibake_source_metadata_suspect_count":  0,
+    "duplicate_sample_id_group_count":  0,
+    "manifest_counter_mismatches":  [
+                                        "unverified_license_count"
+                                    ],
+    "training_eligibility":  "blocked",
+    "blockers":  [
+                     "No corpus record has a reviewer label that passes the application\u0027s manual-reviewer-label gate.",
+                     "The manifest\u0027s aggregate unverified-license counter does not match the per-record source_license_verified flags.",
+                     "Automated reviewer labels are not identity authentication or human approval; source-license evidence still requires independent review."
+                 ],
+    "encoding_assessment":  "No mojibake marker or replacement character was found by the conservative scan; this is not a complete linguistic quality review.",
+    "note":  "Read-only audit. The script does not edit the manifest, approve records, or export training data."
+}

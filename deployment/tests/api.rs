@@ -287,6 +287,11 @@ async fn uploaded_tabular_dataset_is_prepared_and_trained_in_isolated_workspace(
 
     let state = demo_state(false).with_root(dir.path());
     let app = build_router(state);
+    let worker_state = demo_state(false).with_root(dir.path());
+    let worker_task = tokio::spawn(async move {
+        hana_api::run_worker_service(worker_state).await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let upload = Request::builder()
         .method("POST")
         .uri("/api/datasets/upload?filename=demo.csv&n_features=2&n_classes=2&val_size=0.2&test_size=0.2")
@@ -416,10 +421,76 @@ async fn uploaded_tabular_dataset_is_prepared_and_trained_in_isolated_workspace(
     assert_eq!(mismatch_response.status(), StatusCode::CONFLICT);
     let jobs_dir = dir.path().join("data/training/jobs");
     assert_eq!(fs::read_dir(&jobs_dir).unwrap().count(), 1);
+
+    // Queued training returns immediately and can be polled independently of
+    // the HTTP request that submitted it.
+    let queued = json_request(
+        "POST",
+        "/api/training/queue",
+        &json!({ "dataset_id": dataset_id, "request_id": "test-training-queue-001", "model_kind": "softmax_regression", "auto": true, "epochs": 2 }).to_string(),
+    );
+    let queued_response = send(&app, queued).await;
+    assert_eq!(queued_response.status(), StatusCode::ACCEPTED);
+    let queued_body = json_body(queued_response).await;
+    assert_eq!(queued_body["request_id"], "test-training-queue-001");
+    assert_eq!(queued_body["status"], "queued");
+    assert_eq!(
+        queued_body["status_url"],
+        "/api/training/jobs/test-training-queue-001"
+    );
+    let mut queued_detail = Value::Null;
+    for _ in 0..300 {
+        let response = send(
+            &app,
+            get_request("/api/training/jobs/test-training-queue-001"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        queued_detail = json_body(response).await;
+        if queued_detail["status"] == "succeeded" || queued_detail["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        queued_detail["status"], "succeeded",
+        "queued job: {queued_detail}"
+    );
+    assert_eq!(queued_detail["stage"], "completed");
+    assert!(queued_detail["result"]["experiment_id"].as_str().is_some());
+    let queued_replay = json_request(
+        "POST",
+        "/api/training/queue",
+        &json!({ "dataset_id": dataset_id, "request_id": "test-training-queue-001", "model_kind": "softmax_regression", "auto": true, "epochs": 2 }).to_string(),
+    );
+    let queued_replay_response = send(&app, queued_replay).await;
+    assert_eq!(queued_replay_response.status(), StatusCode::OK);
+    let queued_replay_body = json_body(queued_replay_response).await;
+    assert_eq!(queued_replay_body["status"], "succeeded");
+    assert_eq!(queued_replay_body["idempotent_replay"], true);
+
     let status_response = send(&app, get_request("/api/training/status")).await;
     let status = json_body(status_response).await;
     assert_eq!(status["jobs"][0]["status"], "succeeded");
     assert_eq!(status["jobs"][0]["retry_count"], 0);
+    let detail_response = send(
+        &app,
+        get_request("/api/training/jobs/test-training-idempotency-001"),
+    )
+    .await;
+    assert_eq!(detail_response.status(), StatusCode::OK);
+    let detail = json_body(detail_response).await;
+    assert_eq!(detail["request_id"], "test-training-idempotency-001");
+    assert_eq!(detail["status"], "succeeded");
+    assert_eq!(detail["result"]["experiment_id"], trained["experiment_id"]);
+    let missing_job = send(
+        &app,
+        get_request("/api/training/jobs/missing-training-job-001"),
+    )
+    .await;
+    assert_eq!(missing_job.status(), StatusCode::NOT_FOUND);
+    let invalid_job = send(&app, get_request("/api/training/jobs/../secret")).await;
+    assert_ne!(invalid_job.status(), StatusCode::OK);
     assert_eq!(status["recovery_policy"]["resume_supported"], false);
     assert_eq!(status["recovery_policy"]["http_retry"]["max_attempts"], 2);
     assert_eq!(status["recovery_policy"]["http_retry"]["backoff_ms"], 2000);
@@ -427,11 +498,62 @@ async fn uploaded_tabular_dataset_is_prepared_and_trained_in_isolated_workspace(
         status["recovery_policy"]["training_retry"]["enabled"],
         false
     );
+    worker_task.abort();
+    fs::write(
+        jobs_dir.join("interrupted-training-job-001.json"),
+        serde_json::to_vec(&json!({
+            "request_id": "interrupted-training-job-001",
+            "status": "running",
+            "stage": "training",
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        jobs_dir.join("queued-across-api-restart-001.json"),
+        serde_json::to_vec(&json!({
+            "request_id": "queued-across-api-restart-001",
+            "job_type": "tabular_training",
+            "status": "queued",
+            "stage": "queued",
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let restarted_app = build_router(demo_state(false).with_root(dir.path()));
     let restarted_status = send(&restarted_app, get_request("/api/training/status")).await;
     assert_eq!(restarted_status.status(), StatusCode::OK);
     let restarted_status = json_body(restarted_status).await;
-    assert_eq!(restarted_status["jobs"][0]["status"], "succeeded");
+    let completed_job = restarted_status["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["request_id"] == "test-training-idempotency-001")
+        .unwrap();
+    assert_eq!(completed_job["status"], "succeeded");
+    let recovered_job = send(
+        &restarted_app,
+        get_request("/api/training/jobs/interrupted-training-job-001"),
+    )
+    .await;
+    assert_eq!(recovered_job.status(), StatusCode::OK);
+    let recovered_job = json_body(recovered_job).await;
+    assert_eq!(recovered_job["status"], "running");
+    assert_ne!(recovered_job["stage"], "startup_recovery");
+    let queued_after_api_restart = send(
+        &restarted_app,
+        get_request("/api/training/jobs/queued-across-api-restart-001"),
+    )
+    .await;
+    assert_eq!(queued_after_api_restart.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(queued_after_api_restart).await["status"],
+        "queued"
+    );
     let experiment_id = trained["experiment_id"].as_str().unwrap();
     assert!(Path::new(trained["checkpoint"].as_str().unwrap()).exists());
     let experiment_path = dir
@@ -1105,7 +1227,12 @@ async fn dashboard_api_and_static_assets_serve_workspace_data() {
     .unwrap();
     assert!(js.contains("/api/overview"));
     assert!(js.contains("dataset-upload-form"));
-    assert!(js.contains("/api/training/run"));
+    assert!(js.contains("/api/training/queue"));
+    assert!(js.contains("queueAndWaitForTraining"));
+    assert!(js.contains("queueAndWaitForEvaluation"));
+    assert!(js.contains("resume-experimental-sft"));
+    assert!(js.contains("Hana Worker độc lập"));
+    assert!(js.contains("worker_online"));
     assert!(js.contains("PRIMARY_VIEWS = new Set("));
     assert!(js.contains("renderLanguageOperations"));
     assert!(js.contains("MONITOR_REFRESH_MS = 5000"));
@@ -1236,6 +1363,7 @@ async fn transformer_trains_from_random_initialization_saves_checkpoint_and_gene
         "max_seq_len": 8,
         "ff_hidden_size": 16,
         "max_vocab": 256,
+        "batch_size": 2,
         "seed": 23
     });
     let response =
@@ -1248,6 +1376,24 @@ async fn transformer_trains_from_random_initialization_saves_checkpoint_and_gene
         "2_block_decoder_only_causal_multi_head_attention"
     );
     assert_eq!(trained["report"]["n_layers"], 2);
+    assert_eq!(trained["report"]["batch_size"], 2);
+    assert_eq!(trained["report"]["cpu_parallel_workers"], 2);
+    assert!(
+        trained["report"]["estimated_peak_training_bytes"]
+            .as_u64()
+            .unwrap()
+            > trained["report"]["estimated_persistent_model_bytes"]
+                .as_u64()
+                .unwrap()
+    );
+    assert_eq!(
+        trained["report"]["optimizer_updates"].as_u64().unwrap(),
+        trained["report"]["training_examples"]
+            .as_u64()
+            .unwrap()
+            .div_ceil(2)
+            * 2
+    );
     assert!(trained["report"]["parameter_count"].as_u64().unwrap() > 0);
     assert!(trained["report"]["validation_examples"].as_u64().unwrap() > 0);
     assert!(trained["report"]["history"][0]["validation_loss"]
@@ -1532,6 +1678,11 @@ async fn instruction_model_direct_sft_is_isolated_from_production_chat() {
 async fn instruction_dataset_upload_deduplicates_versions_and_trains_by_dataset_id() {
     let temp = tempfile::tempdir().unwrap();
     let app = build_router(demo_state(false).with_root(temp.path()));
+    let worker_state = demo_state(false).with_root(temp.path());
+    let worker_task = tokio::spawn(async move {
+        hana_api::run_worker_service(worker_state).await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let jsonl = concat!(
         "{\"instruction\":\"Chào Hana\",\"response\":\"Xin chào bạn\"}\n",
         "{\"instruction\":\"  CHA\u{0300}O   HANA \",\"response\":\"XIN CHA\u{0300}O BẠN\"}\n",
@@ -1695,9 +1846,159 @@ async fn instruction_dataset_upload_deduplicates_versions_and_trains_by_dataset_
         split["validation_count"]
     );
 
+    let parent_model_id = split_trained["model_id"].as_str().unwrap();
+    let parent_checkpoint = temp
+        .path()
+        .join("models/language/chat")
+        .join(format!("{parent_model_id}.json"));
+    let parent_checkpoint_before = fs::read(&parent_checkpoint).unwrap();
+    let resume_body = json!({
+        "dataset_id": child_id,
+        "split_id": split["split_id"],
+        "additional_epochs": 1
+    });
+    let response = send_transformer_training(
+        &app,
+        &format!("/api/language/transformer/chat/candidates/{parent_model_id}/resume"),
+        &resume_body.to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let resumed = json_body(response).await;
+    assert_eq!(resumed["parent_model_id"], parent_model_id);
+    assert_eq!(
+        resumed["training_mode"],
+        "experimental_unverified_sft_resume_v1"
+    );
+    assert_eq!(resumed["promoted_to_production"], false);
+    assert_eq!(resumed["report"]["history"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        fs::read(&parent_checkpoint).unwrap(),
+        parent_checkpoint_before
+    );
+    assert!(std::path::Path::new(resumed["checkpoint"].as_str().unwrap()).is_file());
+    let resumed_model_id = resumed["model_id"].as_str().unwrap();
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/transformer/chat/candidates/{resumed_model_id}/connect"),
+            "{}",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let connected = json_body(response).await;
+    assert_eq!(connected["connected"], true);
+    assert_eq!(connected["model_id"], resumed_model_id);
+    assert_eq!(connected["production_promoted"], false);
+
+    let queued_resume_body = json!({
+        "dataset_id": child_id,
+        "split_id": split["split_id"],
+        "additional_epochs": 1,
+        "request_id": "resume-queue-test-001"
+    });
+    let response = send_transformer_training(
+        &app,
+        &format!("/api/language/transformer/chat/candidates/{parent_model_id}/resume/queue"),
+        &queued_resume_body.to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let accepted = json_body(response).await;
+    assert_eq!(accepted["request_id"], "resume-queue-test-001");
+    assert_eq!(accepted["job_type"], "instruction_sft_resume");
+    assert_eq!(accepted["automatic_retry"], false);
+    let mut queued_job = Value::Null;
+    for _ in 0..200 {
+        let response = send(
+            &app,
+            get_request("/api/training/jobs/resume-queue-test-001"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        queued_job = json_body(response).await;
+        if queued_job["status"] == "succeeded" || queued_job["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(queued_job["status"], "succeeded", "{queued_job}");
+    assert_eq!(queued_job["stage"], "completed");
+    assert_eq!(queued_job["result"]["parent_model_id"], parent_model_id);
+    assert_eq!(queued_job["result"]["promoted_to_production"], false);
+    assert_eq!(
+        fs::read(&parent_checkpoint).unwrap(),
+        parent_checkpoint_before
+    );
+    let response = send_transformer_training(
+        &app,
+        &format!("/api/language/transformer/chat/candidates/{parent_model_id}/resume/queue"),
+        &queued_resume_body.to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let replay = json_body(response).await;
+    assert_eq!(replay["idempotent_replay"], true);
+    assert_eq!(
+        replay["result"]["model_id"],
+        queued_job["result"]["model_id"]
+    );
+
+    let invalid_queued_resume = json!({
+        "dataset_id": child_id,
+        "split_id": "split-missing-for-queued-job",
+        "additional_epochs": 1,
+        "request_id": "resume-queue-fail-001"
+    });
+    let response = send_transformer_training(
+        &app,
+        &format!("/api/language/transformer/chat/candidates/{parent_model_id}/resume/queue"),
+        &invalid_queued_resume.to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let mut failed_job = Value::Null;
+    for _ in 0..200 {
+        let response = send(
+            &app,
+            get_request("/api/training/jobs/resume-queue-fail-001"),
+        )
+        .await;
+        failed_job = json_body(response).await;
+        if failed_job["status"] == "succeeded" || failed_job["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(failed_job["status"], "failed");
+    assert_eq!(failed_job["automatic_retry"], false);
+    assert_eq!(
+        failed_job["failure_classification"],
+        "instruction_sft_resume_failed"
+    );
+    assert!(failed_job["error"]
+        .as_str()
+        .unwrap()
+        .contains("Split manifest not found"));
+    let invalid_resume_body = json!({
+        "dataset_id": child_id,
+        "split_id": "split-does-not-exist",
+        "additional_epochs": 1
+    });
+    let response = send_transformer_training(
+        &app,
+        &format!("/api/language/transformer/chat/candidates/{parent_model_id}/resume"),
+        &invalid_resume_body.to_string(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
     let eval_body = json!({"name":"Vietnamese held-out smoke evaluation","partition":"test","cases":[
         {"category":"conversation","instruction":"Chào Hana","expected_response":"Xin chào bạn","source_reference":"authored://conversation-case-1","scoring_rubric":"Đúng ngữ cảnh, tiếng Việt tự nhiên."},
-        {"category":"multi_turn_memory","instruction":"Bạn tên gì?","input":"Lượt trước người dùng đã giới thiệu tên trợ lý là Hana.","expected_response":"Tôi là Hana","source_reference":"authored://multi-turn-case-1"}
+        {"category":"multi_turn_memory","conversation_id":"memory-smoke-1","turn_index":0,"instruction":"Tên trợ lý là Hana.","expected_response":"Tôi đã hiểu.","source_reference":"authored://multi-turn-case-1-turn-0"},
+        {"category":"multi_turn_memory","conversation_id":"memory-smoke-1","turn_index":1,"instruction":"Tên trợ lý là gì?","expected_response":"Hana","source_reference":"authored://multi-turn-case-1-turn-1"}
     ]});
     let response = send(
         &app,
@@ -1714,26 +2015,78 @@ async fn instruction_dataset_upload_deduplicates_versions_and_trains_by_dataset_
     assert_eq!(evaluation_set["partition"], "test");
     assert_eq!(evaluation_set["benchmark_version"], 1);
     assert_eq!(evaluation_set["category_counts"]["conversation"], 1);
-    assert_eq!(evaluation_set["category_counts"]["multi_turn_memory"], 1);
+    assert_eq!(evaluation_set["category_counts"]["multi_turn_memory"], 2);
     let evaluation_set_id = evaluation_set["evaluation_set_id"].as_str().unwrap();
-    let run_body = json!({"model_id":split_trained["model_id"],"max_new_tokens":8,"temperature":0.7,"seed":44});
+    let invalid_turns = json!({"name":"Invalid multi-turn ordering","partition":"validation","cases":[
+        {"category":"multi_turn_memory","conversation_id":"bad-order","turn_index":0,"instruction":"Lượt đầu","expected_response":"Đã hiểu."},
+        {"category":"multi_turn_memory","conversation_id":"bad-order","turn_index":2,"instruction":"Lượt sau","expected_response":"Đã hiểu."}
+    ]});
     let response = send(
         &app,
         json_request(
             "POST",
-            &format!("/api/language/evaluation-sets/{evaluation_set_id}/run"),
-            &run_body.to_string(),
+            "/api/language/evaluation-sets",
+            &invalid_turns.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let run_body = json!({"model_id":split_trained["model_id"],"max_new_tokens":8,"temperature":0.7,"seed":44});
+    let mut queued_eval_body = run_body.clone();
+    queued_eval_body["request_id"] = json!("evaluation-queue-test-001");
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/evaluation-sets/{evaluation_set_id}/queue"),
+            &queued_eval_body.to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let accepted_eval = json_body(response).await;
+    assert_eq!(accepted_eval["job_type"], "model_evaluation");
+    assert_eq!(accepted_eval["automatic_retry"], false);
+    let mut evaluation_job = Value::Null;
+    for _ in 0..200 {
+        let response = send(
+            &app,
+            get_request("/api/training/jobs/evaluation-queue-test-001"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        evaluation_job = json_body(response).await;
+        if evaluation_job["status"] == "succeeded" || evaluation_job["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(evaluation_job["status"], "succeeded", "{evaluation_job}");
+    assert_eq!(evaluation_job["stage"], "completed");
+    let evaluation_run = evaluation_job["result"].clone();
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/evaluation-sets/{evaluation_set_id}/queue"),
+            &queued_eval_body.to_string(),
         ),
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let evaluation_run = json_body(response).await;
-    assert_eq!(evaluation_run["case_count"], 2);
+    assert_eq!(json_body(response).await["idempotent_replay"], true);
+    assert_eq!(evaluation_run["case_count"], 3);
     assert_eq!(evaluation_run["partition"], "test");
     assert_eq!(evaluation_run["test_set_consumed"], true);
     assert_eq!(
         evaluation_run["category_summary"].as_array().unwrap().len(),
         2
+    );
+    assert_eq!(evaluation_run["results"][1]["prior_turn_count"], 0);
+    assert_eq!(evaluation_run["results"][2]["prior_turn_count"], 1);
+    assert_eq!(
+        evaluation_run["results"][2]["conversation_id"],
+        "memory-smoke-1"
     );
     assert_eq!(
         evaluation_run["results"][0]["source_reference"],
@@ -1765,7 +2118,7 @@ async fn instruction_dataset_upload_deduplicates_versions_and_trains_by_dataset_
     let response = send(&app, get_request("/api/language/experiments")).await;
     assert_eq!(response.status(), StatusCode::OK);
     let experiments = json_body(response).await;
-    assert_eq!(experiments["count"], 2);
+    assert_eq!(experiments["count"], 4);
     assert_eq!(experiments["experiments"][0]["split_id"], split["split_id"]);
     assert_eq!(
         experiments["experiments"][0]["checkpoint_sha256"]
@@ -1789,7 +2142,7 @@ async fn instruction_dataset_upload_deduplicates_versions_and_trains_by_dataset_
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(json_body(response).await["count"], 2);
+    assert_eq!(json_body(response).await["count"], 4);
     let response = send(&app, get_request("/api/language/evaluation-runs")).await;
     assert_eq!(response.status(), StatusCode::OK);
     let eval_runs = json_body(response).await;
@@ -1841,6 +2194,7 @@ async fn instruction_dataset_upload_deduplicates_versions_and_trains_by_dataset_
     .await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     fs::write(&normalized, original).unwrap();
+    worker_task.abort();
 }
 
 #[tokio::test]
@@ -1992,11 +2346,259 @@ async fn chat_without_instruction_checkpoint_uses_safe_deterministic_fallback() 
     )
     .await;
     assert_eq!(detail.status(), StatusCode::OK);
-    let messages = json_body(detail).await["messages"].as_array().unwrap().clone();
+    let messages = json_body(detail).await["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0]["role"], "user");
     assert_eq!(messages[0]["content"], "Xin chào Hana");
     assert_eq!(messages[1]["role"], "assistant");
+}
+
+async fn chat_done_json(response: Response) -> Value {
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("content-type").unwrap(),
+        "text/event-stream"
+    );
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let event = String::from_utf8(bytes.to_vec()).expect("chat event must be valid UTF-8");
+    let data = event
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("chat response must contain a done event payload");
+    serde_json::from_str(data).unwrap()
+}
+
+#[tokio::test]
+async fn chat_fallback_clarifies_missing_information_and_accepts_follow_up_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(temp.path()));
+    let created = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/conversations",
+            r#"{"title":"Kiểm tra hỏi lại"}"#,
+        ),
+    )
+    .await;
+    let id = json_body(created).await["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let messages_url = format!("/api/language/conversations/{id}/messages");
+
+    let first = send(
+        &app,
+        json_request("POST", &messages_url, r#"{"message":"Giải thích"}"#),
+    )
+    .await;
+    let first = chat_done_json(first).await;
+    assert_eq!(first["clarification_required"], true);
+    assert_eq!(first["reply_kind"], "clarification");
+    assert!(first["assistant_response"]
+        .as_str()
+        .unwrap()
+        .contains("chủ đề nào"));
+
+    // A concrete next turn is accepted after the clarification. With no SFT
+    // checkpoint, the fallback reports its limitation instead of inventing an answer.
+    let follow_up = send(
+        &app,
+        json_request(
+            "POST",
+            &messages_url,
+            r#"{"message":"Giải thích cách hoạt động của Transformer"}"#,
+        ),
+    )
+    .await;
+    let follow_up = chat_done_json(follow_up).await;
+    assert_eq!(follow_up["clarification_required"], false);
+    assert_eq!(follow_up["reply_kind"], "instruction_model_unavailable");
+
+    let ambiguous_follow_up = send(
+        &app,
+        json_request("POST", &messages_url, r#"{"message":"làm tiếp"}"#),
+    )
+    .await;
+    let ambiguous_follow_up = chat_done_json(ambiguous_follow_up).await;
+    assert_eq!(ambiguous_follow_up["clarification_required"], true);
+    assert_eq!(ambiguous_follow_up["reply_kind"], "clarification");
+
+    let detail = send(
+        &app,
+        get_request(&format!("/api/language/conversations/{id}")),
+    )
+    .await;
+    let messages = json_body(detail).await["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(messages.len(), 6);
+    assert_eq!(messages[0]["content"], "Giải thích");
+    assert_eq!(messages[1]["kind"], "clarification");
+    assert_eq!(
+        messages[2]["content"],
+        "Giải thích cách hoạt động của Transformer"
+    );
+    assert_eq!(messages[3]["kind"], "instruction_model_unavailable");
+    assert_eq!(messages[4]["content"], "làm tiếp");
+    assert_eq!(messages[5]["kind"], "clarification");
+}
+
+#[tokio::test]
+async fn chat_fallback_preserves_vietnamese_utf8_in_response_and_conversation_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(temp.path()));
+    let created = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/conversations",
+            r#"{"title":"Kiểm tra Unicode"}"#,
+        ),
+    )
+    .await;
+    let id = json_body(created).await["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let message = "Xin chào Hana — tôi cần trợ giúp về cấu trúc dữ liệu và giải thuật.";
+    let response = send(
+        &app,
+        json_request(
+            "POST",
+            &format!("/api/language/conversations/{id}/messages"),
+            &json!({"message": message}).to_string(),
+        ),
+    )
+    .await;
+    let response = chat_done_json(response).await;
+    assert_eq!(response["reply_kind"], "greeting");
+    let answer = response["assistant_response"].as_str().unwrap();
+    assert!(answer.contains("Chào bạn"));
+    assert!(answer.contains("trợ lý AI"));
+    assert!(!answer.contains('\u{fffd}'));
+    assert!(!answer.contains("Ã¡"));
+
+    let detail = send(
+        &app,
+        get_request(&format!("/api/language/conversations/{id}")),
+    )
+    .await;
+    let messages = json_body(detail).await["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(messages[0]["content"], message);
+    assert_eq!(messages[1]["content"], answer);
+    assert!(messages.iter().all(|item| {
+        item["content"]
+            .as_str()
+            .is_some_and(|content| !content.contains('\u{fffd}') && !content.contains("Ã¡"))
+    }));
+}
+
+#[tokio::test]
+async fn chat_fallback_recalls_explicit_user_fact_across_multiple_turns() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = build_router(demo_state(false).with_root(temp.path()));
+    let created = send(
+        &app,
+        json_request(
+            "POST",
+            "/api/language/conversations",
+            r#"{"title":"Ngữ cảnh nhiều lượt"}"#,
+        ),
+    )
+    .await;
+    let id = json_body(created).await["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let messages_url = format!("/api/language/conversations/{id}/messages");
+
+    let first = send(
+        &app,
+        json_request("POST", &messages_url, r#"{"message":"Tôi tên An."}"#),
+    )
+    .await;
+    let first = chat_done_json(first).await;
+    assert_eq!(first["reply_kind"], "instruction_model_unavailable");
+
+    let second = send(
+        &app,
+        json_request("POST", &messages_url, r#"{"message":"Tôi tên gì?"}"#),
+    )
+    .await;
+    let second = chat_done_json(second).await;
+    assert_eq!(second["reply_kind"], "contextual_memory");
+    assert_eq!(
+        second["assistant_response"],
+        "Bạn đã giới thiệu tên là An trong cuộc trò chuyện này."
+    );
+    assert_eq!(second["model_generated"], false);
+}
+
+#[tokio::test]
+async fn external_worker_recovers_stale_running_job_and_shuts_down_gracefully() {
+    let temp = tempfile::tempdir().unwrap();
+    let jobs_dir = temp.path().join("data/training/jobs");
+    fs::create_dir_all(&jobs_dir).unwrap();
+    let training_dir = temp.path().join("data/training");
+    fs::write(training_dir.join("worker.lock"), "stale-pid").unwrap();
+    fs::write(training_dir.join("worker.heartbeat"), "1").unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let stale_job_path = jobs_dir.join("stale-worker-job-001.json");
+    fs::write(
+        &stale_job_path,
+        serde_json::to_vec(&json!({
+            "request_id": "stale-worker-job-001",
+            "job_type": "instruction_sft_resume",
+            "status": "running",
+            "stage": "training",
+            "attempt_count": 1,
+            "updated_at": now,
+            "automatic_retry": false
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(stale_job_path.with_extension("heartbeat"), now.to_string()).unwrap();
+
+    let worker_state = demo_state(false).with_root(temp.path());
+    let worker_task = tokio::spawn(async move { hana_api::run_worker_service(worker_state).await });
+    let mut recovered = Value::Null;
+    for _ in 0..100 {
+        recovered = serde_json::from_slice(&fs::read(&stale_job_path).unwrap()).unwrap();
+        if recovered["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(recovered["status"], "failed");
+    assert_eq!(recovered["stage"], "worker_restart_recovery");
+    assert_eq!(recovered["automatic_retry"], false);
+    assert!(temp.path().join("data/training/worker.heartbeat").is_file());
+    let app = build_router(demo_state(false).with_root(temp.path()));
+    let status = send(&app, get_request("/api/training/status")).await;
+    assert_eq!(json_body(status).await["worker"]["online"], true);
+
+    fs::write(temp.path().join("data/training/shutdown.request"), "stop").unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), worker_task)
+        .await
+        .expect("worker should stop after the graceful shutdown request")
+        .expect("worker task should join");
+    result.expect("worker service should exit cleanly");
+    assert!(!temp.path().join("data/training/worker.lock").exists());
+    assert!(!temp.path().join("data/training/worker.heartbeat").exists());
+    let status = send(&app, get_request("/api/training/status")).await;
+    assert_eq!(json_body(status).await["worker"]["online"], false);
 }
 
 #[tokio::test]
@@ -2248,7 +2850,8 @@ async fn provenance_corpus_upload_validates_draft_2020_12_and_keeps_source_immut
 }
 
 #[tokio::test]
-async fn loopback_reviewer_can_record_a_local_decision_without_token_but_not_claim_verified_identity() {
+async fn loopback_reviewer_can_record_a_local_decision_without_token_but_not_claim_verified_identity(
+) {
     let temp = tempfile::tempdir().unwrap();
     let app = build_router(demo_state(false).with_root(temp.path()));
     let quote = "Ownership quản lý quyền sở hữu giá trị trong Rust.";
@@ -2273,7 +2876,11 @@ async fn loopback_reviewer_can_record_a_local_decision_without_token_but_not_cla
     let upload_response = send(&app, upload).await;
     let upload_status = upload_response.status();
     let created = json_body(upload_response).await;
-    assert_eq!(upload_status, StatusCode::OK, "local reviewer test corpus upload failed: {created}");
+    assert_eq!(
+        upload_status,
+        StatusCode::OK,
+        "local reviewer test corpus upload failed: {created}"
+    );
     let corpus_id = created["corpus_id"].as_str().unwrap();
 
     let mut request = json_request(
@@ -2281,19 +2888,26 @@ async fn loopback_reviewer_can_record_a_local_decision_without_token_but_not_cla
         &format!("/api/language/corpus/{corpus_id}/review"),
         &json!({"sample_id":"local-review-001","status":"approved","notes":"Local approval is not a verified production identity.","license_evidence_url":"https://creativecommons.org/licenses/by/4.0/","source_license_verified":true,"privacy_checked":true,"factuality_checked":true,"safety_checked":true}).to_string(),
     );
-    request
-        .extensions_mut()
-        .insert(ConnectInfo("127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap()));
+    request.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap(),
+    ));
     let response = send(&app, request).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let detail = json_body(
-        send(&app, get_request(&format!("/api/language/corpus/{corpus_id}"))).await,
+        send(
+            &app,
+            get_request(&format!("/api/language/corpus/{corpus_id}")),
+        )
+        .await,
     )
     .await;
     let review = &detail["records"][0]["review"];
     assert_eq!(review["status"], "approved");
-    assert!(review["reviewer"].as_str().unwrap().starts_with("local-session:"));
+    assert!(review["reviewer"]
+        .as_str()
+        .unwrap()
+        .starts_with("local-session:"));
     assert_eq!(review["identity_verified"], false);
     assert!(review["authenticated_reviewer_id"].is_null());
     assert_eq!(detail["review_events"].as_array().unwrap().len(), 1);
@@ -2309,8 +2923,14 @@ async fn loopback_reviewer_can_record_a_local_decision_without_token_but_not_cla
     .await;
     assert_eq!(export.status(), StatusCode::OK);
     let export_result = json_body(export).await;
-    assert_eq!(export_result["export"]["export_mode"], "local_development_unverified_reviewer");
-    assert_eq!(export_result["export"]["reviewer_identity_gate"], "disabled_for_local_training_only");
+    assert_eq!(
+        export_result["export"]["export_mode"],
+        "local_development_unverified_reviewer"
+    );
+    assert_eq!(
+        export_result["export"]["reviewer_identity_gate"],
+        "disabled_for_local_training_only"
+    );
 
     let mut remote_request = json_request(
         "POST",
@@ -2559,25 +3179,47 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
         &app,
         "/api/language/transformer/chat/train-from-export",
         &scratch_sft_body.to_string(),
-    ).await;
+    )
+    .await;
     let scratch_sft_status = scratch_sft.status();
     let scratch_sft = json_body(scratch_sft).await;
-    assert_eq!(scratch_sft_status, StatusCode::OK, "scratch SFT response: {scratch_sft}");
+    assert_eq!(
+        scratch_sft_status,
+        StatusCode::OK,
+        "scratch SFT response: {scratch_sft}"
+    );
     assert_eq!(scratch_sft["initialized_from_pretrained"], false);
     assert_eq!(scratch_sft["trained_from_scratch"], true);
     assert_eq!(scratch_sft["pretraining_skipped"], true);
-    assert_eq!(scratch_sft["training_provenance"]["pipeline"], "local_corpus_export_sft_from_scratch_v1");
-    assert_eq!(scratch_sft["test_evaluation"]["used_for_gradient_updates"], false);
+    assert_eq!(
+        scratch_sft["training_provenance"]["pipeline"],
+        "local_corpus_export_sft_from_scratch_v1"
+    );
+    assert_eq!(
+        scratch_sft["test_evaluation"]["used_for_gradient_updates"],
+        false
+    );
     assert!(PathBuf::from(scratch_sft["checkpoint"].as_str().unwrap()).is_file());
     let candidate_preview = send_transformer_training(
         &app,
-        &format!("/api/language/transformer/chat/candidates/{}/generate", scratch_sft["model_id"].as_str().unwrap()),
+        &format!(
+            "/api/language/transformer/chat/candidates/{}/generate",
+            scratch_sft["model_id"].as_str().unwrap()
+        ),
         &json!({"message":"Chào Hana","max_new_tokens":4,"temperature":0.7,"seed":7}).to_string(),
-    ).await;
+    )
+    .await;
     let candidate_preview_status = candidate_preview.status();
     let candidate_preview = json_body(candidate_preview).await;
-    assert_eq!(candidate_preview_status, StatusCode::OK, "candidate preview: {candidate_preview}");
-    assert_eq!(candidate_preview["generation_mode"], "local_candidate_preview");
+    assert_eq!(
+        candidate_preview_status,
+        StatusCode::OK,
+        "candidate preview: {candidate_preview}"
+    );
+    assert_eq!(
+        candidate_preview["generation_mode"],
+        "local_candidate_preview"
+    );
     assert_eq!(candidate_preview["chat_ready"], false);
     assert_eq!(candidate_preview["production_promoted"], false);
 
@@ -2600,7 +3242,10 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
     assert_eq!(candidate_connect["connected"], true);
     assert_eq!(candidate_connect["production_promoted"], false);
     assert_eq!(candidate_connect["pretraining_skipped"], true);
-    assert!(candidate_connect["quality_warning"].as_str().unwrap().contains("huấn luyện từ đầu"));
+    assert!(candidate_connect["quality_warning"]
+        .as_str()
+        .unwrap()
+        .contains("huấn luyện từ đầu"));
 
     let pretrain_body = json!({
         "export_id":export["export_id"],"auto":true,"epochs":1,"learning_rate":0.001,
@@ -2855,8 +3500,7 @@ async fn approved_corpus_export_trains_pretraining_then_sft_without_using_test_f
     assert_eq!(history.status(), StatusCode::OK);
     let history = json_body(history).await;
     assert!(history["runs"].as_array().unwrap().iter().any(|run| {
-        run["model_id"] == sft["model_id"]
-            && run["status"] == "candidate_pending_approval"
+        run["model_id"] == sft["model_id"] && run["status"] == "candidate_pending_approval"
     }));
 
     let language_status = send(&app, get_request("/api/language")).await;

@@ -1,0 +1,4 @@
+case_id,reviewer_id,reviewed_at_utc,decision,factuality_and_grounding_1_to_5,completeness_1_to_5,relevance_1_to_5,vietnamese_clarity_1_to_5,citation_fidelity_1_to_5,critical_error,notes,source_and_license_checked,gold_answer_checked,rubric_checked
+viqa-core-001,,,,,,,,,,,,,,
+viqa-core-002,,,,,,,,,,,,,,
+viqa-core-003,,,,,,,,,,,,,,

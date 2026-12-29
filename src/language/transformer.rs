@@ -18,6 +18,7 @@ const ADAM_BETA1: f64 = 0.9;
 const ADAM_BETA2: f64 = 0.999;
 const ADAM_EPSILON: f64 = 1e-8;
 const ADAM_WEIGHT_DECAY: f64 = 0.01;
+const MAX_CPU_TRAINING_WORKERS: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransformerConfig {
@@ -28,6 +29,16 @@ pub struct TransformerConfig {
     pub max_seq_len: usize,
     pub ff_hidden_size: usize,
     pub seed: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransformerMemoryEstimate {
+    pub parameter_count: usize,
+    pub cpu_parallel_workers: usize,
+    pub persistent_model_bytes: usize,
+    pub gradient_buffer_bytes: usize,
+    pub activation_cache_bytes: usize,
+    pub estimated_peak_training_bytes: usize,
 }
 
 fn default_transformer_layers() -> usize {
@@ -190,6 +201,84 @@ struct ForwardCache {
 }
 
 impl TransformerDecoderLanguageModel {
+    /// Estimate parameter and training memory before allocating model tensors.
+    /// The estimate includes f64 weights, both AdamW moments, gradient buffers,
+    /// and conservative per-worker forward/backward activation caches.
+    pub fn estimate_training_memory(
+        config: &TransformerConfig,
+        vocab_size: usize,
+        batch_size: usize,
+    ) -> Result<TransformerMemoryEstimate> {
+        if vocab_size < 4
+            || config.d_model == 0
+            || config.n_heads == 0
+            || config.n_layers == 0
+            || config.n_layers > 8
+            || config.d_model % config.n_heads != 0
+            || config.max_seq_len < 2
+            || config.ff_hidden_size == 0
+            || config.d_model > 256
+            || config.n_heads > 16
+            || config.max_seq_len > 512
+            || !(1..=1024).contains(&batch_size)
+        {
+            bail!("Cannot estimate memory for an invalid Transformer configuration or batch_size");
+        }
+
+        let d = config.d_model as u128;
+        let f = config.ff_hidden_size as u128;
+        let vocab = vocab_size as u128;
+        let sequence = config.max_seq_len as u128;
+        let layers = config.n_layers as u128;
+        let parameter_count =
+            2 * vocab * d + sequence * d + layers * (4 * d * d + 2 * d * f + 9 * d + f) + vocab;
+        let cpu_parallel_workers = Self::cpu_training_worker_count(batch_size) as u128;
+        let parameter_bytes = parameter_count * std::mem::size_of::<f64>() as u128;
+        let persistent_model_bytes = parameter_bytes * 3;
+        let gradient_vectors = if cpu_parallel_workers == 1 {
+            2
+        } else {
+            1 + 2 * cpu_parallel_workers
+        };
+        let gradient_buffer_bytes = parameter_bytes * gradient_vectors;
+        let activation_values_per_layer =
+            sequence * (16 * d + 2 * f) + sequence * sequence * config.n_heads as u128;
+        let activation_cache_per_worker =
+            layers * activation_values_per_layer * std::mem::size_of::<f64>() as u128
+                + vocab * std::mem::size_of::<f64>() as u128;
+        let activation_cache_bytes = activation_cache_per_worker * cpu_parallel_workers;
+        let estimated_peak_training_bytes =
+            persistent_model_bytes + gradient_buffer_bytes + activation_cache_bytes;
+        let to_usize = |value: u128, field: &str| {
+            usize::try_from(value)
+                .map_err(|_| anyhow::anyhow!("Transformer memory estimate overflow in {field}"))
+        };
+
+        Ok(TransformerMemoryEstimate {
+            parameter_count: to_usize(parameter_count, "parameter_count")?,
+            cpu_parallel_workers: cpu_parallel_workers as usize,
+            persistent_model_bytes: to_usize(persistent_model_bytes, "persistent_model_bytes")?,
+            gradient_buffer_bytes: to_usize(gradient_buffer_bytes, "gradient_buffer_bytes")?,
+            activation_cache_bytes: to_usize(activation_cache_bytes, "activation_cache_bytes")?,
+            estimated_peak_training_bytes: to_usize(
+                estimated_peak_training_bytes,
+                "estimated_peak_training_bytes",
+            )?,
+        })
+    }
+
+    /// Maximum number of CPU workers used to accumulate one mini-batch.
+    pub fn cpu_training_worker_count(batch_size: usize) -> usize {
+        if batch_size == 0 {
+            return 0;
+        }
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(MAX_CPU_TRAINING_WORKERS)
+            .min(batch_size)
+    }
+
     pub fn init(tokenizer: Tokenizer, config: TransformerConfig) -> Result<Self> {
         let vocab = tokenizer.vocab_size();
         if vocab < 4 {
@@ -295,6 +384,11 @@ impl TransformerDecoderLanguageModel {
 
     pub fn parameter_count(&self) -> usize {
         self.parameters.len()
+    }
+
+    /// Number of AdamW optimizer updates applied to this model.
+    pub fn optimizer_step_count(&self) -> usize {
+        self.optimizer_step
     }
 
     pub(crate) fn validate_optimizer_state(&mut self) -> Result<()> {
@@ -549,44 +643,22 @@ impl TransformerDecoderLanguageModel {
         Ok(-cache.probabilities[target_id].max(1e-12).ln())
     }
 
-    fn loss_and_gradient(&self, input_ids: &[usize], target_id: usize) -> Result<(f64, Vec<f64>)> {
-        if target_id >= self.tokenizer.vocab_size() {
-            bail!("Target token id is outside the vocabulary");
-        }
-        let cache = self.forward(input_ids)?;
-        let layout = self.layout();
+    /// Backpropagate per-position gradients through every decoder block and
+    /// return gradients with respect to the block-stack input (embeddings).
+    /// Shared by the single-target and sequence training paths.
+    fn backward_through_blocks(
+        &self,
+        cache: &ForwardCache,
+        layout: &ParameterLayout,
+        mut grad_states: Vec<Vec<f64>>,
+        gradients: &mut Vec<f64>,
+    ) -> Vec<Vec<f64>> {
         let d = self.config.d_model;
         let f = self.config.ff_hidden_size;
-        let vocab = self.tokenizer.vocab_size();
         let heads = self.config.n_heads;
         let head_dim = d / heads;
         let seq_len = cache.input_ids.len();
-        let mut gradients = vec![0.0; self.parameters.len()];
-        let loss = -cache.probabilities[target_id].max(1e-12).ln();
-
-        let mut grad_states = vec![vec![0.0; d]; seq_len];
-        let mut grad_logits = cache.probabilities.clone();
-        grad_logits[target_id] -= 1.0;
-        let last = seq_len - 1;
-        for input_dim in 0..d {
-            for token_id in 0..vocab {
-                let index = layout.language_head_weights.start + input_dim * vocab + token_id;
-                gradients[index] += cache.final_states[last][input_dim] * grad_logits[token_id];
-                grad_states[last][input_dim] += self.parameters[index] * grad_logits[token_id];
-            }
-        }
-        for token_id in 0..vocab {
-            gradients[layout.language_head_bias.start + token_id] += grad_logits[token_id];
-        }
-
-        for (block_index, (block, block_cache)) in layout
-            .blocks
-            .iter()
-            .zip(&cache.block_caches)
-            .enumerate()
-            .rev()
-        {
-            let _ = block_index;
+        for (block, block_cache) in layout.blocks.iter().zip(&cache.block_caches).rev() {
             let mut grad_input_states = vec![vec![0.0; d]; seq_len];
             let mut grad_attention_contexts = vec![vec![0.0; d]; seq_len];
 
@@ -596,7 +668,7 @@ impl TransformerDecoderLanguageModel {
                     &block_cache.norm2_xhat[position],
                     block_cache.norm2_inverse_std[position],
                     &self.parameters[block.norm2_gamma.start..block.norm2_gamma.start + d],
-                    &mut gradients,
+                    gradients,
                     block.norm2_gamma,
                     block.norm2_beta,
                 );
@@ -629,7 +701,7 @@ impl TransformerDecoderLanguageModel {
                     &block_cache.norm1_xhat[position],
                     block_cache.norm1_inverse_std[position],
                     &self.parameters[block.norm1_gamma.start..block.norm1_gamma.start + d],
-                    &mut gradients,
+                    gradients,
                     block.norm1_gamma,
                     block.norm1_beta,
                 );
@@ -711,6 +783,38 @@ impl TransformerDecoderLanguageModel {
             }
             grad_states = grad_input_states;
         }
+        grad_states
+    }
+
+    fn loss_and_gradient(&self, input_ids: &[usize], target_id: usize) -> Result<(f64, Vec<f64>)> {
+        if target_id >= self.tokenizer.vocab_size() {
+            bail!("Target token id is outside the vocabulary");
+        }
+        let cache = self.forward(input_ids)?;
+        let layout = self.layout();
+        let d = self.config.d_model;
+        let vocab = self.tokenizer.vocab_size();
+        let seq_len = cache.input_ids.len();
+        let mut gradients = vec![0.0; self.parameters.len()];
+        let loss = -cache.probabilities[target_id].max(1e-12).ln();
+
+        let mut grad_states = vec![vec![0.0; d]; seq_len];
+        let mut grad_logits = cache.probabilities.clone();
+        grad_logits[target_id] -= 1.0;
+        let last = seq_len - 1;
+        for input_dim in 0..d {
+            for token_id in 0..vocab {
+                let index = layout.language_head_weights.start + input_dim * vocab + token_id;
+                gradients[index] += cache.final_states[last][input_dim] * grad_logits[token_id];
+                grad_states[last][input_dim] += self.parameters[index] * grad_logits[token_id];
+            }
+        }
+        for token_id in 0..vocab {
+            gradients[layout.language_head_bias.start + token_id] += grad_logits[token_id];
+        }
+
+        let grad_states =
+            self.backward_through_blocks(&cache, &layout, grad_states, &mut gradients);
 
         for (position, &token_id) in cache.input_ids.iter().enumerate() {
             for dim in 0..d {
@@ -729,10 +833,78 @@ impl TransformerDecoderLanguageModel {
         target_id: usize,
         learning_rate: f64,
     ) -> Result<f64> {
+        self.train_batch(&[(input_ids, target_id)], learning_rate)
+    }
+
+    /// Accumulate the mean gradient for a mini-batch and apply AdamW once.
+    /// `trained_steps` counts examples for backwards-compatible reporting;
+    /// the optimizer's bias-correction clock advances once per batch.
+    pub fn train_batch(
+        &mut self,
+        examples: &[(&[usize], usize)],
+        learning_rate: f64,
+    ) -> Result<f64> {
         if !learning_rate.is_finite() || learning_rate <= 0.0 {
             bail!("learning_rate must be finite and > 0");
         }
-        let (loss, mut gradients) = self.loss_and_gradient(input_ids, target_id)?;
+        if examples.is_empty() || examples.len() > 1024 {
+            bail!("Transformer mini-batch size must be between 1 and 1024");
+        }
+        let worker_count = Self::cpu_training_worker_count(examples.len());
+        let (total_loss, mut gradients) = if worker_count == 1 {
+            let mut total_loss = 0.0;
+            let mut gradients = vec![0.0; self.parameters.len()];
+            for (input_ids, target_id) in examples {
+                let (loss, example_gradients) = self.loss_and_gradient(input_ids, *target_id)?;
+                total_loss += loss;
+                for (total, gradient) in gradients.iter_mut().zip(example_gradients) {
+                    *total += gradient;
+                }
+            }
+            (total_loss, gradients)
+        } else {
+            let model_ref: &TransformerDecoderLanguageModel = self;
+            let parameter_count = self.parameters.len();
+            std::thread::scope(|scope| -> Result<(f64, Vec<f64>)> {
+                let chunk_size = examples.len().div_ceil(worker_count);
+                let mut handles = Vec::with_capacity(worker_count);
+                for chunk in examples.chunks(chunk_size) {
+                    let model_ref = model_ref;
+                    handles.push(scope.spawn(move || -> Result<(f64, Vec<f64>)> {
+                        let mut local_loss = 0.0;
+                        let mut local_gradients = vec![0.0; parameter_count];
+                        for (input_ids, target_id) in chunk {
+                            let (loss, example_gradients) =
+                                model_ref.loss_and_gradient(input_ids, *target_id)?;
+                            local_loss += loss;
+                            for (total, gradient) in
+                                local_gradients.iter_mut().zip(example_gradients)
+                            {
+                                *total += gradient;
+                            }
+                        }
+                        Ok((local_loss, local_gradients))
+                    }));
+                }
+
+                let mut total_loss = 0.0;
+                let mut gradients = vec![0.0; parameter_count];
+                for handle in handles {
+                    let (worker_loss, worker_gradients) = handle.join().map_err(|_| {
+                        anyhow::anyhow!("Transformer CPU gradient worker panicked")
+                    })??;
+                    total_loss += worker_loss;
+                    for (total, gradient) in gradients.iter_mut().zip(worker_gradients) {
+                        *total += gradient;
+                    }
+                }
+                Ok((total_loss, gradients))
+            })?
+        };
+        let inverse_batch_size = 1.0 / examples.len() as f64;
+        gradients
+            .iter_mut()
+            .for_each(|gradient| *gradient *= inverse_batch_size);
         let norm = gradients
             .iter()
             .map(|value| value * value)
@@ -746,8 +918,206 @@ impl TransformerDecoderLanguageModel {
             gradients.iter_mut().for_each(|value| *value *= factor);
         }
         self.apply_adamw(&gradients, learning_rate);
-        self.trained_steps += 1;
-        Ok(loss)
+        self.trained_steps += examples.len();
+        Ok(total_loss * inverse_batch_size)
+    }
+
+    fn head_probabilities(
+        &self,
+        layout: &ParameterLayout,
+        state: &[f64],
+    ) -> Result<Vec<f64>> {
+        let logits = linear_forward(
+            &self.parameters,
+            layout.language_head_weights,
+            layout.language_head_bias,
+            state,
+            self.config.d_model,
+            self.tokenizer.vocab_size(),
+        );
+        softmax(&logits)
+    }
+
+    /// Sum of next-token cross-entropy over supervised target positions
+    /// `first_target_index..input_ids.len()` (target at index `i` is predicted
+    /// from position `i - 1`), plus the supervised target count. No updates.
+    pub fn supervised_sequence_loss(
+        &self,
+        input_ids: &[usize],
+        first_target_index: usize,
+    ) -> Result<(f64, usize)> {
+        let cache = self.forward(input_ids)?;
+        let layout = self.layout();
+        let first = first_target_index.max(1);
+        let mut total = 0.0;
+        let mut count = 0usize;
+        for target_index in first..input_ids.len() {
+            let probabilities =
+                self.head_probabilities(&layout, &cache.final_states[target_index - 1])?;
+            total -= probabilities[input_ids[target_index]].max(1e-12).ln();
+            count += 1;
+        }
+        Ok((total, count))
+    }
+
+    /// Mean supervised loss over a full sequence and its gradient, computed
+    /// with one forward/backward pass for every supervised position instead
+    /// of one pass per target token.
+    fn sequence_loss_and_gradient(
+        &self,
+        input_ids: &[usize],
+        first_target_index: usize,
+    ) -> Result<(f64, usize, Vec<f64>)> {
+        let cache = self.forward(input_ids)?;
+        let layout = self.layout();
+        let d = self.config.d_model;
+        let vocab = self.tokenizer.vocab_size();
+        let seq_len = input_ids.len();
+        let first = first_target_index.max(1);
+        let count = seq_len.saturating_sub(first);
+        let mut gradients = vec![0.0; self.parameters.len()];
+        if count == 0 {
+            return Ok((0.0, 0, gradients));
+        }
+        let scale = 1.0 / count as f64;
+        let mut grad_states = vec![vec![0.0; d]; seq_len];
+        let mut total_loss = 0.0;
+        for target_index in first..seq_len {
+            let position = target_index - 1;
+            let target_id = input_ids[target_index];
+            let probabilities =
+                self.head_probabilities(&layout, &cache.final_states[position])?;
+            total_loss -= probabilities[target_id].max(1e-12).ln();
+            let mut grad_logits = probabilities;
+            grad_logits[target_id] -= 1.0;
+            for input_dim in 0..d {
+                for token_id in 0..vocab {
+                    let index =
+                        layout.language_head_weights.start + input_dim * vocab + token_id;
+                    gradients[index] +=
+                        cache.final_states[position][input_dim] * grad_logits[token_id] * scale;
+                    grad_states[position][input_dim] +=
+                        self.parameters[index] * grad_logits[token_id] * scale;
+                }
+            }
+            for token_id in 0..vocab {
+                gradients[layout.language_head_bias.start + token_id] +=
+                    grad_logits[token_id] * scale;
+            }
+        }
+        let grad_states =
+            self.backward_through_blocks(&cache, &layout, grad_states, &mut gradients);
+        for (position, &token_id) in input_ids.iter().enumerate() {
+            for dim in 0..d {
+                gradients[layout.token_embeddings.start + token_id * d + dim] +=
+                    grad_states[position][dim];
+                gradients[layout.position_embeddings.start + position * d + dim] +=
+                    grad_states[position][dim];
+            }
+        }
+        Ok((total_loss * scale, count, gradients))
+    }
+
+    /// Accumulate gradients over full sequences (each
+    /// `(input_ids, first_target_index)` supervised from that target index
+    /// onward) and apply AdamW once. `trained_steps` advances by the number
+    /// of supervised target tokens, matching the per-token trainer's counts.
+    pub fn train_sequences_batch(
+        &mut self,
+        sequences: &[(Vec<usize>, usize)],
+        learning_rate: f64,
+    ) -> Result<(f64, usize)> {
+        if !learning_rate.is_finite() || learning_rate <= 0.0 {
+            bail!("learning_rate must be finite and > 0");
+        }
+        if sequences.is_empty() || sequences.len() > 1024 {
+            bail!("Transformer sequence batch size must be between 1 and 1024");
+        }
+        for (input_ids, first_target_index) in sequences {
+            if input_ids.is_empty() || input_ids.len() > self.config.max_seq_len {
+                bail!("Sequence length must be between 1 and max_seq_len");
+            }
+            if *first_target_index > input_ids.len() {
+                bail!("first_target_index must not exceed the sequence length");
+            }
+        }
+        let worker_count = Self::cpu_training_worker_count(sequences.len());
+        let (mut total_loss, total_count, mut gradients) =
+            if worker_count == 1 {
+                let mut loss = 0.0;
+                let mut count = 0usize;
+                let mut grad = vec![0.0; self.parameters.len()];
+                for (input_ids, first_target_index) in sequences {
+                    let (mean_loss, n, seq_grad) =
+                        self.sequence_loss_and_gradient(input_ids, *first_target_index)?;
+                    loss += mean_loss * n as f64;
+                    count += n;
+                    for (total, g) in grad.iter_mut().zip(seq_grad) {
+                        *total += g * n as f64;
+                    }
+                }
+                (loss, count, grad)
+            } else {
+                let model_ref: &TransformerDecoderLanguageModel = self;
+                let parameter_count = self.parameters.len();
+                std::thread::scope(|scope| -> Result<(f64, usize, Vec<f64>)> {
+                    let chunk_size = sequences.len().div_ceil(worker_count);
+                    let mut handles = Vec::with_capacity(worker_count);
+                    for chunk in sequences.chunks(chunk_size) {
+                        let model_ref = model_ref;
+                        handles.push(scope.spawn(move || -> Result<(f64, usize, Vec<f64>)> {
+                            let mut loss = 0.0;
+                            let mut count = 0usize;
+                            let mut grad = vec![0.0; parameter_count];
+                            for (input_ids, first_target_index) in chunk {
+                                let (mean_loss, n, seq_grad) =
+                                    model_ref.sequence_loss_and_gradient(
+                                        input_ids,
+                                        *first_target_index,
+                                    )?;
+                                loss += mean_loss * n as f64;
+                                count += n;
+                                for (total, g) in grad.iter_mut().zip(seq_grad) {
+                                    *total += g * n as f64;
+                                }
+                            }
+                            Ok((loss, count, grad))
+                        }));
+                    }
+                    let mut loss = 0.0;
+                    let mut count = 0usize;
+                    let mut grad = vec![0.0; parameter_count];
+                    for handle in handles {
+                        let (worker_loss, worker_count, worker_grad) =
+                            handle.join().map_err(|_| {
+                                anyhow::anyhow!("Transformer CPU gradient worker panicked")
+                            })??;
+                        loss += worker_loss;
+                        count += worker_count;
+                        for (total, g) in grad.iter_mut().zip(worker_grad) {
+                            *total += g;
+                        }
+                    }
+                    Ok((loss, count, grad))
+                })?
+            };
+        if total_count == 0 {
+            bail!("Sequence batch contains no supervised target tokens");
+        }
+        let inverse = 1.0 / total_count as f64;
+        gradients.iter_mut().for_each(|g| *g *= inverse);
+        total_loss *= inverse;
+        let norm = gradients.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !norm.is_finite() {
+            bail!("Transformer gradient norm is not finite");
+        }
+        if norm > GRADIENT_CLIP_NORM {
+            let factor = GRADIENT_CLIP_NORM / norm;
+            gradients.iter_mut().for_each(|v| *v *= factor);
+        }
+        self.apply_adamw(&gradients, learning_rate);
+        self.trained_steps += total_count;
+        Ok((total_loss, total_count))
     }
 
     fn apply_adamw(&mut self, gradients: &[f64], learning_rate: f64) {
@@ -1136,6 +1506,75 @@ mod tests {
     }
 
     #[test]
+    fn sequence_gradient_matches_finite_difference_across_supervised_positions() {
+        let model = tiny_model_with_layers(2);
+        let ids = model.tokenizer.encode("hana hoc ai");
+        let first_target = 2;
+        let (mean_loss, count, gradients) =
+            model.sequence_loss_and_gradient(&ids, first_target).unwrap();
+        assert_eq!(count, ids.len() - first_target);
+        assert!(count >= 2, "test needs multiple supervised positions");
+        let (sum, count2) = model.supervised_sequence_loss(&ids, first_target).unwrap();
+        assert_eq!(count2, count);
+        assert!((sum / count as f64 - mean_loss).abs() < 1e-12);
+        let mean_of = |m: &TransformerDecoderLanguageModel| {
+            let (s, c) = m.supervised_sequence_loss(&ids, first_target).unwrap();
+            s / c as f64
+        };
+        let layout = model.parameter_layout_for_test();
+        let vocab = model.tokenizer.vocab_size();
+        let first_block = &layout.blocks[0];
+        let last_block = &layout.blocks[layout.blocks.len() - 1];
+        let indices = [
+            layout.token_embeddings.start + ids[0] * model.config.d_model,
+            layout.position_embeddings.start + model.config.d_model,
+            first_block.query_weights.start + 3,
+            first_block.ff1_weights.start + 5,
+            last_block.ff2_weights.start + 2,
+            last_block.norm2_gamma.start + 1,
+            layout.language_head_weights.start + ids[first_target],
+            layout.language_head_weights.start
+                + model.config.d_model * vocab
+                + ids[ids.len() - 1],
+            layout.language_head_bias.start + ids[first_target],
+        ];
+        let epsilon = 1e-5;
+        for index in indices {
+            let mut plus = model.clone();
+            plus.parameters[index] += epsilon;
+            let mut minus = model.clone();
+            minus.parameters[index] -= epsilon;
+            let numerical = (mean_of(&plus) - mean_of(&minus)) / (2.0 * epsilon);
+            assert!(
+                (numerical - gradients[index]).abs() < 1e-5,
+                "sequence finite difference mismatch at {index}: numeric={numerical}, analytic={}",
+                gradients[index]
+            );
+        }
+    }
+
+    #[test]
+    fn sequence_batch_training_reduces_supervised_loss() {
+        let mut model = tiny_model();
+        let ids = model.tokenizer.encode("hana hoc ai");
+        let before = {
+            let (sum, count) = model.supervised_sequence_loss(&ids, 1).unwrap();
+            sum / count as f64
+        };
+        for _ in 0..40 {
+            model
+                .train_sequences_batch(&[(ids.clone(), 1)], 0.01)
+                .unwrap();
+        }
+        let after = {
+            let (sum, count) = model.supervised_sequence_loss(&ids, 1).unwrap();
+            sum / count as f64
+        };
+        assert!(after < before, "sequence loss should decrease: {before} -> {after}");
+        assert_eq!(model.optimizer_step_count(), 40);
+    }
+
+    #[test]
     fn stacked_decoder_backprop_matches_finite_difference_in_first_and_last_blocks() {
         let model = tiny_model_with_layers(2);
         let ids = model.tokenizer.encode("hana hoc ai");
@@ -1231,6 +1670,57 @@ mod tests {
         );
         assert_eq!(model.trained_steps, examples.len() * 120);
         assert!(model.first_moment.iter().any(|value| value.abs() > 0.0));
+    }
+
+    #[test]
+    fn mini_batch_averages_gradients_and_advances_adam_once_per_batch() {
+        let mut single = tiny_model();
+        let mut batched = single.clone();
+        let ids = single.tokenizer.encode("hana hoc ai");
+        let input = &ids[..ids.len() - 1];
+        let target = ids[ids.len() - 1];
+
+        single.train_example(input, target, 0.004).unwrap();
+        batched
+            .train_batch(&[(input, target), (input, target)], 0.004)
+            .unwrap();
+
+        assert_eq!(single.parameters, batched.parameters);
+        assert_eq!(single.first_moment, batched.first_moment);
+        assert_eq!(single.second_moment, batched.second_moment);
+        assert_eq!(single.optimizer_step, 1);
+        assert_eq!(batched.optimizer_step, 1);
+        assert_eq!(single.trained_steps, 1);
+        assert_eq!(batched.trained_steps, 2);
+    }
+
+    #[test]
+    fn mini_batch_rejects_empty_batches() {
+        let mut model = tiny_model();
+        let error = model.train_batch(&[], 0.001).unwrap_err();
+        assert!(error.to_string().contains("mini-batch size"));
+    }
+
+    #[test]
+    fn memory_estimator_matches_parameter_layout_and_scales_with_batch_workers() {
+        let config = TransformerConfig {
+            d_model: 32,
+            n_heads: 4,
+            n_layers: 1,
+            max_seq_len: 32,
+            ff_hidden_size: 64,
+            seed: 42,
+        };
+        let single =
+            TransformerDecoderLanguageModel::estimate_training_memory(&config, 256, 1).unwrap();
+        let batched =
+            TransformerDecoderLanguageModel::estimate_training_memory(&config, 256, 4).unwrap();
+        assert_eq!(single.parameter_count, 26_208);
+        assert_eq!(batched.parameter_count, 26_208);
+        assert_eq!(single.cpu_parallel_workers, 1);
+        assert_eq!(batched.cpu_parallel_workers, 4);
+        assert!(batched.gradient_buffer_bytes > single.gradient_buffer_bytes);
+        assert!(batched.estimated_peak_training_bytes > batched.persistent_model_bytes);
     }
 
     #[test]

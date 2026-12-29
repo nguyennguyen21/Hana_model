@@ -1,0 +1,26 @@
+{
+    "audit_id":  "gpu_toolchain_audit_20261229",
+    "generated_at_utc":  "2026-12-29T03:19:40.5177915Z",
+    "nvidia_smi_found":  true,
+    "nvidia_smi_gpu_summary":  "NVIDIA GeForce RTX 4050 Laptop GPU, 616.92, 6141 MiB",
+    "cuda_driver_api_dll_found":  true,
+    "nvcc_found":  false,
+    "nvcc_path":  null,
+    "cuda_path":  null,
+    "cuda_installation_directories":  [
+
+                                      ],
+    "cuda_runtime_dlls_in_system32":  [
+
+                                      ],
+    "visual_cpp_compiler_found_in_current_path":  false,
+    "visual_studio_vswhere_found":  false,
+    "visual_studio_installations":  null,
+    "rustc_found":  true,
+    "rustup_found":  false,
+    "rust_target_host":  "x86_64-pc-windows-gnu",
+    "cuda_toolchain_ready":  false,
+    "training_gpu_compute_verified":  false,
+    "conclusion":  "NVIDIA driver visibility alone does not prove CUDA toolkit or GPU training availability. Run a real device tensor and training smoke test after installing the toolchain.",
+    "note":  "Read-only environment probe; does not install packages, modify PATH, or run model training."
+}

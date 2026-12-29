@@ -3,11 +3,74 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::language::{
     NeuralBigramLanguageModel, Tokenizer, TransformerConfig, TransformerDecoderLanguageModel,
 };
+
+static CHECKPOINT_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn sha256_documents<'a>(documents: impl IntoIterator<Item = &'a str>) -> String {
+    let mut hasher = Sha256::new();
+    for document in documents {
+        let bytes = document.as_bytes();
+        hasher.update((bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Persist a complete checkpoint before replacing the destination. A crash or
+/// interrupted write must not truncate a previously valid checkpoint.
+fn save_json_atomically<T: Serialize>(value: &T, path: &Path) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("Checkpoint path must include a file name"))?
+        .to_string_lossy();
+
+    for _ in 0..32 {
+        let sequence = CHECKPOINT_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary_path = path.with_file_name(format!(
+            ".{file_name}.{}.{}.tmp",
+            std::process::id(),
+            sequence
+        ));
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+
+        let write_result = file.write_all(&bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temporary_path);
+            return Err(error.into());
+        }
+        if let Err(error) = std::fs::rename(&temporary_path, path) {
+            let _ = std::fs::remove_file(&temporary_path);
+            return Err(error.into());
+        }
+        return Ok(());
+    }
+
+    bail!("Could not allocate a unique temporary checkpoint file")
+}
 
 /// Hold out complete documents so validation examples are never used for updates.
 pub const DEFAULT_VALIDATION_FRACTION: f64 = 0.2;
@@ -70,13 +133,7 @@ pub struct LanguageCheckpoint {
 
 impl LanguageCheckpoint {
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(path, serde_json::to_vec_pretty(self)?)?;
-        Ok(())
+        save_json_atomically(self, path)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -200,10 +257,16 @@ pub struct TransformerTrainConfig {
     pub max_seq_len: usize,
     pub ff_hidden_size: usize,
     pub max_vocab: usize,
+    #[serde(default = "default_transformer_batch_size")]
+    pub batch_size: usize,
     pub seed: u64,
 }
 
 fn default_transformer_layers() -> usize {
+    1
+}
+
+fn default_transformer_batch_size() -> usize {
     1
 }
 
@@ -218,6 +281,7 @@ impl Default for TransformerTrainConfig {
             max_seq_len: 64,
             ff_hidden_size: 128,
             max_vocab: 4000,
+            batch_size: default_transformer_batch_size(),
             seed: 42,
         }
     }
@@ -252,6 +316,24 @@ pub struct TransformerTrainReport {
     pub validation_examples: usize,
     pub validation_fraction: f64,
     pub trained_steps: usize,
+    #[serde(default)]
+    pub training_data_sha256: String,
+    #[serde(default)]
+    pub validation_data_sha256: String,
+    #[serde(default = "default_transformer_batch_size")]
+    pub batch_size: usize,
+    #[serde(default)]
+    pub cpu_parallel_workers: usize,
+    #[serde(default)]
+    pub optimizer_updates: usize,
+    #[serde(default)]
+    pub estimated_persistent_model_bytes: usize,
+    #[serde(default)]
+    pub estimated_gradient_buffer_bytes: usize,
+    #[serde(default)]
+    pub estimated_activation_cache_bytes: usize,
+    #[serde(default)]
+    pub estimated_peak_training_bytes: usize,
     pub history: Vec<TransformerEpochMetrics>,
 }
 
@@ -272,13 +354,7 @@ pub struct TransformerCheckpoint {
 
 impl TransformerCheckpoint {
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(path, serde_json::to_vec_pretty(self)?)?;
-        Ok(())
+        save_json_atomically(self, path)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -293,6 +369,27 @@ impl TransformerCheckpoint {
 struct TransformerExample {
     context: Vec<usize>,
     target: usize,
+}
+
+fn train_transformer_examples_in_batches(
+    model: &mut TransformerDecoderLanguageModel,
+    examples: &[TransformerExample],
+    batch_size: usize,
+    learning_rate: f64,
+) -> Result<usize> {
+    if !(1..=1024).contains(&batch_size) {
+        bail!("Transformer batch_size must be between 1 and 1024");
+    }
+    let mut updates = 0;
+    for chunk in examples.chunks(batch_size) {
+        let batch: Vec<(&[usize], usize)> = chunk
+            .iter()
+            .map(|example| (example.context.as_slice(), example.target))
+            .collect();
+        model.train_batch(&batch, learning_rate)?;
+        updates += 1;
+    }
+    Ok(updates)
 }
 
 pub fn train_transformer_language_model(
@@ -312,8 +409,9 @@ pub fn train_transformer_language_model(
         || config.epochs > 500
         || config.max_vocab < 8
         || !(1..=8).contains(&config.n_layers)
+        || !(1..=1024).contains(&config.batch_size)
     {
-        bail!("epochs must be 1..500, max_vocab must be >= 8 and n_layers must be 1..8");
+        bail!("epochs must be 1..500, max_vocab >= 8, n_layers 1..8 and batch_size 1..1024");
     }
     if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
         bail!("learning_rate must be finite and > 0");
@@ -363,8 +461,9 @@ pub fn train_transformer_language_model_with_split(
         || config.epochs > 500
         || config.max_vocab < 8
         || !(1..=8).contains(&config.n_layers)
+        || !(1..=1024).contains(&config.batch_size)
     {
-        bail!("epochs must be 1..500, max_vocab must be >= 8 and n_layers must be 1..8");
+        bail!("epochs must be 1..500, max_vocab >= 8, n_layers 1..8 and batch_size 1..1024");
     }
     if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
         bail!("learning_rate must be finite and > 0");
@@ -398,11 +497,15 @@ pub fn train_transformer_language_model_with_split(
     }
     let mut rng = StdRng::seed_from_u64(config.seed.wrapping_add(1));
     let mut history = Vec::with_capacity(config.epochs);
+    let mut optimizer_updates = 0;
     for epoch in 1..=config.epochs {
         training_examples.shuffle(&mut rng);
-        for example in &training_examples {
-            model.train_example(&example.context, example.target, config.learning_rate)?;
-        }
+        optimizer_updates += train_transformer_examples_in_batches(
+            &mut model,
+            &training_examples,
+            config.batch_size,
+            config.learning_rate,
+        )?;
         let train_loss = mean_transformer_loss(&model, &training_examples)?;
         let validation_loss = mean_transformer_loss(&model, &validation_examples)?;
         history.push(TransformerEpochMetrics {
@@ -413,6 +516,11 @@ pub fn train_transformer_language_model_with_split(
             validation_perplexity: validation_loss.exp(),
         });
     }
+    let memory_estimate = TransformerDecoderLanguageModel::estimate_training_memory(
+        &model.config,
+        model.tokenizer.vocab_size(),
+        config.batch_size,
+    )?;
     let report = TransformerTrainReport {
         model_type: "hana_transformer_decoder".to_string(),
         architecture: format!(
@@ -433,9 +541,190 @@ pub fn train_transformer_language_model_with_split(
         validation_fraction: validation_texts.len() as f64
             / (training_texts.len() + validation_texts.len()) as f64,
         trained_steps: model.trained_steps,
+        training_data_sha256: sha256_documents(training_texts.iter().copied()),
+        validation_data_sha256: sha256_documents(validation_texts.iter().copied()),
+        batch_size: config.batch_size,
+        cpu_parallel_workers: TransformerDecoderLanguageModel::cpu_training_worker_count(
+            config.batch_size,
+        ),
+        optimizer_updates,
+        estimated_persistent_model_bytes: memory_estimate.persistent_model_bytes,
+        estimated_gradient_buffer_bytes: memory_estimate.gradient_buffer_bytes,
+        estimated_activation_cache_bytes: memory_estimate.activation_cache_bytes,
+        estimated_peak_training_bytes: memory_estimate.estimated_peak_training_bytes,
         history,
     };
     Ok((model, report))
+}
+
+/// Resume a next-token Transformer checkpoint on the exact same persisted
+/// train/validation split. Model weights, AdamW moments and optimizer clock are
+/// preserved. Epoch shuffles are deterministically replayed from the original
+/// seed so a checkpoint saved at an epoch boundary can continue the same
+/// training sequence with the same binary and rand implementation.
+pub fn resume_transformer_language_model_with_split(
+    checkpoint: &TransformerCheckpoint,
+    training_documents: &[String],
+    validation_documents: &[String],
+    additional_epochs: usize,
+    learning_rate: f64,
+    batch_size: usize,
+) -> Result<TransformerCheckpoint> {
+    if checkpoint.report.task_type != "next_token_language_modeling" {
+        bail!("Only a next-token pretraining checkpoint can be resumed by this function");
+    }
+    if checkpoint.report.history.is_empty()
+        || checkpoint.config.epochs != checkpoint.report.history.len()
+        || checkpoint
+            .report
+            .history
+            .iter()
+            .enumerate()
+            .any(|(index, metric)| metric.epoch != index + 1)
+    {
+        bail!("Checkpoint does not contain a complete contiguous epoch history");
+    }
+    if checkpoint.model.trained_steps > 0 && checkpoint.model.optimizer_step_count() == 0 {
+        bail!("Checkpoint is missing the AdamW optimizer clock and cannot be resumed safely");
+    }
+    if checkpoint.config.d_model != checkpoint.model.config.d_model
+        || checkpoint.config.n_heads != checkpoint.model.config.n_heads
+        || checkpoint.config.n_layers != checkpoint.model.config.n_layers
+        || checkpoint.config.max_seq_len != checkpoint.model.config.max_seq_len
+        || checkpoint.config.ff_hidden_size != checkpoint.model.config.ff_hidden_size
+        || checkpoint.config.seed != checkpoint.model.config.seed
+    {
+        bail!("Checkpoint training configuration does not match its saved Transformer model");
+    }
+    if additional_epochs == 0 || additional_epochs > 500 {
+        bail!("additional_epochs must be between 1 and 500");
+    }
+    if !learning_rate.is_finite() || learning_rate <= 0.0 {
+        bail!("learning_rate must be finite and > 0");
+    }
+    if !(1..=1024).contains(&batch_size) {
+        bail!("batch_size must be between 1 and 1024");
+    }
+
+    let training_texts: Vec<&str> = training_documents
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect();
+    let validation_texts: Vec<&str> = validation_documents
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect();
+    if training_texts.is_empty() || validation_texts.is_empty() {
+        bail!("Resume requires the original non-empty train and validation documents");
+    }
+    if checkpoint.report.training_data_sha256.is_empty()
+        || checkpoint.report.validation_data_sha256.is_empty()
+    {
+        bail!("Checkpoint has no train/validation data fingerprints; safe resume cannot verify the original split");
+    }
+    if sha256_documents(training_texts.iter().copied()) != checkpoint.report.training_data_sha256
+        || sha256_documents(validation_texts.iter().copied())
+            != checkpoint.report.validation_data_sha256
+    {
+        bail!("Resume documents do not match the original train/validation split fingerprints");
+    }
+
+    let mut model = checkpoint.model.clone();
+    model.validate_checkpoint_state()?;
+    let mut training_examples =
+        make_transformer_examples(&model.tokenizer, &training_texts, model.config.max_seq_len);
+    let validation_examples = make_transformer_examples(
+        &model.tokenizer,
+        &validation_texts,
+        model.config.max_seq_len,
+    );
+    if training_examples.is_empty() || validation_examples.is_empty() {
+        bail!("Resume split must produce train and validation next-token examples");
+    }
+    let total_steps = training_examples
+        .len()
+        .checked_mul(additional_epochs)
+        .ok_or_else(|| anyhow::anyhow!("Resume training step count overflow"))?;
+    if total_steps > 5_000_000 {
+        bail!("Resume job exceeds the 5,000,000 training-step safety limit");
+    }
+
+    let completed_epochs = checkpoint.report.history.len();
+    let total_epochs = completed_epochs
+        .checked_add(additional_epochs)
+        .ok_or_else(|| anyhow::anyhow!("Total epoch count overflow"))?;
+    if total_epochs > 500 {
+        bail!("Resumed Transformer job would exceed the 500 epoch safety limit");
+    }
+
+    let mut rng = StdRng::seed_from_u64(checkpoint.config.seed.wrapping_add(1));
+    for _ in 0..completed_epochs {
+        training_examples.shuffle(&mut rng);
+    }
+
+    let mut report = checkpoint.report.clone();
+    let initial_optimizer_updates = model.optimizer_step_count();
+    for epoch in completed_epochs + 1..=total_epochs {
+        training_examples.shuffle(&mut rng);
+        train_transformer_examples_in_batches(
+            &mut model,
+            &training_examples,
+            batch_size,
+            learning_rate,
+        )?;
+        let train_loss = mean_transformer_loss(&model, &training_examples)?;
+        let validation_loss = mean_transformer_loss(&model, &validation_examples)?;
+        report.history.push(TransformerEpochMetrics {
+            epoch,
+            train_loss,
+            train_perplexity: train_loss.exp(),
+            validation_loss,
+            validation_perplexity: validation_loss.exp(),
+        });
+    }
+
+    let memory_estimate = TransformerDecoderLanguageModel::estimate_training_memory(
+        &model.config,
+        model.tokenizer.vocab_size(),
+        batch_size,
+    )?;
+    let mut config = checkpoint.config.clone();
+    config.epochs = total_epochs;
+    config.learning_rate = learning_rate;
+    config.batch_size = batch_size;
+
+    report.vocabulary_size = model.tokenizer.vocab_size();
+    report.parameter_count = model.parameter_count();
+    report.training_examples = training_examples.len();
+    report.validation_documents = validation_texts.len();
+    report.validation_examples = validation_examples.len();
+    report.validation_fraction =
+        validation_texts.len() as f64 / (training_texts.len() + validation_texts.len()) as f64;
+    report.trained_steps = model.trained_steps;
+    report.batch_size = batch_size;
+    report.cpu_parallel_workers =
+        TransformerDecoderLanguageModel::cpu_training_worker_count(batch_size);
+    report.optimizer_updates = model.optimizer_step_count();
+    report.estimated_persistent_model_bytes = memory_estimate.persistent_model_bytes;
+    report.estimated_gradient_buffer_bytes = memory_estimate.gradient_buffer_bytes;
+    report.estimated_activation_cache_bytes = memory_estimate.activation_cache_bytes;
+    report.estimated_peak_training_bytes = memory_estimate.estimated_peak_training_bytes;
+
+    // Keep the local count visible in diagnostics while the report stores the
+    // cumulative optimizer clock from the checkpointed model.
+    debug_assert!(
+        model.optimizer_step_count() > initial_optimizer_updates,
+        "resume should apply at least one optimizer update"
+    );
+    Ok(TransformerCheckpoint {
+        model,
+        config,
+        report,
+    })
 }
 
 /// Evaluate next-token loss on a completely held-out document partition.
@@ -474,6 +763,19 @@ pub struct InstructionRecord {
 
 /// Read JSONL records without silently accepting malformed or empty examples.
 pub fn read_instruction_jsonl(path: &Path) -> Result<Vec<InstructionRecord>> {
+    read_instruction_jsonl_with_min_records(path, 2)
+}
+
+/// Read one persisted SFT partition. A validation partition may legitimately
+/// contain a single record even though a combined dataset needs at least two.
+pub fn read_instruction_jsonl_partition(path: &Path) -> Result<Vec<InstructionRecord>> {
+    read_instruction_jsonl_with_min_records(path, 1)
+}
+
+fn read_instruction_jsonl_with_min_records(
+    path: &Path,
+    minimum_records: usize,
+) -> Result<Vec<InstructionRecord>> {
     let contents = std::fs::read_to_string(path)?;
     let mut records = Vec::new();
     for (line_index, raw_line) in contents.lines().enumerate() {
@@ -516,10 +818,8 @@ pub fn read_instruction_jsonl(path: &Path) -> Result<Vec<InstructionRecord>> {
         }
         records.push(record);
     }
-    if records.len() < 2 {
-        bail!(
-            "Instruction JSONL must contain at least two valid records for train/validation split"
-        );
+    if records.len() < minimum_records {
+        bail!("Instruction JSONL must contain at least {minimum_records} valid record(s)");
     }
     Ok(records)
 }
@@ -588,9 +888,10 @@ pub fn train_transformer_instruction_model_with_split(
         || config.epochs > 500
         || config.max_vocab < Tokenizer::minimum_bpe_vocab_size()
         || !(1..=8).contains(&config.n_layers)
+        || !(1..=1024).contains(&config.batch_size)
     {
         bail!(
-            "epochs must be 1..500, max_vocab must be >= {} and n_layers must be 1..8",
+            "epochs must be 1..500, max_vocab must be >= {}, n_layers 1..8 and batch_size 1..1024",
             Tokenizer::minimum_bpe_vocab_size()
         );
     }
@@ -630,30 +931,35 @@ pub fn train_transformer_instruction_model_with_split(
         seed: config.seed,
     };
     let mut model = TransformerDecoderLanguageModel::init(tokenizer, transformer_config)?;
-    let training_examples =
-        make_instruction_examples(&model.tokenizer, &training_records, config.max_seq_len);
-    let validation_examples =
-        make_instruction_examples(&model.tokenizer, &validation_records, config.max_seq_len);
-    if training_examples.is_empty() || validation_examples.is_empty() {
+    let training_sequences =
+        make_instruction_sequences(&model.tokenizer, &training_records, config.max_seq_len);
+    let validation_sequences =
+        make_instruction_sequences(&model.tokenizer, &validation_records, config.max_seq_len);
+    let training_targets = supervised_target_count(&training_sequences);
+    let validation_targets = supervised_target_count(&validation_sequences);
+    if training_sequences.is_empty() || validation_sequences.is_empty() {
         bail!("Each train/validation record must produce at least one assistant response token");
     }
-    let total_steps = training_examples
-        .len()
+    let total_steps = training_targets
         .checked_mul(config.epochs)
         .ok_or_else(|| anyhow::anyhow!("Instruction training step count overflow"))?;
     if total_steps > 5_000_000 {
         bail!("Instruction job exceeds the 5,000,000 training-step safety limit");
     }
-    let mut examples = training_examples.clone();
+    let mut examples = training_sequences.clone();
     let mut rng = StdRng::seed_from_u64(config.seed.wrapping_add(1));
     let mut history = Vec::with_capacity(config.epochs);
+    let mut optimizer_updates = 0;
     for epoch in 1..=config.epochs {
         examples.shuffle(&mut rng);
-        for example in &examples {
-            model.train_example(&example.context, example.target, config.learning_rate)?;
-        }
-        let train_loss = mean_transformer_loss(&model, &training_examples)?;
-        let validation_loss = mean_transformer_loss(&model, &validation_examples)?;
+        optimizer_updates += train_transformer_sequences_in_batches(
+            &mut model,
+            &examples,
+            config.batch_size,
+            config.learning_rate,
+        )?;
+        let train_loss = mean_sequence_loss(&model, &training_sequences)?;
+        let validation_loss = mean_sequence_loss(&model, &validation_sequences)?;
         history.push(TransformerEpochMetrics {
             epoch,
             train_loss,
@@ -662,6 +968,11 @@ pub fn train_transformer_instruction_model_with_split(
             validation_perplexity: validation_loss.exp(),
         });
     }
+    let memory_estimate = TransformerDecoderLanguageModel::estimate_training_memory(
+        &model.config,
+        model.tokenizer.vocab_size(),
+        config.batch_size,
+    )?;
     let report = TransformerTrainReport {
         model_type: "hana_transformer_decoder".to_string(),
         architecture: format!(
@@ -676,14 +987,216 @@ pub fn train_transformer_instruction_model_with_split(
         n_heads: config.n_heads,
         n_layers: config.n_layers,
         max_seq_len: config.max_seq_len,
-        training_examples: training_examples.len(),
+        training_examples: training_targets,
         validation_documents: validation_records.len(),
-        validation_examples: validation_examples.len(),
+        validation_examples: validation_targets,
         validation_fraction: validation_records.len() as f64 / records.len() as f64,
         trained_steps: model.trained_steps,
+        training_data_sha256: sha256_documents(
+            training_records
+                .iter()
+                .map(|record| format!("{} {}", instruction_prompt(record), record.response.trim()))
+                .collect::<Vec<_>>()
+                .iter()
+                .map(String::as_str),
+        ),
+        validation_data_sha256: sha256_documents(
+            validation_records
+                .iter()
+                .map(|record| format!("{} {}", instruction_prompt(record), record.response.trim()))
+                .collect::<Vec<_>>()
+                .iter()
+                .map(String::as_str),
+        ),
+        batch_size: config.batch_size,
+        cpu_parallel_workers: TransformerDecoderLanguageModel::cpu_training_worker_count(
+            config.batch_size,
+        ),
+        optimizer_updates,
+        estimated_persistent_model_bytes: memory_estimate.persistent_model_bytes,
+        estimated_gradient_buffer_bytes: memory_estimate.gradient_buffer_bytes,
+        estimated_activation_cache_bytes: memory_estimate.activation_cache_bytes,
+        estimated_peak_training_bytes: memory_estimate.estimated_peak_training_bytes,
         history,
     };
     Ok((model, report))
+}
+
+/// Resume a from-scratch assistant-only SFT checkpoint on the exact same
+/// ordered train/validation records. This intentionally excludes SFT runs
+/// layered on a pretrained checkpoint until their step accounting has a
+/// separate, explicit contract.
+pub fn resume_transformer_instruction_model_with_split(
+    checkpoint: &TransformerCheckpoint,
+    records: &[InstructionRecord],
+    training_indices: &[usize],
+    validation_indices: &[usize],
+    additional_epochs: usize,
+    learning_rate: f64,
+    batch_size: usize,
+) -> Result<TransformerCheckpoint> {
+    if checkpoint.report.task_type != "assistant_only_instruction_finetuning" {
+        bail!("Only a from-scratch assistant-only SFT checkpoint can be resumed by this function");
+    }
+    if checkpoint.report.history.is_empty()
+        || checkpoint.config.epochs != checkpoint.report.history.len()
+        || checkpoint
+            .report
+            .history
+            .iter()
+            .enumerate()
+            .any(|(index, metric)| metric.epoch != index + 1)
+    {
+        bail!("SFT checkpoint does not contain a complete contiguous epoch history");
+    }
+    if checkpoint.model.trained_steps > 0 && checkpoint.model.optimizer_step_count() == 0 {
+        bail!("SFT checkpoint is missing the AdamW optimizer clock and cannot be resumed safely");
+    }
+    if additional_epochs == 0 || additional_epochs > 500 {
+        bail!("additional_epochs must be between 1 and 500");
+    }
+    if !learning_rate.is_finite() || learning_rate <= 0.0 {
+        bail!("learning_rate must be finite and > 0");
+    }
+    if !(1..=1024).contains(&batch_size) {
+        bail!("batch_size must be between 1 and 1024");
+    }
+    if records.len() < 2
+        || records
+            .iter()
+            .any(|record| record.instruction.trim().is_empty() || record.response.trim().is_empty())
+    {
+        bail!("Resume requires at least two non-empty instruction/response records");
+    }
+    if training_indices.is_empty() || validation_indices.is_empty() {
+        bail!("SFT resume requires non-empty train and validation partitions");
+    }
+    let mut selected = std::collections::HashSet::new();
+    for &index in training_indices.iter().chain(validation_indices.iter()) {
+        if index >= records.len() || !selected.insert(index) {
+            bail!("SFT resume split contains an invalid or repeated record index");
+        }
+    }
+    if selected.len() != records.len() {
+        bail!("SFT resume split must cover every record exactly once");
+    }
+    if checkpoint.config.d_model != checkpoint.model.config.d_model
+        || checkpoint.config.n_heads != checkpoint.model.config.n_heads
+        || checkpoint.config.n_layers != checkpoint.model.config.n_layers
+        || checkpoint.config.max_seq_len != checkpoint.model.config.max_seq_len
+        || checkpoint.config.ff_hidden_size != checkpoint.model.config.ff_hidden_size
+        || checkpoint.config.seed != checkpoint.model.config.seed
+    {
+        bail!("SFT checkpoint configuration does not match its saved Transformer model");
+    }
+
+    let training_records: Vec<&InstructionRecord> = training_indices
+        .iter()
+        .map(|&index| &records[index])
+        .collect();
+    let validation_records: Vec<&InstructionRecord> = validation_indices
+        .iter()
+        .map(|&index| &records[index])
+        .collect();
+    let training_texts: Vec<String> = training_records
+        .iter()
+        .map(|record| format!("{} {}", instruction_prompt(record), record.response.trim()))
+        .collect();
+    let validation_texts: Vec<String> = validation_records
+        .iter()
+        .map(|record| format!("{} {}", instruction_prompt(record), record.response.trim()))
+        .collect();
+    if checkpoint.report.training_data_sha256.is_empty()
+        || checkpoint.report.validation_data_sha256.is_empty()
+        || sha256_documents(training_texts.iter().map(String::as_str))
+            != checkpoint.report.training_data_sha256
+        || sha256_documents(validation_texts.iter().map(String::as_str))
+            != checkpoint.report.validation_data_sha256
+    {
+        bail!("SFT resume records do not match the original train/validation fingerprints");
+    }
+
+    let mut model = checkpoint.model.clone();
+    model.validate_checkpoint_state()?;
+    let training_refs: Vec<&InstructionRecord> = training_records.clone();
+    let validation_refs: Vec<&InstructionRecord> = validation_records.clone();
+    let mut training_sequences =
+        make_instruction_sequences(&model.tokenizer, &training_refs, model.config.max_seq_len);
+    let validation_sequences =
+        make_instruction_sequences(&model.tokenizer, &validation_refs, model.config.max_seq_len);
+    let training_targets = supervised_target_count(&training_sequences);
+    let validation_targets = supervised_target_count(&validation_sequences);
+    if training_sequences.is_empty() || validation_sequences.is_empty() {
+        bail!("SFT resume split must produce train and validation response-token examples");
+    }
+    let total_steps = training_targets
+        .checked_mul(additional_epochs)
+        .ok_or_else(|| anyhow::anyhow!("SFT resume step count overflow"))?;
+    if total_steps > 5_000_000 {
+        bail!("SFT resume exceeds the 5,000,000 training-step safety limit");
+    }
+    let completed_epochs = checkpoint.report.history.len();
+    let total_epochs = completed_epochs
+        .checked_add(additional_epochs)
+        .ok_or_else(|| anyhow::anyhow!("SFT total epoch count overflow"))?;
+    if total_epochs > 500 {
+        bail!("Resumed SFT job would exceed the 500 epoch safety limit");
+    }
+
+    let mut rng = StdRng::seed_from_u64(checkpoint.config.seed.wrapping_add(1));
+    for _ in 0..completed_epochs {
+        training_sequences.shuffle(&mut rng);
+    }
+    let mut report = checkpoint.report.clone();
+    let initial_optimizer_updates = model.optimizer_step_count();
+    for epoch in completed_epochs + 1..=total_epochs {
+        training_sequences.shuffle(&mut rng);
+        train_transformer_sequences_in_batches(
+            &mut model,
+            &training_sequences,
+            batch_size,
+            learning_rate,
+        )?;
+        let train_loss = mean_sequence_loss(&model, &training_sequences)?;
+        let validation_loss = mean_sequence_loss(&model, &validation_sequences)?;
+        report.history.push(TransformerEpochMetrics {
+            epoch,
+            train_loss,
+            train_perplexity: train_loss.exp(),
+            validation_loss,
+            validation_perplexity: validation_loss.exp(),
+        });
+    }
+    let memory_estimate = TransformerDecoderLanguageModel::estimate_training_memory(
+        &model.config,
+        model.tokenizer.vocab_size(),
+        batch_size,
+    )?;
+    let mut config = checkpoint.config.clone();
+    config.epochs = total_epochs;
+    config.learning_rate = learning_rate;
+    config.batch_size = batch_size;
+    report.vocabulary_size = model.tokenizer.vocab_size();
+    report.parameter_count = model.parameter_count();
+    report.training_examples = training_targets;
+    report.validation_documents = validation_records.len();
+    report.validation_examples = validation_targets;
+    report.validation_fraction = validation_records.len() as f64 / records.len() as f64;
+    report.trained_steps = model.trained_steps;
+    report.batch_size = batch_size;
+    report.cpu_parallel_workers =
+        TransformerDecoderLanguageModel::cpu_training_worker_count(batch_size);
+    report.optimizer_updates = model.optimizer_step_count();
+    report.estimated_persistent_model_bytes = memory_estimate.persistent_model_bytes;
+    report.estimated_gradient_buffer_bytes = memory_estimate.gradient_buffer_bytes;
+    report.estimated_activation_cache_bytes = memory_estimate.activation_cache_bytes;
+    report.estimated_peak_training_bytes = memory_estimate.estimated_peak_training_bytes;
+    debug_assert!(model.optimizer_step_count() > initial_optimizer_updates);
+    Ok(TransformerCheckpoint {
+        model,
+        config,
+        report,
+    })
 }
 
 /// Continue training an existing pretrained Transformer on assistant-only
@@ -715,8 +1228,9 @@ pub fn fine_tune_transformer_instruction_model_with_split(
         || config.epochs > 500
         || config.max_vocab < 8
         || !(1..=8).contains(&config.n_layers)
+        || !(1..=1024).contains(&config.batch_size)
     {
-        bail!("epochs must be 1..500, max_vocab must be >= 8 and n_layers must be 1..8");
+        bail!("epochs must be 1..500, max_vocab >= 8, n_layers 1..8 and batch_size 1..1024");
     }
     if !config.learning_rate.is_finite() || config.learning_rate <= 0.0 {
         bail!("learning_rate must be finite and > 0");
@@ -742,23 +1256,24 @@ pub fn fine_tune_transformer_instruction_model_with_split(
         .iter()
         .map(|&index| &records[index])
         .collect();
-    let training_examples = make_instruction_examples(
+    let training_sequences = make_instruction_sequences(
         &pretrained_model.tokenizer,
         &training_records,
         config.max_seq_len,
     );
-    let validation_examples = make_instruction_examples(
+    let validation_sequences = make_instruction_sequences(
         &pretrained_model.tokenizer,
         &validation_records,
         config.max_seq_len,
     );
-    if training_examples.is_empty() || validation_examples.is_empty() {
+    let training_targets = supervised_target_count(&training_sequences);
+    let validation_targets = supervised_target_count(&validation_sequences);
+    if training_sequences.is_empty() || validation_sequences.is_empty() {
         bail!(
             "Each SFT train/validation record must produce at least one assistant response token"
         );
     }
-    let total_steps = training_examples
-        .len()
+    let total_steps = training_targets
         .checked_mul(config.epochs)
         .ok_or_else(|| anyhow::anyhow!("SFT training step count overflow"))?;
     if total_steps > 5_000_000 {
@@ -767,16 +1282,20 @@ pub fn fine_tune_transformer_instruction_model_with_split(
 
     let mut model = pretrained_model.clone();
     let initial_steps = model.trained_steps;
-    let mut shuffled_examples = training_examples.clone();
+    let mut shuffled_sequences = training_sequences.clone();
     let mut rng = StdRng::seed_from_u64(config.seed.wrapping_add(1));
     let mut history = Vec::with_capacity(config.epochs);
+    let mut optimizer_updates = 0;
     for epoch in 1..=config.epochs {
-        shuffled_examples.shuffle(&mut rng);
-        for example in &shuffled_examples {
-            model.train_example(&example.context, example.target, config.learning_rate)?;
-        }
-        let train_loss = mean_transformer_loss(&model, &training_examples)?;
-        let validation_loss = mean_transformer_loss(&model, &validation_examples)?;
+        shuffled_sequences.shuffle(&mut rng);
+        optimizer_updates += train_transformer_sequences_in_batches(
+            &mut model,
+            &shuffled_sequences,
+            config.batch_size,
+            config.learning_rate,
+        )?;
+        let train_loss = mean_sequence_loss(&model, &training_sequences)?;
+        let validation_loss = mean_sequence_loss(&model, &validation_sequences)?;
         history.push(TransformerEpochMetrics {
             epoch,
             train_loss,
@@ -785,6 +1304,11 @@ pub fn fine_tune_transformer_instruction_model_with_split(
             validation_perplexity: validation_loss.exp(),
         });
     }
+    let memory_estimate = TransformerDecoderLanguageModel::estimate_training_memory(
+        &model.config,
+        model.tokenizer.vocab_size(),
+        config.batch_size,
+    )?;
     let report = TransformerTrainReport {
         model_type: "hana_transformer_decoder".to_string(),
         architecture: format!(
@@ -799,11 +1323,36 @@ pub fn fine_tune_transformer_instruction_model_with_split(
         n_heads: config.n_heads,
         n_layers: config.n_layers,
         max_seq_len: config.max_seq_len,
-        training_examples: training_examples.len(),
+        training_examples: training_targets,
         validation_documents: validation_records.len(),
-        validation_examples: validation_examples.len(),
+        validation_examples: validation_targets,
         validation_fraction: validation_records.len() as f64 / records.len() as f64,
         trained_steps: model.trained_steps - initial_steps,
+        training_data_sha256: sha256_documents(
+            training_records
+                .iter()
+                .map(|record| format!("{} {}", instruction_prompt(record), record.response.trim()))
+                .collect::<Vec<_>>()
+                .iter()
+                .map(String::as_str),
+        ),
+        validation_data_sha256: sha256_documents(
+            validation_records
+                .iter()
+                .map(|record| format!("{} {}", instruction_prompt(record), record.response.trim()))
+                .collect::<Vec<_>>()
+                .iter()
+                .map(String::as_str),
+        ),
+        batch_size: config.batch_size,
+        cpu_parallel_workers: TransformerDecoderLanguageModel::cpu_training_worker_count(
+            config.batch_size,
+        ),
+        optimizer_updates,
+        estimated_persistent_model_bytes: memory_estimate.persistent_model_bytes,
+        estimated_gradient_buffer_bytes: memory_estimate.gradient_buffer_bytes,
+        estimated_activation_cache_bytes: memory_estimate.activation_cache_bytes,
+        estimated_peak_training_bytes: memory_estimate.estimated_peak_training_bytes,
         history,
     };
     Ok((model, report))
@@ -860,6 +1409,86 @@ fn make_instruction_examples(
     examples
 }
 
+/// Build full prompt+response sequences for batched sequence training.
+/// Each item is `(tokens, first_target_index)`; sequence training computes
+/// one forward/backward pass per sequence and supervises every response
+/// position from `first_target_index` onward. Sequences longer than
+/// `max_seq_len` are split into consecutive windows; the first token of a
+/// continuation window is context only, mirroring the per-token trainer.
+fn make_instruction_sequences(
+    tokenizer: &Tokenizer,
+    records: &[&InstructionRecord],
+    max_seq_len: usize,
+) -> Vec<(Vec<usize>, usize)> {
+    let mut sequences = Vec::new();
+    if max_seq_len == 0 {
+        return sequences;
+    }
+    for record in records {
+        let prompt = instruction_prompt(record);
+        let prefix = tokenizer.encode(&format!("{prompt} "));
+        let full = tokenizer.encode(&format!("{prompt} {}", record.response.trim()));
+        let response_start = prefix.len().saturating_sub(1);
+        let mut start = 0usize;
+        while start < full.len() {
+            let end = (start + max_seq_len).min(full.len());
+            let first_target_global = response_start.max(start + 1);
+            if first_target_global < end {
+                sequences.push((
+                    full[start..end].to_vec(),
+                    first_target_global - start,
+                ));
+            }
+            if end == full.len() {
+                break;
+            }
+            start = end;
+        }
+    }
+    sequences
+}
+
+fn supervised_target_count(sequences: &[(Vec<usize>, usize)]) -> usize {
+    sequences
+        .iter()
+        .map(|(ids, first)| ids.len().saturating_sub((*first).max(1)))
+        .sum()
+}
+
+fn mean_sequence_loss(
+    model: &TransformerDecoderLanguageModel,
+    sequences: &[(Vec<usize>, usize)],
+) -> Result<f64> {
+    let mut total = 0.0;
+    let mut count = 0usize;
+    for (ids, first) in sequences {
+        let (sum, n) = model.supervised_sequence_loss(ids, *first)?;
+        total += sum;
+        count += n;
+    }
+    if count == 0 {
+        bail!("Cannot evaluate sequence loss without supervised targets");
+    }
+    Ok(total / count as f64)
+}
+
+fn train_transformer_sequences_in_batches(
+    model: &mut TransformerDecoderLanguageModel,
+    sequences: &[(Vec<usize>, usize)],
+    batch_size: usize,
+    learning_rate: f64,
+) -> Result<usize> {
+    if !(1..=1024).contains(&batch_size) {
+        bail!("Transformer batch_size must be between 1 and 1024");
+    }
+    let mut updates = 0;
+    for chunk in sequences.chunks(batch_size) {
+        model.train_sequences_batch(chunk, learning_rate)?;
+        updates += 1;
+    }
+    Ok(updates)
+}
+
 fn make_transformer_examples(
     tokenizer: &Tokenizer,
     documents: &[&str],
@@ -910,7 +1539,7 @@ mod tests {
             epochs: 35,
             learning_rate: 0.08,
             hidden_size: 16,
-            max_vocab: 64,
+            max_vocab: 256,
             seed: 3,
         };
         let (_model, report) = train_language_model(&texts, &config).unwrap();
@@ -986,6 +1615,7 @@ mod tests {
         };
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("language.json");
+        std::fs::write(&path, b"previous incomplete checkpoint").unwrap();
         checkpoint.save(&path).unwrap();
         let loaded = LanguageCheckpoint::load(&path).unwrap();
         assert_eq!(
@@ -1013,6 +1643,7 @@ mod tests {
             max_seq_len: 8,
             ff_hidden_size: 16,
             max_vocab: 256,
+            batch_size: 2,
             seed: 17,
         };
         let (model, report) = train_transformer_language_model(&texts, &config).unwrap();
@@ -1025,6 +1656,17 @@ mod tests {
         assert_eq!(report.n_layers, 2);
         assert!(report.validation_examples > 0);
         assert!(report.training_examples > 0);
+        assert_eq!(
+            report.optimizer_updates,
+            report.training_examples.div_ceil(config.batch_size) * config.epochs
+        );
+        assert_eq!(
+            report.cpu_parallel_workers,
+            TransformerDecoderLanguageModel::cpu_training_worker_count(config.batch_size)
+        );
+        assert!(report.estimated_peak_training_bytes > report.estimated_persistent_model_bytes);
+        assert!(report.estimated_gradient_buffer_bytes > 0);
+        assert!(report.estimated_activation_cache_bytes > 0);
         assert!(report.history.iter().all(|item| {
             item.train_loss.is_finite()
                 && item.validation_loss.is_finite()
@@ -1038,6 +1680,7 @@ mod tests {
         };
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("transformer.json");
+        std::fs::write(&path, b"previous incomplete checkpoint").unwrap();
         checkpoint.save(&path).unwrap();
         let loaded = TransformerCheckpoint::load(&path).unwrap();
         assert_eq!(loaded.model.trained_steps, checkpoint.model.trained_steps);
@@ -1046,6 +1689,16 @@ mod tests {
             checkpoint.model.parameter_count()
         );
         assert!(loaded.model.generate("hana", 3, 0.8, 1).is_ok());
+        let files: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            files.len(),
+            1,
+            "temporary checkpoint file was not cleaned up"
+        );
+        assert_eq!(files[0], "transformer.json");
     }
 
     #[test]
@@ -1115,12 +1768,18 @@ mod tests {
             max_seq_len: 64,
             ff_hidden_size: 16,
             max_vocab: 256,
+            batch_size: 4,
             seed: 91,
         };
         let (model, report) = train_transformer_instruction_model(&records, &config).unwrap();
         assert_eq!(report.task_type, "assistant_only_instruction_finetuning");
         assert_eq!(report.validation_documents, 1);
         assert!(report.training_examples > 0 && report.validation_examples > 0);
+        // Sequence training: one AdamW update per batch of full sequences,
+        // while trained_steps still counts supervised response tokens.
+        assert_eq!(report.optimizer_updates, model.optimizer_step_count());
+        assert!(report.optimizer_updates > 0);
+        assert!(report.optimizer_updates <= report.training_examples * config.epochs);
         assert_eq!(
             report.trained_steps,
             report.training_examples * config.epochs
@@ -1177,6 +1836,22 @@ mod tests {
     }
 
     #[test]
+    fn instruction_jsonl_partition_reader_accepts_single_validation_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("validation.jsonl");
+        std::fs::write(
+            &path,
+            "{\"instruction\":\"Kiểm tra\",\"response\":\"Đã kiểm tra\"}\n",
+        )
+        .unwrap();
+
+        assert!(read_instruction_jsonl(&path).is_err());
+        let records = read_instruction_jsonl_partition(&path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].instruction, "Kiểm tra");
+    }
+
+    #[test]
     fn transformer_checkpoint_loader_rejects_truncated_parameter_vectors() {
         let texts = vec![
             "hana hoc ai va lap trinh".to_string(),
@@ -1192,6 +1867,7 @@ mod tests {
             max_seq_len: 8,
             ff_hidden_size: 16,
             max_vocab: 256,
+            batch_size: 1,
             seed: 29,
         };
         let (model, report) = train_transformer_language_model(&texts, &config).unwrap();
@@ -1226,6 +1902,7 @@ mod tests {
             max_seq_len: 8,
             ff_hidden_size: 16,
             max_vocab: 256,
+            batch_size: 1,
             seed: 31,
         };
         let (model, report) = train_transformer_language_model(&texts, &config).unwrap();
@@ -1240,13 +1917,42 @@ mod tests {
             .unwrap()
             .remove("n_layers");
         value["config"].as_object_mut().unwrap().remove("n_layers");
+        value["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("batch_size");
         value["report"].as_object_mut().unwrap().remove("n_layers");
+        value["report"]
+            .as_object_mut()
+            .unwrap()
+            .remove("batch_size");
+        value["report"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cpu_parallel_workers");
+        value["report"]
+            .as_object_mut()
+            .unwrap()
+            .remove("optimizer_updates");
+        for field in [
+            "estimated_persistent_model_bytes",
+            "estimated_gradient_buffer_bytes",
+            "estimated_activation_cache_bytes",
+            "estimated_peak_training_bytes",
+        ] {
+            value["report"].as_object_mut().unwrap().remove(field);
+        }
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("legacy_single_block.json");
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let loaded = TransformerCheckpoint::load(&path).unwrap();
         assert_eq!(loaded.model.config.n_layers, 1);
         assert_eq!(loaded.config.n_layers, 1);
+        assert_eq!(loaded.config.batch_size, 1);
+        assert_eq!(loaded.report.batch_size, 1);
+        assert_eq!(loaded.report.cpu_parallel_workers, 0);
+        assert_eq!(loaded.report.optimizer_updates, 0);
+        assert_eq!(loaded.report.estimated_peak_training_bytes, 0);
         assert!(loaded.model.parameter_count() > 0);
         assert!(loaded.model.generate("hana", 2, 0.8, 5).is_ok());
     }
@@ -1262,6 +1968,7 @@ mod tests {
             max_seq_len: 24,
             ff_hidden_size: 16,
             max_vocab: 256,
+            batch_size: 1,
             seed: 73,
         };
         let training = vec![
@@ -1318,6 +2025,8 @@ mod tests {
             sft_report.task_type,
             "assistant_only_instruction_finetuning_from_pretrained"
         );
+        assert!(!sft_report.training_data_sha256.is_empty());
+        assert!(!sft_report.validation_data_sha256.is_empty());
         assert!(sft_report.training_examples > 0 && sft_report.validation_examples > 0);
 
         let steps_before_test = fine_tuned.trained_steps;
@@ -1329,5 +2038,227 @@ mod tests {
             fine_tuned.trained_steps, steps_before_test,
             "test evaluation must not update weights"
         );
+    }
+
+    #[test]
+    fn instruction_sft_resume_matches_uninterrupted_training_and_rejects_changed_data() {
+        let records = vec![
+            InstructionRecord {
+                instruction: "Chào Hana".into(),
+                input: String::new(),
+                response: "Xin chào bạn".into(),
+            },
+            InstructionRecord {
+                instruction: "Bạn tên gì".into(),
+                input: String::new(),
+                response: "Tôi tên Hana".into(),
+            },
+            InstructionRecord {
+                instruction: "Bạn làm gì".into(),
+                input: String::new(),
+                response: "Tôi học từ dữ liệu".into(),
+            },
+            InstructionRecord {
+                instruction: "Giải thích AI".into(),
+                input: String::new(),
+                response: "AI là trí tuệ nhân tạo".into(),
+            },
+        ];
+        let train_indices = [0, 1, 2];
+        let validation_indices = [3];
+        let config = TransformerTrainConfig {
+            epochs: 2,
+            learning_rate: 0.003,
+            d_model: 8,
+            n_heads: 2,
+            n_layers: 1,
+            max_seq_len: 48,
+            ff_hidden_size: 16,
+            max_vocab: 256,
+            batch_size: 2,
+            seed: 117,
+        };
+        let (uninterrupted_model, uninterrupted_report) =
+            train_transformer_instruction_model_with_split(
+                &records,
+                &train_indices,
+                &validation_indices,
+                &config,
+            )
+            .unwrap();
+        let mut first_config = config.clone();
+        first_config.epochs = 1;
+        let (first_model, first_report) = train_transformer_instruction_model_with_split(
+            &records,
+            &train_indices,
+            &validation_indices,
+            &first_config,
+        )
+        .unwrap();
+        assert!(!first_report.training_data_sha256.is_empty());
+        assert!(!first_report.validation_data_sha256.is_empty());
+        let first_checkpoint = TransformerCheckpoint {
+            model: first_model,
+            config: first_config,
+            report: first_report,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let checkpoint_path = temp.path().join("sft_resume.json");
+        first_checkpoint.save(&checkpoint_path).unwrap();
+        let loaded = TransformerCheckpoint::load(&checkpoint_path).unwrap();
+        let resumed = resume_transformer_instruction_model_with_split(
+            &loaded,
+            &records,
+            &train_indices,
+            &validation_indices,
+            1,
+            config.learning_rate,
+            config.batch_size,
+        )
+        .unwrap();
+        let max_delta = resumed
+            .model
+            .parameters
+            .iter()
+            .zip(&uninterrupted_model.parameters)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_delta < 1e-12,
+            "resumed SFT differs from uninterrupted training by {max_delta}"
+        );
+        assert_eq!(
+            resumed.model.trained_steps,
+            uninterrupted_model.trained_steps
+        );
+        assert_eq!(
+            resumed.model.optimizer_step_count(),
+            uninterrupted_model.optimizer_step_count()
+        );
+        assert_eq!(resumed.report.history.len(), 2);
+        assert_eq!(
+            resumed.report.optimizer_updates,
+            uninterrupted_report.optimizer_updates
+        );
+
+        let mut changed_records = records.clone();
+        changed_records[0].response.push_str(" đã thay đổi");
+        let error = resume_transformer_instruction_model_with_split(
+            &loaded,
+            &changed_records,
+            &train_indices,
+            &validation_indices,
+            1,
+            config.learning_rate,
+            config.batch_size,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("fingerprints"));
+    }
+
+    #[test]
+    fn transformer_resume_matches_uninterrupted_training_after_checkpoint_roundtrip() {
+        let training = vec![
+            "Hana hoc ngon ngu tu du lieu tieng Viet.".to_string(),
+            "Mo hinh Transformer du doan token tiep theo.".to_string(),
+            "Du lieu huan luyen duoc tach rieng theo tai lieu.".to_string(),
+        ];
+        let validation = vec![
+            "Tap validation chi dung de danh gia mo hinh.".to_string(),
+            "Checkpoint luu trong so va trang thai AdamW.".to_string(),
+        ];
+        let config = TransformerTrainConfig {
+            epochs: 2,
+            learning_rate: 0.003,
+            d_model: 8,
+            n_heads: 2,
+            n_layers: 1,
+            max_seq_len: 8,
+            ff_hidden_size: 16,
+            max_vocab: 256,
+            batch_size: 2,
+            seed: 73,
+        };
+        let (uninterrupted_model, uninterrupted_report) =
+            train_transformer_language_model_with_split(&training, &validation, &config).unwrap();
+
+        let mut first_stage_config = config.clone();
+        first_stage_config.epochs = 1;
+        let (first_model, first_report) = train_transformer_language_model_with_split(
+            &training,
+            &validation,
+            &first_stage_config,
+        )
+        .unwrap();
+        let checkpoint = TransformerCheckpoint {
+            model: first_model,
+            config: first_stage_config,
+            report: first_report,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("resume.json");
+        checkpoint.save(&path).unwrap();
+        let loaded = TransformerCheckpoint::load(&path).unwrap();
+        let resumed = resume_transformer_language_model_with_split(
+            &loaded,
+            &training,
+            &validation,
+            1,
+            config.learning_rate,
+            config.batch_size,
+        )
+        .unwrap();
+
+        let max_parameter_delta = resumed
+            .model
+            .parameters
+            .iter()
+            .zip(&uninterrupted_model.parameters)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_parameter_delta < 1e-12,
+            "resumed parameters diverged from uninterrupted training: max delta={max_parameter_delta}"
+        );
+        assert_eq!(
+            resumed.model.trained_steps,
+            uninterrupted_model.trained_steps
+        );
+        assert_eq!(
+            resumed.model.optimizer_step_count(),
+            uninterrupted_model.optimizer_step_count()
+        );
+        assert_eq!(resumed.report.history.len(), 2);
+        assert_eq!(resumed.report.history[1].epoch, 2);
+        assert_eq!(
+            resumed.report.optimizer_updates,
+            uninterrupted_report.optimizer_updates
+        );
+        assert_eq!(
+            resumed.report.training_data_sha256,
+            uninterrupted_report.training_data_sha256
+        );
+        assert_eq!(
+            resumed.report.validation_data_sha256,
+            uninterrupted_report.validation_data_sha256
+        );
+        assert_eq!(
+            resumed.model.optimizer_step_count(),
+            resumed.report.optimizer_updates
+        );
+        assert_eq!(resumed.config.epochs, 2);
+
+        let mut wrong_training_split = training.clone();
+        wrong_training_split[0].push_str(" changed");
+        let error = resume_transformer_language_model_with_split(
+            &loaded,
+            &wrong_training_split,
+            &validation,
+            1,
+            config.learning_rate,
+            config.batch_size,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("fingerprints"));
     }
 }

@@ -291,18 +291,64 @@
     api("/api/training/status").then(updateTrainingStatus).catch(() => {});
   }
 
+  async function queueAndWaitForTraining(options) {
+    const accepted = await api("/api/training/queue", options);
+    return waitForQueuedJob(accepted, "huấn luyện");
+  }
+
+  async function queueAndWaitForEvaluation(evaluationSetId, options) {
+    const accepted = await api(`/api/language/evaluation-sets/${encodeURIComponent(evaluationSetId)}/queue`, options);
+    return waitForQueuedJob(accepted, "đánh giá");
+  }
+
+  async function waitForQueuedJob(accepted, taskLabel) {
+    const requestId = accepted && accepted.request_id;
+    if (!requestId) throw new Error("Máy chủ không trả request_id cho tác vụ.");
+    const statusUrl = accepted.status_url || `/api/training/jobs/${encodeURIComponent(requestId)}`;
+    const statusNode = $("#training-live-status") || $("#workflow-live-status");
+    if (statusNode) {
+      statusNode.hidden = false;
+      statusNode.textContent = `Đã đưa tác vụ ${taskLabel} ${requestId} vào hàng đợi; đang chờ xử lý.`;
+    }
+    if (accepted.status === "succeeded" && accepted.result) return accepted.result;
+    let workerOfflineSince = null;
+    while (true) {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      const job = await api(statusUrl);
+      const status = String(job.status || "unknown");
+      const stage = String(job.stage || status);
+      const progress = Number.isFinite(Number(job.progress)) ? ` · ${Math.round(Number(job.progress))}%` : "";
+      if (status === "queued" && job.worker_online === false) {
+        workerOfflineSince ??= Date.now();
+      } else {
+        workerOfflineSince = null;
+      }
+      if (workerOfflineSince !== null && Date.now() - workerOfflineSince > 15000) {
+        throw new Error("Job đã được lưu an toàn nhưng Hana Worker chưa hoạt động. Hãy khởi động tiến trình hana-worker; job sẽ tiếp tục được xử lý mà không cần gửi lại.");
+      }
+      if (statusNode) {
+        statusNode.hidden = false;
+        statusNode.dataset.running = String(status === "queued" || status === "running");
+        statusNode.textContent = `Tác vụ ${taskLabel} ${requestId}: ${status} · ${stage}${progress}`;
+      }
+      if (status === "succeeded") {
+        if (!job.result) throw new Error("Job đã hoàn tất nhưng máy chủ không lưu kết quả.");
+        return job.result;
+      }
+      if (status === "failed") throw new Error(job.error || `Job ${requestId} thất bại tại bước ${stage}.`);
+      if (status !== "queued" && status !== "running") throw new Error(`Trạng thái job không được hỗ trợ: ${status}`);
+    }
+  }
   function renderChat(data) {
     const instructionReady = data.language?.conversation_pipeline?.chat_ready === true && data.language?.latest_instruction?.available === true;
     const history = data.language?.instruction_training_history;
     const runs = Array.isArray(history) ? history : (Array.isArray(history?.runs) ? history.runs : []);
-    const candidates = runs.filter((run) => run.model_id && run.status === "candidate_pending_approval");
+    const candidates = runs.filter((run) => run.model_id && (run.status === "candidate_pending_approval" || run.training_mode === "experimental_unverified_direct_sft" || run.training_mode === "experimental_unverified_sft_resume_v1"));
+    // Prefer the most recently completed run: validation loss is per-token and
+    // is not comparable across different tokenizers/architectures.
     candidates.sort((a, b) => {
-      const loss = (run) => {
-        const epochs = run.report?.history;
-        const latest = Array.isArray(epochs) && epochs.length ? epochs[epochs.length - 1] : null;
-        return Number.isFinite(latest?.validation_loss) ? latest.validation_loss : Number.POSITIVE_INFINITY;
-      };
-      return loss(a) - loss(b);
+      const stamp = (run) => Number(run.completed_at ?? run.started_at ?? 0) || 0;
+      return stamp(b) - stamp(a);
     });
     const candidate = candidates[0] || runs.find((run) => run.model_id);
     const candidateEpochs = candidate?.report?.history;
@@ -315,10 +361,11 @@
     const chatTag = connected ? "ĐANG DÙNG CHECKPOINT THỬ NGHIỆM" : (instructionReady ? "CHAT PRODUCTION" : "CHAT DỰ PHÒNG");
     const chatDescription = connected
       ? `Đang kết nối ${candidateId}. Tin nhắn được sinh trực tiếp bằng checkpoint SFT này. Chất lượng chưa được xác nhận; production vẫn được giữ nguyên.`
-      : (candidate ? `Đã tìm thấy ${candidates.length} checkpoint SFT thử nghiệm. Ưu tiên ứng viên có validation loss thấp nhất (${Number.isFinite(candidateValidationLoss) ? candidateValidationLoss.toFixed(4) : "chưa có số liệu"}). Nhấn Kết nối để kiểm tra checkpoint trước khi chat; production không bị thay đổi.` : (instructionReady ? "Chat production đang sẵn sàng." : "Chưa tìm thấy checkpoint SFT thử nghiệm. Chat hiện tại vẫn dùng chế độ dự phòng."));
+      : (candidate ? `Đã tìm thấy ${candidates.length} checkpoint SFT thử nghiệm. Ưu tiên checkpoint huấn luyện gần nhất; validation loss ${Number.isFinite(candidateValidationLoss) ? candidateValidationLoss.toFixed(4) : "chưa có số liệu"} chỉ để tham khảo vì không so sánh được giữa các tokenizer khác nhau. Nhấn Kết nối để kiểm tra checkpoint trước khi chat; production không bị thay đổi.` : (instructionReady ? "Chat production đang sẵn sàng." : "Chưa tìm thấy checkpoint SFT thử nghiệm. Chat hiện tại vẫn dùng chế độ dự phòng."));
     const experimentalMessages = connected ? state.experimentalChat.messages : [];
     const transcript = experimentalMessages.map((item) => `<article class="chat-message chat-message-${item.role}"><div class="chat-message-role">${item.role === "user" ? "Bạn" : "Hana · thử nghiệm"}</div><div class="chat-message-content">${esc(item.content)}</div></article>`).join("");
-    const experimentalControls = `<div class="hana-experiment-connect"><div><strong>${connected ? "Hana Chat thử nghiệm · EXPERIMENTAL SFT" : "Hana Chat thử nghiệm · EXPERIMENTAL SFT"}</strong><small>${candidateId ? `${esc(candidateId)}${Number.isFinite(candidateValidationLoss) ? ` · validation loss ${candidateValidationLoss.toFixed(4)}` : ""}` : "Chưa tìm thấy checkpoint SFT phù hợp trong lịch sử huấn luyện."}</small></div>${connected ? `<button class="btn" type="button" data-action="disconnect-experimental-chat">Ngắt kết nối</button>` : candidateId ? `<button class="btn btn-primary" type="button" data-action="connect-experimental-chat" data-model-id="${esc(candidateId)}">Kết nối mô hình</button>` : `<button class="btn btn-primary" type="button" disabled title="Cần có checkpoint SFT trước khi kết nối">Chưa có checkpoint</button>`}</div>`;
+    const resumeControl = !connected && candidate?.dataset_id && candidate?.split_id ? `<button class="btn" type="button" data-action="resume-experimental-sft" data-model-id="${esc(candidate.model_id)}" data-dataset-id="${esc(candidate.dataset_id)}" data-split-id="${esc(candidate.split_id)}">Tiếp tục SFT (+1 epoch)</button>` : "";
+    const experimentalControls = `<div class="hana-experiment-connect"><div><strong>${connected ? "Hana Chat thử nghiệm · EXPERIMENTAL SFT" : "Hana Chat thử nghiệm · EXPERIMENTAL SFT"}</strong><small>${candidateId ? `${esc(candidateId)}${Number.isFinite(candidateValidationLoss) ? ` · validation loss ${candidateValidationLoss.toFixed(4)}` : ""}` : "Chưa tìm thấy checkpoint SFT phù hợp trong lịch sử huấn luyện."}</small></div>${connected ? `<button class="btn" type="button" data-action="disconnect-experimental-chat">Ngắt kết nối</button>` : candidateId ? `<button class="btn btn-primary" type="button" data-action="connect-experimental-chat" data-model-id="${esc(candidateId)}">Kết nối mô hình</button>` : `<button class="btn btn-primary" type="button" disabled title="Cần có checkpoint SFT trước khi kết nối">Chưa có checkpoint</button>`}${resumeControl}</div>`;
     const qualityPanel = connected && verification ? `<div class="notice notice-warn"><strong>Đang thử nghiệm · ${esc(verification.model_id)}</strong><p>${esc(verification.quality_warning || "Chưa xác nhận chất lượng trả lời.")}</p><small>Validation loss: ${Number.isFinite(verification.validation_loss) ? verification.validation_loss.toFixed(4) : "—"} · Test loss: ${Number.isFinite(verification.test_loss) ? verification.test_loss.toFixed(4) : "—"} · Test records: ${esc(verification.test_records ?? "—")} · Tham số: ${fmtInt(verification.parameter_count)}</small></div>` : "";
     const instructionChat = `<section class="panel" style="margin-bottom:18px"><div class="panel-head"><h2>${chatHeading}</h2><span class="tag ${connected ? "tag-warn" : (instructionReady ? "tag-good" : "tag-warn")}">${chatTag}</span></div><p class="muted">${esc(chatDescription)} Không sử dụng mô hình nền bên ngoài.</p>${experimentalControls}${qualityPanel}<div class="hana-chat-layout"><aside class="hana-chat-sidebar">${connected ? `<div class="notice notice-warn">Chế độ thử nghiệm chỉ áp dụng cho phiên chat này. Production không bị thay đổi.</div>` : `<button class="btn btn-primary" id="instruction-chat-new" data-action="new-instruction-conversation" type="button">＋ Cuộc trò chuyện mới</button><div id="instruction-chat-conversations"><p class="muted">Đang tải lịch sử…</p></div>`}</aside><div class="hana-chat-main"><div id="instruction-chat-log" class="chat-feed" aria-live="polite">${connected ? (transcript || `<div class="chat-empty">Đã kết nối checkpoint thử nghiệm. Hãy gửi câu hỏi đầu tiên.</div>`) : `<div class="chat-empty">${instructionReady ? "Tạo cuộc trò chuyện mới hoặc chọn một cuộc trò chuyện đã lưu." : "Hana đang ở chế độ dự phòng. Kết nối checkpoint thử nghiệm ở phía trên để thử mô hình SFT."}</div>`}</div><form id="instruction-chat-form" class="chat-composer"><textarea id="instruction-chat-message" rows="2" maxlength="4000" placeholder="Nhắn tin với Hana…" required></textarea><button class="btn btn-primary" type="submit">Gửi</button></form></div></div></section>`;
     return `<section class="chat-shell">${instructionChat}</section>`;
@@ -1805,15 +1852,17 @@
     const failurePanel = lastFailure ? `<section class="panel"><div class="panel-head"><h3>Lần xử lý cần chú ý</h3><span class="tag tag-warn">${esc(lastFailure.stage || "failed")}</span></div><p>${esc(lastFailure.message || lastFailure.error || "Tác vụ chưa hoàn tất.")}</p><small>${esc(lastFailure.dataset_id || "")} · ${esc(lastFailure.failure_classification || "unclassified")} · ${esc(lastFailure.at || fmtTimeShort(lastFailure.updated_at))}</small><p class="panel-note">Hana chỉ thử lại tối đa một lần cho lỗi HTTP 429/503. Lỗi nội bộ chưa được retry tự động; cần phân loại và xác minh checkpoint trước khi khởi động lại.</p></section>` : "";
     const trainingJobs = Array.isArray(train.status?.jobs) ? train.status.jobs : [];
     const trainingJobRows = trainingJobs.slice(0, 8).map((job) => ({cells:cells([
-      {html:`<strong>${esc(job.dataset_id || "Dataset")}</strong><small class="muted mono">${esc(job.request_id || "")}</small>`},
+      {html:`<strong>${esc(job.dataset_id || (job.job_type === "instruction_sft_resume" ? "Resume SFT" : job.job_type === "model_evaluation" ? "Đánh giá mô hình" : job.job_type || "Dataset"))}</strong><small class="muted mono">${esc(job.request_id || "")}</small>`},
       {html:`<span class="tag ${job.status === "succeeded" ? "tag-good" : job.status === "failed" ? "tag-warn" : "tag-accent"}">${esc(job.status || "unknown")}</span>`},
       esc(job.stage || "—"), fmtInt(job.attempt_count), fmtInt(job.retry_count),
       esc(job.failure_classification || "—"), fmtTimeShort(job.updated_at),
     ])}));
-    const trainingHistoryPanel = `<section class="panel"><div class="panel-head"><h3>Lịch sử job huấn luyện</h3><span class="meta">${fmtInt(trainingJobs.length)} bản ghi gần nhất</span></div>${trainingJobRows.length ? table([{label:"Dataset"},{label:"Trạng thái"},{label:"Giai đoạn"},{label:"Lần chạy",num:true},{label:"Retry",num:true},{label:"Phân loại lỗi"},{label:"Cập nhật"}],trainingJobRows) : emptyState("Chưa có job được lưu","Job tabular mới sẽ ghi trạng thái bền vững vào workspace.")}<p class="panel-note">${train.status?.recovery_policy?.automatic_retry ? "Retry tự động được bật theo policy." : "Không tự retry lỗi training chưa phân loại. Retry count hiện tại bằng 0; checkpoint resume chưa được hỗ trợ bởi trainer tabular."}</p></section>`;
+    const worker = train?.status?.worker || {};
+    const workerPanel = `<section class="panel"><div class="panel-head"><h3>Hana Worker độc lập</h3><span class="tag ${worker.online ? "tag-good" : "tag-warn"}">${worker.online ? "Worker online" : "Worker offline"}</span></div><p class="panel-note">${worker.online ? `Heartbeat cách đây ${fmtInt(worker.heartbeat_age_seconds || 0)} giây. Worker xử lý job ngoài tiến trình API.` : "Job mới vẫn được lưu bền vững; cần khởi động hana-worker để thực thi. API có thể khởi động lại mà không làm mất job đang chờ."} Job đang chạy bị ngắt sẽ được đánh dấu failed sau khi heartbeat hết hạn, không tự chạy lại để tránh tạo checkpoint hoặc đánh giá trùng.</p></section>`;
+    const trainingHistoryPanel = `<section class="panel"><div class="panel-head"><h3>Lịch sử job huấn luyện</h3><span class="meta">${fmtInt(trainingJobs.length)} bản ghi gần nhất</span></div>${trainingJobRows.length ? table([{label:"Dataset"},{label:"Trạng thái"},{label:"Giai đoạn"},{label:"Lần chạy",num:true},{label:"Retry",num:true},{label:"Phân loại lỗi"},{label:"Cập nhật"}],trainingJobRows) : emptyState("Chưa có job được lưu","Job tabular mới sẽ ghi trạng thái bền vững vào workspace.")}<p class="panel-note">Hàng đợi được thực thi bởi tiến trình hana-worker riêng. Job queued được giữ qua lần restart API; job đang chạy chỉ được phục hồi trạng thái, không tự replay. Không tự retry khi lỗi; checkpoint SFT cha và production vẫn độc lập.</p></section>`;
     return `<section class="monitor-shell"><div class="section-intro"><span class="smart-input-kicker">HANA · MODEL OPERATIONS</span><h2>Hana tự xử lý · bạn chỉ cần theo dõi</h2><p>Theo dõi tập trung tài nguyên, tác vụ, worker và kết quả. Auto Tune chọn cấu hình theo phần cứng và dữ liệu; checkpoint đang phục vụ không bị thay thế tự động.</p></div>${hardwareDetail}${nodePanel}${failurePanel}
       <section class="panel monitor-active"><div class="panel-head"><h3>Trạng thái xử lý</h3><span class="tag ${active.length ? "tag-warn" : "tag-good"}">${active.length ? `${active.length} tác vụ đang chạy` : "Không có tác vụ chạy"}</span></div><div class="monitor-job-grid">${jobCard("Tabular ML", !!train.status?.running, train.status?.message || "Huấn luyện dữ liệu bảng")}${jobCard("Image Classifier & VAE", !!image.job?.running, "Xử lý ảnh theo pipeline hiện có")}${jobCard("Language / Transformer", !!(language.bigram_training || language.transformer_training || language.instruction_training), "Huấn luyện ngôn ngữ theo corpus đã chuẩn bị")}</div></section>
-      ${trainingHistoryPanel}${renderLanguageOperations(language)}
+      ${workerPanel}${trainingHistoryPanel}${renderLanguageOperations(language)}
       <section class="panel"><div class="panel-head"><h3>Kết quả gần nhất đã ghi nhận</h3><span class="meta">Không suy diễn khi thiếu báo cáo</span></div><div class="monitor-job-grid"><article class="monitor-job"><strong>Image Classifier</strong><p>${classifier ? `Val accuracy ${fmtPct(classifier.best_val_accuracy)} · best epoch ${dash(classifier.best_epoch)}` : "Chưa có checkpoint classifier."}</p><small>${esc(image.classifier?.auto_config?.workload ? "Có Auto Tune report" : "Chưa có Auto Tune report")}</small></article><article class="monitor-job"><strong>Image VAE</strong><p>${vae ? `Val reconstruction MSE ${fmtFloat(vae.final_val_mse, 5)} · epochs ${dash(vae.epochs_run)}` : "Chưa có checkpoint VAE."}</p><small>${esc(image.vae?.auto_config?.workload ? "Có Auto Tune report" : "Chưa có Auto Tune report")}</small></article><article class="monitor-job"><strong>Tabular ML</strong><p>${latestTabular ? `Validation accuracy ${fmtPct(latestTabular.val_accuracy)} · best epoch ${dash(latestTabular.best_epoch)}` : "Chưa có báo cáo train tabular."}</p></article><article class="monitor-job"><strong>Transformer</strong><p>${latestTransformer ? `Checkpoint: ${dash(latestTransformer.model_id || latestTransformer.checkpoint || "đã có")}` : "Chưa có checkpoint Transformer."}</p></article></div></section>
       ${assetQueuePanel}<section class="panel"><div class="panel-head"><h3>Phạm vi tự động hóa</h3><span class="tag tag-good">Hardware-aware Auto Tune</span></div><div class="monitor-chip-list">${autoWorkloads || "Auto Tune đang tải cấu hình."}</div><div class="monitor-job-grid">${previewDetail || "<p class='panel-note'>Chưa có bản xem trước thông số.</p>"}</div><p class="panel-note">Auto Tune hiện là heuristic có giới hạn, không phải tối ưu toàn cục. Định dạng chưa có adapter sẽ được lưu chờ xử lý, không tạo metrics giả hoặc tự train sai mô hình.</p></section></section>`;
   }
@@ -2073,7 +2122,27 @@
       }
       await loadView("chat", { silent: true });
       return;
-    } else if (action === "disconnect-experimental-chat") {
+    } else if (action === "resume-experimental-sft") {
+      const modelId = String(actionEl.dataset.modelId || "").trim();
+      const datasetId = String(actionEl.dataset.datasetId || "").trim();
+      const splitId = String(actionEl.dataset.splitId || "").trim();
+      if (!modelId || !datasetId || !splitId) { toast("Checkpoint thiếu dataset/split để Resume an toàn.", true); return; }
+      actionEl.disabled = true;
+      actionEl.textContent = "Đang tiếp tục SFT…";
+      try {
+        const accepted = await api(`/api/language/transformer/chat/candidates/${encodeURIComponent(modelId)}/resume/queue`, {
+          method: "POST",
+          body: { dataset_id: datasetId, split_id: splitId, additional_epochs: 1 },
+        });
+        const result = await waitForQueuedJob(accepted, "Resume SFT");
+        toast(`Đã tạo checkpoint SFT tiếp nối ${result.model_id}. Checkpoint cha và production vẫn được giữ nguyên.`);
+        await loadView("chat", { silent: true });
+      } catch (err) {
+        toast(err.message || "Không thể tiếp tục huấn luyện SFT.", true);
+        actionEl.disabled = false;
+        actionEl.textContent = "Tiếp tục SFT (+1 epoch)";
+      }
+      return;    } else if (action === "disconnect-experimental-chat") {
       state.experimentalChat = { connected: false, modelId: null, messages: [] };
       toast("Đã ngắt checkpoint thử nghiệm. Hana trở về chế độ chat production/dự phòng.");
       await loadView("chat", { silent: true });
@@ -2338,7 +2407,7 @@
       actionEl.disabled = true;
       try {
         const useRag = action === "run-language-grounded-evaluation";
-        const result = await api(`/api/language/evaluation-sets/${encodeURIComponent(evaluationSetId)}/run`, {method:"POST",body:{use_rag:useRag}});
+        const result = await queueAndWaitForEvaluation(evaluationSetId, {method:"POST",body:{use_rag:useRag}});
         const grounding = result.grounding_pass_rate == null ? "không có case grounding" : `grounding pass ${(result.grounding_pass_rate*100).toFixed(1)}%`;
         toast(`Đã đánh giá ${fmtInt(result.case_count)} câu bằng ${result.model_id}. ${grounding}. Cần đọc citation và duyệt nội dung thực tế.`);
         await loadView("language");
@@ -3186,16 +3255,19 @@
       if (state.experimentalChat.connected && state.experimentalChat.modelId) {
         button.disabled = true;
         input.disabled = true;
-        const priorMessages = state.experimentalChat.messages.slice(-8);
         state.experimentalChat.messages.push({ role: "user", content: message });
         appendInstructionChatMessage("user", message);
         input.value = "";
         try {
-          const context = priorMessages.map((item) => `${item.role === "user" ? "Người dùng" : "Hana"}: ${item.content}`).join("\n");
-          const prompt = context ? `Lịch sử hội thoại gần đây:\n${context}\nNgười dùng: ${message}` : message;
+          // Experimental SFT checkpoints are trained on single exchanges only;
+          // prepending conversation history is off-distribution and the model
+          // degenerates (verified against the candidate endpoint), so send the
+          // current message alone. Multi-turn memory requires a checkpoint
+          // trained on multi-turn transcripts.
+          const prompt = message;
           const result = await api(`/api/language/transformer/chat/candidates/${encodeURIComponent(state.experimentalChat.modelId)}/generate`, {
             method: "POST",
-            body: { message: prompt, max_new_tokens: 96, temperature: 0.7, seed: 42 },
+            body: { message: prompt, max_new_tokens: 96, temperature: 0.4, seed: 42 },
           });
           const answer = String(result.assistant_response || "Hana chưa tạo được câu trả lời.");
           state.experimentalChat.messages.push({ role: "assistant", content: answer });
@@ -3304,7 +3376,7 @@
       try {
         setWorkflowProgress(2, "running", "Đang huấn luyện trên CPU. Không đóng trang hoặc tắt máy chủ trong khi yêu cầu đang chạy.");
         button.textContent = "Bước 2/4 · Đang huấn luyện…";
-        const trained = await api("/api/training/run", {
+        const trained = await queueAndWaitForTraining({
           method: "POST",
           body: {
             dataset_id: datasetId,
@@ -3384,7 +3456,7 @@
               let trained;
               for (let attempt = 0; attempt < 2; attempt += 1) {
                 try {
-                  trained = await api("/api/training/run", { method: "POST", body: { dataset_id: result.dataset_id, request_id: trainingRequestId, auto: true } });
+                  trained = await queueAndWaitForTraining({ method: "POST", body: { dataset_id: result.dataset_id, request_id: trainingRequestId, auto: true } });
                   break;
                 } catch (trainError) {
                   if (attempt === 0 && [429, 503].includes(trainError.status)) {
@@ -3430,7 +3502,7 @@
               let trained;
               for (let attempt = 0; attempt < 2; attempt += 1) {
                 try {
-                  trained = await api("/api/training/run", { method: "POST", body: { dataset_id: result.dataset_id, request_id: trainingRequestId, auto: true } });
+                  trained = await queueAndWaitForTraining({ method: "POST", body: { dataset_id: result.dataset_id, request_id: trainingRequestId, auto: true } });
                   break;
                 } catch (trainError) {
                   if (attempt === 0 && [429, 503].includes(trainError.status)) {
@@ -3579,7 +3651,7 @@
       startTrainingStatusPolling();
       try {
         const auto = trainForm.querySelector('input[name="auto"]').checked;
-        const result = await api("/api/training/run", {
+        const result = await queueAndWaitForTraining({
           method: "POST",
           body: {
             dataset_id: state.uploadedDataset.dataset_id,

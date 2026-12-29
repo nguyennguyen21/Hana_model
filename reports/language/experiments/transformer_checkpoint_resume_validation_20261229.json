@@ -1,0 +1,40 @@
+﻿{
+    "verification":  {
+                         "optimizer_updates_after_resume":  100,
+                         "checkpoint_roundtrip":  "PASS",
+                         "max_parameter_delta_threshold":  1E-12,
+                         "trained_examples_after_resume":  200,
+                         "data_fingerprints_present":  true,
+                         "epochs_after_resume":  2,
+                         "unit_test":  "PASS",
+                         "cli_train_then_resume":  "PASS"
+                     },
+    "checkpoint_state":  [
+                             "model parameters",
+                             "tokenizer and BPE merges",
+                             "AdamW first and second moments",
+                             "AdamW optimizer step",
+                             "training configuration",
+                             "epoch history",
+                             "SHA-256 fingerprint for ordered train documents",
+                             "SHA-256 fingerprint for ordered validation documents"
+                         ],
+    "limitations":  [
+                        "Resume requires the exact same ordered train and validation documents.",
+                        "Deterministic shuffle replay is guaranteed only with the same binary and rand implementation.",
+                        "Resume is currently for next-token pretraining checkpoints, not SFT checkpoints.",
+                        "This does not establish language quality or enable production chat."
+                    ],
+    "audit_id":  "transformer_checkpoint_resume_validation_20261229",
+    "safety_gates":  [
+                         "only next_token_language_modeling checkpoints",
+                         "reject missing optimizer clock",
+                         "reject missing epoch history",
+                         "reject config/model architecture mismatch",
+                         "reject train or validation fingerprint mismatch",
+                         "test documents are not accepted by resume API"
+                     ],
+    "implementation":  "resume_transformer_language_model_with_split + resume-transformer-text CLI",
+    "determinism":  "Replays completed epoch shuffles from saved seed; verified same-binary equality against uninterrupted training",
+    "generated_at_utc":  "2026-12-29T03:07:14.2336074Z"
+}

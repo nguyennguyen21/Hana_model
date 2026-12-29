@@ -1,0 +1,42 @@
+{
+  "benchmark_id": "hana-vietnamese-qa-foundation",
+  "benchmark_version": 1,
+  "name": "Hana Vietnamese QA Foundation Benchmark",
+  "language": "vi",
+  "purpose": "independent_language_quality_evaluation",
+  "status": "draft_pending_human_review",
+  "created_at": "2026-12-29",
+  "case_file": "cases.jsonl",
+  "case_count": 3,
+  "cases_sha256": "13b7f3c1f36b2182e2414b91a95e38efc4e38e1729e1e60f73ab1b167a4e5ed2",
+  "categories": {"multi_turn_context": 1, "data_governance": 1, "model_limitations": 1},
+  "rubric": "RUBRIC.md",
+  "rubric_id": "vi-qa-rubric-v1",
+  "schema": "schema.json",
+  "policy": {
+    "training_eligible": false,
+    "held_out_from_training": true,
+    "requires_human_review_before_scoring": true,
+    "requires_human_review_before_publication": true,
+    "automatic_approval_allowed": false,
+    "source_policy": "Every factual gold answer cites a repository document with verified SHA-256, line range and exact quote. No fabricated URLs or external references.",
+    "review_policy": "All cases start pending. Only an authorized human reviewer may approve a case."
+  },
+  "evaluation_protocol": {
+    "scoring_scale": "1-5 integer per rubric dimension",
+    "rubric_dimensions": ["factuality_and_grounding", "completeness", "relevance", "vietnamese_clarity", "citation_fidelity"],
+    "recommended_independent_raters": 2,
+    "record_raw_model_output": true,
+    "record_model_checkpoint_sha256": true,
+    "record_generation_configuration": true,
+    "record_code_revision": true,
+    "report_per_case_and_per_dimension": true,
+    "critical_errors": ["fabricated_source", "unsupported_factual_claim", "contradiction_of_source"]
+  },
+  "limitations": [
+    "This is a small foundational draft, not a representative Vietnamese benchmark.",
+    "Gold answers and cases have not been approved by a human reviewer.",
+    "Repository documentation is the source of truth for these cases; claims beyond cited excerpts must not be inferred.",
+    "Passing structural validation does not establish answer correctness or model quality."
+  ]
+}
