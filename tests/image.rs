@@ -103,6 +103,7 @@ fn classifier_learns_synthetic_shapes_without_split_leakage() {
         batch_size: 10,
         l2: 1e-4,
         seed: 7,
+        augment: false,
     };
     let (checkpoint, report) = train_image_classifier(&dataset, &config).unwrap();
     assert_eq!(report.history.len(), 20);

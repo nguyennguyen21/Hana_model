@@ -1709,6 +1709,7 @@ mod tests {
                 batch_size: auto.batch_size,
                 l2: auto.l2,
                 seed: auto.seed,
+                augment: false,
             };
             config.validate().unwrap();
             assert!((8..=64).contains(&auto.image_size));

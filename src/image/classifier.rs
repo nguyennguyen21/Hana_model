@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
-use rand::SeedableRng;
+use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::utils::io::{read_json, write_json};
@@ -226,6 +226,9 @@ pub struct ImageClassifierConfig {
     pub batch_size: usize,
     pub l2: f64,
     pub seed: u64,
+    /// Random horizontal flip + brightness jitter on training samples only.
+    #[serde(default)]
+    pub augment: bool,
 }
 
 impl Default for ImageClassifierConfig {
@@ -237,8 +240,35 @@ impl Default for ImageClassifierConfig {
             batch_size: 16,
             l2: 1e-4,
             seed: 42,
+            augment: false,
         }
     }
+}
+
+/// One augmented copy of a feature vector: optional horizontal flip within
+/// each channel plane (row-major per plane) plus a brightness scale in
+/// [0.85, 1.15], clamped to [0, 1]. Grayscale uses a single plane.
+fn augment_sample(x: &[f64], channels: usize, size: usize, rng: &mut StdRng) -> Vec<f64> {
+    let mut out = x.to_vec();
+    if rng.gen_bool(0.5) {
+        let plane = size * size;
+        for channel in 0..channels {
+            for row in 0..size {
+                for col in 0..size {
+                    let src = channel * plane + row * size + col;
+                    let dst = channel * plane + row * size + (size - 1 - col);
+                    if src < x.len() && dst < out.len() {
+                        out[dst] = x[src];
+                    }
+                }
+            }
+        }
+    }
+    let scale = rng.gen_range(0.85..=1.15);
+    for value in &mut out {
+        *value = (*value * scale).clamp(0.0, 1.0);
+    }
+    out
 }
 
 impl ImageClassifierConfig {
@@ -291,6 +321,8 @@ pub struct ImageClassifierMetadata {
     pub best_val_loss: f64,
     pub best_val_accuracy: f64,
     pub feature_fingerprint: String,
+    #[serde(default)]
+    pub augment: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -407,8 +439,20 @@ pub fn train_image_classifier(
             grad_w2.fill(0.0);
             grad_b2.fill(0.0);
             for &index in batch {
-                let x = dataset.train_x.row(index);
-                let x = x.as_slice().expect("standard-layout feature row");
+                let row = dataset.train_x.row(index);
+                let row_slice = row.as_slice().expect("standard-layout feature row");
+                let mut augmented = Vec::new();
+                let x: &[f64] = if config.augment {
+                    augmented = augment_sample(
+                        row_slice,
+                        dataset.channels,
+                        dataset.image_size,
+                        &mut rng,
+                    );
+                    &augmented
+                } else {
+                    row_slice
+                };
                 let target = dataset.train_y[index];
                 let (pre, activated, probs) = model.forward_one(x);
                 let mut dz2 = vec![0.0; classes];
@@ -490,6 +534,7 @@ pub fn train_image_classifier(
         batch_size: config.batch_size,
         l2: config.l2,
         seed: config.seed,
+        augment: config.augment,
         best_epoch,
         train_accuracy: round6(best_train_accuracy),
         best_val_loss: round6(best_val_loss),

@@ -352,15 +352,18 @@
     });
     const candidate = candidates[0] || runs.find((run) => run.model_id);
     const candidateEpochs = candidate?.report?.history;
-    const candidateValidationLoss = Array.isArray(candidateEpochs) && candidateEpochs.length
-      ? candidateEpochs[candidateEpochs.length - 1].validation_loss : null;
+    const bestValidationLoss = candidate?.report?.best_validation_loss;
+    const candidateValidationLoss = Number.isFinite(bestValidationLoss) && bestValidationLoss > 0
+      ? bestValidationLoss
+      : (Array.isArray(candidateEpochs) && candidateEpochs.length
+        ? candidateEpochs[candidateEpochs.length - 1].validation_loss : null);
     const connected = state.experimentalChat.connected && state.experimentalChat.modelId;
     const verification = connected ? state.experimentalChat.verification : null;
     const candidateId = connected ? state.experimentalChat.modelId : candidate?.model_id;
     const chatHeading = connected ? "Hana Chat · Mô hình thử nghiệm" : "Hana AI · Chat";
     const chatTag = connected ? "ĐANG DÙNG CHECKPOINT THỬ NGHIỆM" : (instructionReady ? "CHAT PRODUCTION" : "CHAT DỰ PHÒNG");
     const chatDescription = connected
-      ? `Đang kết nối ${candidateId}. Tin nhắn được sinh trực tiếp bằng checkpoint SFT này. Chất lượng chưa được xác nhận; production vẫn được giữ nguyên.`
+      ? `Đang kết nối ${candidateId}. Tin nhắn được sinh trực tiếp bằng checkpoint SFT này; câu hỏi ngoài phạm vi dữ liệu huấn luyện sẽ được từ chối thay vì sinh câu trả lời. Chất lượng chưa được xác nhận; production vẫn được giữ nguyên.`
       : (candidate ? `Đã tìm thấy ${candidates.length} checkpoint SFT thử nghiệm. Ưu tiên checkpoint huấn luyện gần nhất; validation loss ${Number.isFinite(candidateValidationLoss) ? candidateValidationLoss.toFixed(4) : "chưa có số liệu"} chỉ để tham khảo vì không so sánh được giữa các tokenizer khác nhau. Nhấn Kết nối để kiểm tra checkpoint trước khi chat; production không bị thay đổi.` : (instructionReady ? "Chat production đang sẵn sàng." : "Chưa tìm thấy checkpoint SFT thử nghiệm. Chat hiện tại vẫn dùng chế độ dự phòng."));
     const experimentalMessages = connected ? state.experimentalChat.messages : [];
     const transcript = experimentalMessages.map((item) => `<article class="chat-message chat-message-${item.role}"><div class="chat-message-role">${item.role === "user" ? "Bạn" : "Hana · thử nghiệm"}</div><div class="chat-message-content">${esc(item.content)}</div></article>`).join("");
@@ -3267,7 +3270,7 @@
           const prompt = message;
           const result = await api(`/api/language/transformer/chat/candidates/${encodeURIComponent(state.experimentalChat.modelId)}/generate`, {
             method: "POST",
-            body: { message: prompt, max_new_tokens: 96, temperature: 0.4, seed: 42 },
+            body: { message: prompt, max_new_tokens: 80, temperature: 0.6, seed: 42 },
           });
           const answer = String(result.assistant_response || "Hana chưa tạo được câu trả lời.");
           state.experimentalChat.messages.push({ role: "assistant", content: answer });

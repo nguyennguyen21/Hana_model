@@ -21,7 +21,7 @@ use hana::inference::predict::{
     parse_feature_row, predict_batched, predict_single, read_features_csv, write_predictions,
 };
 use hana::language::{
-    read_instruction_jsonl, read_instruction_jsonl_partition,
+    evaluate_transformer_instruction_model, read_instruction_jsonl, read_instruction_jsonl_partition,
     resume_transformer_instruction_model_with_split, resume_transformer_language_model_with_split,
     train_language_model, train_transformer_instruction_model, train_transformer_language_model,
     train_transformer_language_model_with_split, LanguageCheckpoint, LanguageTrainConfig,
@@ -150,6 +150,9 @@ enum Command {
         val_fraction: f64,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Random horizontal flip + brightness jitter on training samples
+        #[arg(long, default_value_t = false)]
+        augment: bool,
     },
     /// Classify one image file with a saved Hana image classifier checkpoint
     ImagePredict {
@@ -340,6 +343,9 @@ enum Command {
         batch_size: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Use rotary position embeddings (RoPE) instead of learned absolute positions only
+        #[arg(long, default_value_t = false)]
+        use_rope: bool,
     },
     /// Resume a saved next-token Transformer using its original train/validation document split
     ResumeTransformerText {
@@ -402,6 +408,20 @@ enum Command {
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
+    /// Evaluate assistant-response loss of a saved SFT checkpoint on held-out JSONL records (no updates)
+    EvaluateTransformerChat {
+        #[arg(long)]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Convert a Transformer checkpoint between JSON and safetensors formats
+    ConvertCheckpoint {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Fine-tune Hana's from-scratch Transformer on JSONL instruction/response pairs (assistant-only loss)
     TrainTransformerChat {
         #[arg(long)]
@@ -431,6 +451,15 @@ enum Command {
         batch_size: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Stop after this many epochs without validation-loss improvement (0 = disabled)
+        #[arg(long, default_value_t = 6)]
+        early_stopping_patience: usize,
+        /// Return the best-validation-loss epoch snapshot instead of the final epoch
+        #[arg(long, default_value_t = true)]
+        select_best_validation_checkpoint: bool,
+        /// Use rotary position embeddings (RoPE) instead of learned absolute positions only
+        #[arg(long, default_value_t = false)]
+        use_rope: bool,
     },
 }
 
@@ -658,6 +687,7 @@ fn run() -> Result<()> {
             l2,
             val_fraction,
             seed,
+            augment,
         } => {
             let dataset = load_image_dataset(
                 &data_dir,
@@ -673,6 +703,7 @@ fn run() -> Result<()> {
                 batch_size,
                 l2,
                 seed,
+                augment,
             };
             let (checkpoint_file, training_report) = train_image_classifier(&dataset, &config)?;
             checkpoint_file.save(&checkpoint)?;
@@ -1024,6 +1055,7 @@ fn run() -> Result<()> {
             max_vocab,
             batch_size,
             seed,
+            use_rope,
         } => {
             let documents = read_text_documents(&input)?;
             let validation_documents = validation_input
@@ -1041,6 +1073,9 @@ fn run() -> Result<()> {
                 max_vocab,
                 batch_size,
                 seed,
+                use_rope,
+                early_stopping_patience: 0,
+                select_best_validation_checkpoint: false,
             };
             let memory_estimate = TransformerDecoderLanguageModel::estimate_training_memory(
                 &TransformerConfig {
@@ -1050,6 +1085,7 @@ fn run() -> Result<()> {
                     max_seq_len: config.max_seq_len,
                     ff_hidden_size: config.ff_hidden_size,
                     seed: config.seed,
+                    use_rope: config.use_rope,
                 },
                 config.max_vocab,
                 config.batch_size,
@@ -1229,6 +1265,34 @@ fn run() -> Result<()> {
                 .generate(&prompt, max_new_tokens, temperature, seed)?;
             println!("{generated}");
         }
+        Command::ConvertCheckpoint { input, output } => {
+            let bundle = TransformerCheckpoint::load(&input)?;
+            if output
+                .extension()
+                .map(|ext| ext.eq_ignore_ascii_case("safetensors"))
+                .unwrap_or(false)
+            {
+                bundle.save_safetensors(&output)?;
+            } else {
+                bundle.save(&output)?;
+            }
+            println!(
+                "Converted {} -> {} ({} params)",
+                input.display(),
+                output.display(),
+                bundle.model.parameter_count()
+            );
+        }
+        Command::EvaluateTransformerChat { checkpoint, input } => {
+            let bundle = TransformerCheckpoint::load(&checkpoint)?;
+            let records = read_instruction_jsonl_partition(&input)?;
+            let (loss, perplexity, examples) =
+                evaluate_transformer_instruction_model(&bundle.model, &records)?;
+            println!(
+                "test_loss={loss:.5} perplexity={perplexity:.3} records={} assistant_examples={examples}",
+                records.len()
+            );
+        }
         Command::TrainTransformerChat {
             input,
             checkpoint,
@@ -1243,6 +1307,9 @@ fn run() -> Result<()> {
             max_vocab,
             batch_size,
             seed,
+            early_stopping_patience,
+            select_best_validation_checkpoint,
+            use_rope,
         } => {
             let records = read_instruction_jsonl(&input)?;
             let config = TransformerTrainConfig {
@@ -1256,6 +1323,9 @@ fn run() -> Result<()> {
                 max_vocab,
                 batch_size,
                 seed,
+                use_rope,
+                early_stopping_patience,
+                select_best_validation_checkpoint,
             };
             let (model, metrics) = train_transformer_instruction_model(&records, &config)?;
             TransformerCheckpoint {
@@ -1272,12 +1342,13 @@ fn run() -> Result<()> {
             fs::write(&report, serde_json::to_vec_pretty(&metrics)?)?;
             if let Some(last) = metrics.history.last() {
                 println!(
-                    "Trained {} | task={} assistant_targets={} validation_targets={} examples={} optimizer_updates={} batch_size={} cpu_workers={} train_loss={:.5} validation_loss={:.5}",
+                    "Trained {} | task={} assistant_targets={} validation_targets={} examples={} optimizer_updates={} batch_size={} cpu_workers={} train_loss(last)={:.5} validation_loss(last)={:.5} best_epoch={} best_validation_loss={:.5} stopped_early={}",
                     metrics.model_type, metrics.task_type, metrics.training_examples,
                     metrics.validation_examples, metrics.trained_steps,
                     metrics.optimizer_updates, metrics.batch_size,
                     metrics.cpu_parallel_workers,
-                    last.train_loss, last.validation_loss
+                    last.train_loss, last.validation_loss,
+                    metrics.best_epoch, metrics.best_validation_loss, metrics.stopped_early
                 );
             }
             println!("Chat Transformer checkpoint: {}", checkpoint.display());

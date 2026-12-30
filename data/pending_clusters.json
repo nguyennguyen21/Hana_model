@@ -1,0 +1,51 @@
+[
+  {
+    "representative": "giá xăng hôm nay là bao nhiêu một lít",
+    "count": 1,
+    "label": "out_of_scope",
+    "best_seed_score": 0.7059,
+    "best_seed_instruction": "tỷ giá đô la hôm nay là bao nhiêu"
+  },
+  {
+    "representative": "cách pha trà sữa trân châu như thế nào",
+    "count": 1,
+    "label": "out_of_scope",
+    "best_seed_score": 0.4211,
+    "best_seed_instruction": "sửa lỗi code Python dòng thứ năm như thế nào"
+  },
+  {
+    "representative": "Huế cách Hà Nội bao xa",
+    "count": 1,
+    "label": "out_of_scope",
+    "best_seed_score": 0.2857,
+    "best_seed_instruction": "khách sạn nào ở Hà Nội rẻ nhất"
+  },
+  {
+    "representative": "máy bay giá bao nhiêu một chiếc",
+    "count": 1,
+    "label": "out_of_scope",
+    "best_seed_score": 0.5882,
+    "best_seed_instruction": "đặt vé máy bay đi Đà Nẵng giá bao nhiêu"
+  },
+  {
+    "representative": "làm thế nào để thắng xổ số",
+    "count": 1,
+    "label": "out_of_scope",
+    "best_seed_score": 0.3333,
+    "best_seed_instruction": "hôm nay bạn thế nào"
+  },
+  {
+    "representative": "con ngỗng nhà hàng xóm nặng bao nhiêu cân",
+    "count": 1,
+    "label": "out_of_scope",
+    "best_seed_score": 0.3158,
+    "best_seed_instruction": "đặt vé máy bay đi Đà Nẵng giá bao nhiêu"
+  },
+  {
+    "representative": "năm 2050 dân số thế giới là bao nhiêu",
+    "count": 1,
+    "label": "out_of_scope",
+    "best_seed_score": 0.4706,
+    "best_seed_instruction": "số tài khoản của bạn là bao nhiêu"
+  }
+]

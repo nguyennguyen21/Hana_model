@@ -644,6 +644,7 @@ pub async fn train_classifier(
         } else {
             default.seed
         }),
+        augment: true,
     };
     let val_fraction = payload.val_fraction.unwrap_or(if auto_enabled {
         computed.val_fraction

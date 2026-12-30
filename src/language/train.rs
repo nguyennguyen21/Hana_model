@@ -2,6 +2,7 @@ use anyhow::{bail, Result};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
@@ -29,6 +30,12 @@ fn sha256_documents<'a>(documents: impl IntoIterator<Item = &'a str>) -> String 
 /// interrupted write must not truncate a previously valid checkpoint.
 fn save_json_atomically<T: Serialize>(value: &T, path: &Path) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
+    write_bytes_atomically(&bytes, path)
+}
+
+/// Atomically replace `path` with `bytes` (temp file + rename), so a crash
+/// mid-write never truncates a previously valid checkpoint.
+fn write_bytes_atomically(bytes: &[u8], path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -260,6 +267,19 @@ pub struct TransformerTrainConfig {
     #[serde(default = "default_transformer_batch_size")]
     pub batch_size: usize,
     pub seed: u64,
+    /// Stop training after this many epochs without validation-loss
+    /// improvement. `0` disables early stopping (`epochs` is then exact).
+    #[serde(default = "default_early_stopping_patience")]
+    pub early_stopping_patience: usize,
+    /// Return the snapshot from the epoch with the lowest validation loss
+    /// instead of the final epoch. Prevents a long run from returning a
+    /// heavily overfitted model (validation loss exploding past its best).
+    #[serde(default = "default_select_best_validation")]
+    pub select_best_validation_checkpoint: bool,
+    /// Use rotary position embeddings instead of relying only on learned
+    /// absolute positions. Default `false` (compatible with old checkpoints).
+    #[serde(default)]
+    pub use_rope: bool,
 }
 
 fn default_transformer_layers() -> usize {
@@ -268,6 +288,14 @@ fn default_transformer_layers() -> usize {
 
 fn default_transformer_batch_size() -> usize {
     1
+}
+
+fn default_early_stopping_patience() -> usize {
+    6
+}
+
+fn default_select_best_validation() -> bool {
+    true
 }
 
 impl Default for TransformerTrainConfig {
@@ -283,6 +311,9 @@ impl Default for TransformerTrainConfig {
             max_vocab: 4000,
             batch_size: default_transformer_batch_size(),
             seed: 42,
+            early_stopping_patience: default_early_stopping_patience(),
+            select_best_validation_checkpoint: default_select_best_validation(),
+            use_rope: false,
         }
     }
 }
@@ -334,7 +365,28 @@ pub struct TransformerTrainReport {
     pub estimated_activation_cache_bytes: usize,
     #[serde(default)]
     pub estimated_peak_training_bytes: usize,
+    /// 1-indexed epoch with the lowest validation loss in `history`
+    /// (`0` for reports written before best-epoch tracking).
+    #[serde(default)]
+    pub best_epoch: usize,
+    #[serde(default)]
+    pub best_validation_loss: f64,
+    #[serde(default)]
+    pub stopped_early: bool,
     pub history: Vec<TransformerEpochMetrics>,
+}
+
+/// (epoch, validation_loss) of the lowest-validation-loss history entry.
+fn best_history_epoch(history: &[TransformerEpochMetrics]) -> (usize, f64) {
+    history
+        .iter()
+        .min_by(|a, b| {
+            a.validation_loss
+                .partial_cmp(&b.validation_loss)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|m| (m.epoch, m.validation_loss))
+        .unwrap_or((0, 0.0))
 }
 
 fn default_transformer_task() -> String {
@@ -357,7 +409,128 @@ impl TransformerCheckpoint {
         save_json_atomically(self, path)
     }
 
+    /// Binary safetensors storage: the three f64 vectors as tensors plus a
+    /// `hana_meta` metadata entry holding tokenizer/configs/report JSON.
+    /// Far smaller and faster to load than the pretty-printed JSON form.
+    pub fn save_safetensors(&self, path: &Path) -> Result<()> {
+        use safetensors::tensor::{Dtype, TensorView};
+        fn f64_bytes(values: &[f64]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+        let parameters_bytes = f64_bytes(&self.model.parameters);
+        let first_moment_bytes = f64_bytes(self.model.optimizer_moments().0);
+        let second_moment_bytes = f64_bytes(self.model.optimizer_moments().1);
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert(
+            "parameters",
+            TensorView::new(
+                Dtype::F64,
+                vec![self.model.parameters.len()],
+                &parameters_bytes,
+            )?,
+        );
+        tensors.insert(
+            "first_moment",
+            TensorView::new(
+                Dtype::F64,
+                vec![first_moment_bytes.len() / 8],
+                &first_moment_bytes,
+            )?,
+        );
+        tensors.insert(
+            "second_moment",
+            TensorView::new(
+                Dtype::F64,
+                vec![second_moment_bytes.len() / 8],
+                &second_moment_bytes,
+            )?,
+        );
+        let meta = serde_json::json!({
+            "model": {
+                "tokenizer": self.model.tokenizer,
+                "config": self.model.config,
+                "trained_steps": self.model.trained_steps,
+                "optimizer_step": self.model.optimizer_step_count(),
+            },
+            "checkpoint_config": self.config,
+            "report": self.report,
+        });
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert("hana_meta".to_string(), serde_json::to_string(&meta)?);
+        let bytes = safetensors::serialize(&tensors, &Some(metadata))
+            .map_err(|e| anyhow::anyhow!("safetensors serialize failed: {e}"))?;
+        write_bytes_atomically(&bytes, path)
+    }
+
+    pub fn load_safetensors(path: &Path) -> Result<Self> {
+        use safetensors::tensor::Dtype;
+        let bytes = std::fs::read(path)?;
+        let view = safetensors::SafeTensors::deserialize(&bytes)
+            .map_err(|e| anyhow::anyhow!("safetensors deserialize failed: {e}"))?;
+        fn f64_vec(view: &safetensors::SafeTensors<'_>, name: &str) -> Result<Vec<f64>> {
+            let tensor = view
+                .tensor(name)
+                .map_err(|e| anyhow::anyhow!("safetensors tensor {name}: {e}"))?;
+            if tensor.dtype() != Dtype::F64 {
+                bail!("safetensors tensor {name} must be F64");
+            }
+            let data = tensor.data();
+            if data.len() % 8 != 0 {
+                bail!("safetensors tensor {name} byte length is not a multiple of 8");
+            }
+            Ok(data
+                .chunks_exact(8)
+                .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
+                .collect())
+        }
+        // User metadata lives in the JSON header under "__metadata__";
+        // safetensors 0.4 does not expose it via a SafeTensors accessor.
+        if bytes.len() < 8 {
+            bail!("safetensors file too small for header");
+        }
+        let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+        if bytes.len() < 8 + header_len {
+            bail!("safetensors header length exceeds file size");
+        }
+        let header_json: serde_json::Value =
+            serde_json::from_slice(&bytes[8..8 + header_len])?;
+        let meta_str = header_json["__metadata__"]["hana_meta"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("safetensors file lacks hana_meta metadata"))?;
+        let meta: serde_json::Value = serde_json::from_str(meta_str)?;
+        let mut tokenizer: crate::language::Tokenizer =
+            serde_json::from_value(meta["model"]["tokenizer"].clone())?;
+        tokenizer.rebuild_index();
+        let model_config: TransformerConfig =
+            serde_json::from_value(meta["model"]["config"].clone())?;
+        let config: TransformerTrainConfig =
+            serde_json::from_value(meta["checkpoint_config"].clone())?;
+        let report: TransformerTrainReport =
+            serde_json::from_value(meta["report"].clone())?;
+        let model = TransformerDecoderLanguageModel::from_parts(
+            tokenizer,
+            model_config,
+            f64_vec(&view, "parameters")?,
+            f64_vec(&view, "first_moment")?,
+            f64_vec(&view, "second_moment")?,
+            meta["model"]["trained_steps"].as_u64().unwrap_or(0) as usize,
+            meta["model"]["optimizer_step"].as_u64().unwrap_or(0) as usize,
+        )?;
+        Ok(Self {
+            model,
+            config,
+            report,
+        })
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
+        if path
+            .extension()
+            .map(|ext| ext.eq_ignore_ascii_case("safetensors"))
+            .unwrap_or(false)
+        {
+            return Self::load_safetensors(path);
+        }
         let mut checkpoint: Self = serde_json::from_slice(&std::fs::read(path)?)?;
         checkpoint.model.tokenizer.rebuild_index();
         checkpoint.model.validate_checkpoint_state()?;
@@ -475,6 +648,7 @@ pub fn train_transformer_language_model_with_split(
         max_seq_len: config.max_seq_len,
         ff_hidden_size: config.ff_hidden_size,
         seed: config.seed,
+        use_rope: config.use_rope,
     };
     // Transformer training uses character-level BPE so Vietnamese UTF-8
     // characters can be composed into frequent subword units. The legacy
@@ -521,6 +695,7 @@ pub fn train_transformer_language_model_with_split(
         model.tokenizer.vocab_size(),
         config.batch_size,
     )?;
+    let (best_epoch, best_validation_loss) = best_history_epoch(&history);
     let report = TransformerTrainReport {
         model_type: "hana_transformer_decoder".to_string(),
         architecture: format!(
@@ -552,6 +727,9 @@ pub fn train_transformer_language_model_with_split(
         estimated_gradient_buffer_bytes: memory_estimate.gradient_buffer_bytes,
         estimated_activation_cache_bytes: memory_estimate.activation_cache_bytes,
         estimated_peak_training_bytes: memory_estimate.estimated_peak_training_bytes,
+        best_epoch,
+        best_validation_loss,
+        stopped_early: false,
         history,
     };
     Ok((model, report))
@@ -593,6 +771,7 @@ pub fn resume_transformer_language_model_with_split(
         || checkpoint.config.max_seq_len != checkpoint.model.config.max_seq_len
         || checkpoint.config.ff_hidden_size != checkpoint.model.config.ff_hidden_size
         || checkpoint.config.seed != checkpoint.model.config.seed
+        || checkpoint.config.use_rope != checkpoint.model.config.use_rope
     {
         bail!("Checkpoint training configuration does not match its saved Transformer model");
     }
@@ -929,6 +1108,7 @@ pub fn train_transformer_instruction_model_with_split(
         max_seq_len: config.max_seq_len,
         ff_hidden_size: config.ff_hidden_size,
         seed: config.seed,
+        use_rope: config.use_rope,
     };
     let mut model = TransformerDecoderLanguageModel::init(tokenizer, transformer_config)?;
     let training_sequences =
@@ -950,6 +1130,10 @@ pub fn train_transformer_instruction_model_with_split(
     let mut rng = StdRng::seed_from_u64(config.seed.wrapping_add(1));
     let mut history = Vec::with_capacity(config.epochs);
     let mut optimizer_updates = 0;
+    let mut best_validation_loss = f64::INFINITY;
+    let mut best_snapshot: Option<TransformerDecoderLanguageModel> = None;
+    let mut best_optimizer_updates = 0usize;
+    let mut stale_epochs = 0usize;
     for epoch in 1..=config.epochs {
         examples.shuffle(&mut rng);
         optimizer_updates += train_transformer_sequences_in_batches(
@@ -967,7 +1151,30 @@ pub fn train_transformer_instruction_model_with_split(
             validation_loss,
             validation_perplexity: validation_loss.exp(),
         });
+        if validation_loss < best_validation_loss {
+            best_validation_loss = validation_loss;
+            stale_epochs = 0;
+            if config.select_best_validation_checkpoint {
+                best_snapshot = Some(model.clone());
+                best_optimizer_updates = optimizer_updates;
+            }
+        } else {
+            stale_epochs += 1;
+            if config.early_stopping_patience > 0
+                && stale_epochs >= config.early_stopping_patience
+            {
+                break;
+            }
+        }
     }
+    let (best_epoch, best_validation_loss) = best_history_epoch(&history);
+    let stopped_early = history.len() < config.epochs;
+    let (model, optimizer_updates) = match best_snapshot {
+        Some(snapshot) if config.select_best_validation_checkpoint => {
+            (snapshot, best_optimizer_updates)
+        }
+        _ => (model, optimizer_updates),
+    };
     let memory_estimate = TransformerDecoderLanguageModel::estimate_training_memory(
         &model.config,
         model.tokenizer.vocab_size(),
@@ -1017,6 +1224,9 @@ pub fn train_transformer_instruction_model_with_split(
         estimated_gradient_buffer_bytes: memory_estimate.gradient_buffer_bytes,
         estimated_activation_cache_bytes: memory_estimate.activation_cache_bytes,
         estimated_peak_training_bytes: memory_estimate.estimated_peak_training_bytes,
+        best_epoch,
+        best_validation_loss,
+        stopped_early,
         history,
     };
     Ok((model, report))
@@ -1086,6 +1296,7 @@ pub fn resume_transformer_instruction_model_with_split(
         || checkpoint.config.max_seq_len != checkpoint.model.config.max_seq_len
         || checkpoint.config.ff_hidden_size != checkpoint.model.config.ff_hidden_size
         || checkpoint.config.seed != checkpoint.model.config.seed
+        || checkpoint.config.use_rope != checkpoint.model.config.use_rope
     {
         bail!("SFT checkpoint configuration does not match its saved Transformer model");
     }
@@ -1221,6 +1432,7 @@ pub fn fine_tune_transformer_instruction_model_with_split(
         || config.n_layers != pretrained_model.config.n_layers
         || config.max_seq_len != pretrained_model.config.max_seq_len
         || config.ff_hidden_size != pretrained_model.config.ff_hidden_size
+        || config.use_rope != pretrained_model.config.use_rope
     {
         bail!("SFT architecture must match the pretrained checkpoint; tokenizer and dimensions are immutable");
     }
@@ -1286,6 +1498,10 @@ pub fn fine_tune_transformer_instruction_model_with_split(
     let mut rng = StdRng::seed_from_u64(config.seed.wrapping_add(1));
     let mut history = Vec::with_capacity(config.epochs);
     let mut optimizer_updates = 0;
+    let mut best_validation_loss = f64::INFINITY;
+    let mut best_snapshot: Option<TransformerDecoderLanguageModel> = None;
+    let mut best_optimizer_updates = 0usize;
+    let mut stale_epochs = 0usize;
     for epoch in 1..=config.epochs {
         shuffled_sequences.shuffle(&mut rng);
         optimizer_updates += train_transformer_sequences_in_batches(
@@ -1303,7 +1519,30 @@ pub fn fine_tune_transformer_instruction_model_with_split(
             validation_loss,
             validation_perplexity: validation_loss.exp(),
         });
+        if validation_loss < best_validation_loss {
+            best_validation_loss = validation_loss;
+            stale_epochs = 0;
+            if config.select_best_validation_checkpoint {
+                best_snapshot = Some(model.clone());
+                best_optimizer_updates = optimizer_updates;
+            }
+        } else {
+            stale_epochs += 1;
+            if config.early_stopping_patience > 0
+                && stale_epochs >= config.early_stopping_patience
+            {
+                break;
+            }
+        }
     }
+    let (best_epoch, best_validation_loss) = best_history_epoch(&history);
+    let stopped_early = history.len() < config.epochs;
+    let (model, optimizer_updates) = match best_snapshot {
+        Some(snapshot) if config.select_best_validation_checkpoint => {
+            (snapshot, best_optimizer_updates)
+        }
+        _ => (model, optimizer_updates),
+    };
     let memory_estimate = TransformerDecoderLanguageModel::estimate_training_memory(
         &model.config,
         model.tokenizer.vocab_size(),
@@ -1353,6 +1592,9 @@ pub fn fine_tune_transformer_instruction_model_with_split(
         estimated_gradient_buffer_bytes: memory_estimate.gradient_buffer_bytes,
         estimated_activation_cache_bytes: memory_estimate.activation_cache_bytes,
         estimated_peak_training_bytes: memory_estimate.estimated_peak_training_bytes,
+        best_epoch,
+        best_validation_loss,
+        stopped_early,
         history,
     };
     Ok((model, report))
@@ -1459,10 +1701,16 @@ fn mean_sequence_loss(
     model: &TransformerDecoderLanguageModel,
     sequences: &[(Vec<usize>, usize)],
 ) -> Result<f64> {
+    // Loss evaluation is forward-only and embarrassingly parallel; doing it
+    // on one thread was the remaining per-epoch bottleneck after sequence
+    // training (full-corpus train-loss pass every epoch).
+    let results: Vec<(f64, usize)> = sequences
+        .par_iter()
+        .map(|(ids, first)| model.supervised_sequence_loss(ids, *first))
+        .collect::<Result<Vec<_>>>()?;
     let mut total = 0.0;
     let mut count = 0usize;
-    for (ids, first) in sequences {
-        let (sum, n) = model.supervised_sequence_loss(ids, *first)?;
+    for (sum, n) in results {
         total += sum;
         count += n;
     }
@@ -1515,10 +1763,12 @@ fn mean_transformer_loss(
     if examples.is_empty() {
         bail!("Cannot evaluate Transformer loss without examples");
     }
-    let mut total_loss = 0.0;
-    for example in examples {
-        total_loss += model.loss(&example.context, example.target)?;
-    }
+    let total_loss: f64 = examples
+        .par_iter()
+        .map(|example| model.loss(&example.context, example.target))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .sum();
     Ok(total_loss / examples.len() as f64)
 }
 
@@ -1645,6 +1895,9 @@ mod tests {
             max_vocab: 256,
             batch_size: 2,
             seed: 17,
+            use_rope: false,
+            early_stopping_patience: 0,
+            select_best_validation_checkpoint: false,
         };
         let (model, report) = train_transformer_language_model(&texts, &config).unwrap();
         assert!(model.tokenizer.encode("hana hoc").contains(&4));
@@ -1770,6 +2023,9 @@ mod tests {
             max_vocab: 256,
             batch_size: 4,
             seed: 91,
+            use_rope: false,
+            early_stopping_patience: 0,
+            select_best_validation_checkpoint: false,
         };
         let (model, report) = train_transformer_instruction_model(&records, &config).unwrap();
         assert_eq!(report.task_type, "assistant_only_instruction_finetuning");
@@ -1802,6 +2058,62 @@ mod tests {
             loaded.report.task_type,
             "assistant_only_instruction_finetuning"
         );
+    }
+
+    #[test]
+    fn transformer_checkpoint_safetensors_roundtrip_preserves_parameters() {
+        let records = vec![
+            InstructionRecord {
+                instruction: "Chào Hana".into(),
+                input: String::new(),
+                response: "Xin chào bạn".into(),
+            },
+            InstructionRecord {
+                instruction: "Bạn tên gì".into(),
+                input: String::new(),
+                response: "Tôi tên Hana".into(),
+            },
+            InstructionRecord {
+                instruction: "Bạn làm gì".into(),
+                input: String::new(),
+                response: "Tôi học từ dữ liệu".into(),
+            },
+        ];
+        let config = TransformerTrainConfig {
+            epochs: 2,
+            learning_rate: 0.003,
+            d_model: 8,
+            n_heads: 2,
+            n_layers: 1,
+            max_seq_len: 48,
+            ff_hidden_size: 16,
+            max_vocab: 256,
+            batch_size: 2,
+            seed: 5,
+            early_stopping_patience: 0,
+            select_best_validation_checkpoint: false,
+            use_rope: true,
+        };
+        let (model, report) =
+            train_transformer_instruction_model(&records, &config).unwrap();
+        let checkpoint = TransformerCheckpoint {
+            model,
+            config,
+            report,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let st_path = temp.path().join("roundtrip.safetensors");
+        checkpoint.save_safetensors(&st_path).unwrap();
+        let loaded = TransformerCheckpoint::load(&st_path).unwrap();
+        assert_eq!(loaded.model.parameters, checkpoint.model.parameters);
+        assert_eq!(loaded.model.trained_steps, checkpoint.model.trained_steps);
+        assert_eq!(loaded.report.best_epoch, checkpoint.report.best_epoch);
+        assert!(loaded.model.config.use_rope);
+        // JSON path still works through the same load() dispatcher.
+        let json_path = temp.path().join("roundtrip.json");
+        checkpoint.save(&json_path).unwrap();
+        let from_json = TransformerCheckpoint::load(&json_path).unwrap();
+        assert_eq!(from_json.model.parameters, checkpoint.model.parameters);
     }
 
     #[test]
@@ -1869,6 +2181,9 @@ mod tests {
             max_vocab: 256,
             batch_size: 1,
             seed: 29,
+            use_rope: false,
+            early_stopping_patience: 0,
+            select_best_validation_checkpoint: false,
         };
         let (model, report) = train_transformer_language_model(&texts, &config).unwrap();
         let mut value = serde_json::to_value(TransformerCheckpoint {
@@ -1904,6 +2219,9 @@ mod tests {
             max_vocab: 256,
             batch_size: 1,
             seed: 31,
+            use_rope: false,
+            early_stopping_patience: 0,
+            select_best_validation_checkpoint: false,
         };
         let (model, report) = train_transformer_language_model(&texts, &config).unwrap();
         let mut value = serde_json::to_value(TransformerCheckpoint {
@@ -1970,6 +2288,9 @@ mod tests {
             max_vocab: 256,
             batch_size: 1,
             seed: 73,
+            use_rope: false,
+            early_stopping_patience: 0,
+            select_best_validation_checkpoint: false,
         };
         let training = vec![
             "Giáo dục giúp con người tiếp nhận kiến thức và phát triển kỹ năng trong suốt cuộc đời.".to_string(),
@@ -2077,6 +2398,9 @@ mod tests {
             max_vocab: 256,
             batch_size: 2,
             seed: 117,
+            use_rope: false,
+            early_stopping_patience: 0,
+            select_best_validation_checkpoint: false,
         };
         let (uninterrupted_model, uninterrupted_report) =
             train_transformer_instruction_model_with_split(
@@ -2157,6 +2481,91 @@ mod tests {
     }
 
     #[test]
+    fn instruction_training_returns_best_validation_snapshot_and_stops_early() {
+        let records = vec![
+            InstructionRecord {
+                instruction: "Chào Hana".into(),
+                input: String::new(),
+                response: "Xin chào bạn".into(),
+            },
+            InstructionRecord {
+                instruction: "Bạn tên gì".into(),
+                input: String::new(),
+                response: "Tôi tên Hana".into(),
+            },
+            InstructionRecord {
+                instruction: "Bạn làm gì".into(),
+                input: String::new(),
+                response: "Tôi học từ dữ liệu".into(),
+            },
+            InstructionRecord {
+                instruction: "Giải thích AI".into(),
+                input: String::new(),
+                response: "AI là trí tuệ nhân tạo".into(),
+            },
+        ];
+        let config = TransformerTrainConfig {
+            epochs: 30,
+            learning_rate: 0.01,
+            d_model: 8,
+            n_heads: 2,
+            n_layers: 1,
+            max_seq_len: 48,
+            ff_hidden_size: 16,
+            max_vocab: 256,
+            batch_size: 2,
+            seed: 117,
+            use_rope: false,
+            early_stopping_patience: 2,
+            select_best_validation_checkpoint: true,
+        };
+        let (model, report) = train_transformer_instruction_model_with_split(
+            &records,
+            &[0, 1, 2],
+            &[3],
+            &config,
+        )
+        .unwrap();
+        assert!(report.best_epoch >= 1 && report.best_epoch <= report.history.len());
+        let min_val = report
+            .history
+            .iter()
+            .map(|m| m.validation_loss)
+            .fold(f64::INFINITY, f64::min);
+        assert!((report.best_validation_loss - min_val).abs() < 1e-12);
+        assert!(
+            (report.history[report.best_epoch - 1].validation_loss
+                - report.best_validation_loss)
+                .abs()
+                < 1e-12
+        );
+        if report.stopped_early {
+            assert_eq!(report.history.len(), report.best_epoch + 2);
+        }
+        // The returned model must be exactly the best epoch's snapshot:
+        // retraining for precisely that many epochs reproduces it bit-for-bit.
+        let mut exact_config = config.clone();
+        exact_config.epochs = report.best_epoch;
+        exact_config.early_stopping_patience = 0;
+        exact_config.select_best_validation_checkpoint = false;
+        let (exact_model, _) =
+            train_transformer_instruction_model_with_split(&records, &[0, 1, 2], &[3], &exact_config)
+                .unwrap();
+        let max_delta = model
+            .parameters
+            .iter()
+            .zip(&exact_model.parameters)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_delta < 1e-12,
+            "best snapshot differs from retrain at best epoch by {max_delta}"
+        );
+        assert_eq!(model.trained_steps, exact_model.trained_steps);
+        assert_eq!(report.optimizer_updates, model.optimizer_step_count());
+    }
+
+    #[test]
     fn transformer_resume_matches_uninterrupted_training_after_checkpoint_roundtrip() {
         let training = vec![
             "Hana hoc ngon ngu tu du lieu tieng Viet.".to_string(),
@@ -2178,6 +2587,9 @@ mod tests {
             max_vocab: 256,
             batch_size: 2,
             seed: 73,
+            use_rope: false,
+            early_stopping_patience: 0,
+            select_best_validation_checkpoint: false,
         };
         let (uninterrupted_model, uninterrupted_report) =
             train_transformer_language_model_with_split(&training, &validation, &config).unwrap();

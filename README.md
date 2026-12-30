@@ -223,11 +223,78 @@ checkpoint và metrics riêng, không ghi đè dữ liệu/checkpoint mặc đ�
 **Mô hình ngôn ngữ tự huấn luyện:** Hana có neural bigram và decoder-only Transformer nhiều block, đều
 khởi tạo trọng số ngẫu nhiên. CLI và API hỗ trợ huấn luyện corpus văn bản; CLI, API và Language Model Lab
 cũng hỗ trợ instruction có giám sát (`train-transformer-chat`). Với instruction, loss chỉ áp dụng lên token
-câu trả lời của Hana, không áp dụng lên phần câu hỏi. Chatbox trong Language Model Lab gọi checkpoint
-instruction riêng. Checkpoint ngôn ngữ được lưu dưới `models/language/`, không dùng Ollama/Qwen/API nhà
-cung cấp và không ghi đè `models/checkpoints/best.json`. Xem `docs/FROM_SCRATCH_LANGUAGE_MODEL.md` để
-biết định dạng JSONL, lệnh huấn luyện và các giới hạn hiện tại. Đây vẫn là Transformer nhỏ thử nghiệm;
-chưa có corpus hội thoại thực tế được cung cấp và chưa thể tuyên bố chatbot đã trả lời tiếng Việt tốt.
+câu trả lời của Hana, không áp dụng lên phần câu hỏi. Instruction SFT (train/resume/fine-tune) dùng
+sequence-level training — một lượt forward/backward cho cả câu thay vì từng token (~40× nhanh hơn ở
+cấu hình đã đo) — và mặc định **chọn snapshot theo validation loss tốt nhất kèm early stopping**
+(patience 6 ở API; CLI có `--early-stopping-patience` / `--select-best-validation-checkpoint`), report
+ghi thêm `best_epoch`/`best_validation_loss`/`stopped_early`. Checkpoint ngôn ngữ được lưu dưới
+`models/language/`, không dùng Ollama/Qwen/API nhà cung cấp và không ghi đè
+`models/checkpoints/best.json`. Xem `docs/FROM_SCRATCH_LANGUAGE_MODEL.md` để biết định dạng JSONL,
+lệnh huấn luyện và các giới hạn hiện tại.
+
+**Trạng thái chat thử nghiệm hiện tại:** checkpoint experimental mới nhất (xem
+`data/language/instruction/training_history.jsonl` để lấy id hiện hành; tại thời điểm cập nhật là
+`hana-chat-1798599500-2`, 374.352 tham số, dataset `hana-direct-sft-v7.jsonl` 811 records gồm hội thoại
+thủ công + biến thể bề mặt (case/dấu câu/đại từ) + câu hỏi ngoài phạm vi có abstention response +
+grounded/fluency từ export đã duyệt, best validation loss 1.496 ở epoch 17, dừng sớm ở epoch 23/24,
+test loss 4.194 trên 130 records held-out được gắn vào report khi train bằng `test_records`).
+Endpoint preview cho phép kết nối checkpoint này vào Hana Chat thử nghiệm với temperature 0.6 và
+trần 80 token mới (đã đo trên golden set: 0.55–0.65 cho tỷ lệ đạt cao nhất, xem E013); vì
+checkpoint chỉ được huấn luyện trên lượt hội thoại đơn lẻ, client chỉ gửi tin nhắn hiện tại (không kèm
+lịch sử). Endpoint preview còn có **intent gate**: phân loại tin nhắn bằng Dice similarity trên token
+đã gập dấu với instruction trong dataset đã train — nếu câu gần nhất là ví dụ abstention hoặc điểm
+thấp hơn ngưỡng 0.5 thì từ chối rõ ràng thay vì sinh văn bản bịa (đã kiểm chứng: 7/8 câu hỏi lạ
+held-out bị từ chối; còn một ca lọt do giống gần với câu đã-train). Kho dữ liệu lớn hơn, gồm 701 bài
+tiếng Việt tải từ vi.wikipedia.org (`data/raw/text/vi/wikipedia_vi_expanded_20261229.jsonl`, kèm
+title/URL/revision/CC-BY-SA), đã được thử ở dataset v6 nhưng làm loãng phần hội thoại cốt lõi khi
+train tại trần 5M step mặc định nên chưa dùng làm mặc định — xem `docs/experiments.md`
+E002–E014. Đây vẫn là Transformer nhỏ thử nghiệm: trả lời đúng một số câu đơn giản trong phạm vi đã
+huấn luyện; chưa thể tuyên bố chatbot đã trả lời tiếng Việt tốt và chưa có checkpoint production.
+
+**Ổn định sinh văn bản:** UI thử nghiệm gửi temperature 0.6 (điểm cao nhất khi quét 0.2–0.8 trên
+golden set ở seed cố định 42) và tối đa 80 token mới. Sampler giữ phạt lặp mềm + top-k 16 như cũ —
+các biến thể phạt mạnh hơn/chặn cứng n-gram đã được đo là phá các cụm hợp lệ lặp tự nhiên trong đáp
+án chuẩn (`huấn luyện`, `tiếng Việt`) nên đã gỡ bỏ; chống lặp từ nằm ở guardrail hậu xử lý của
+endpoint preview: giữ tối đa 2 câu đầu và dừng trước câu đầu tiên chứa từ lặp kề nhau (triệu chứng
+`toàn toàn`/`máy máy`), rơi về câu dự phòng chỉ khi ngay câu đầu đã lặp.
+Đầu vào được chuẩn hoá gộp khoảng trắng trước khi vào gate và prompt (template huấn luyện/suy luận
+là một định dạng duy nhất `Người dùng: …\nHana:`; tokenizer NFC hoá tiếng Việt khi encode).
+
+**Vòng lặp tự học có kiểm soát (không tự học từ output thô của model):** câu hỏi bị intent gate từ
+chối được ghi vào `data/pending_questions.jsonl`; `tools/process_pending_questions.py` gom cụm theo
+Dice similarity và tách thành `data/reject_pool.jsonl` (ngoài phạm vi → ghép câu từ chối chuẩn để
+train) và `data/pending_review.jsonl` (trong phạm vi nhưng chưa có nhãn chắc chắn → chờ người duyệt,
+không tự đưa vào train). `tools/augment_questions.py` sinh biến thể câu hỏi có kiểm soát (case, dấu
+câu, từ đệm, đại từ bạn/cậu) từ tập sạch `data/seed_sft.jsonl` thành `data/synthetic_aug.jsonl`,
+luôn ghép với câu trả lời chuẩn đã duyệt của câu gốc — tuyệt đối không dùng văn bản model sinh ra
+làm dữ liệu train (chống model collapse). Khi retrain, dữ liệu gốc luôn được trộn lại toàn bộ
+(replay) cùng synthetic/reject mới.
+
+**Cổng kiểm duyệt tự động trước khi promote:** `tools/eval_gate.py` so checkpoint ứng viên với
+champion hiện tại trên ba điều kiện: test loss tổng trên tập held-out không cao hơn, tỷ lệ đạt bộ
+câu chuẩn `eval/golden_test.jsonl` không thấp hơn, và tỷ lệ từ chối đúng câu ngoài phạm vi đạt
+≥85% — thiếu một điều kiện là FAIL và giữ nguyên champion. Lượt ứng viên trên seed+synthetic+reject
+(E010) đạt golden 17/30 cao hơn champion 15/30 và từ chối OOD 10/10 nhưng test loss tổng 5.044 cao
+hơn champion 4.194 (nặng ở nhóm grounded) nên bị cổng từ chối promote; champion được khôi phục ở
+E011. Test loss từng nhóm (grounded/paraphrase/OOD) đo bằng CLI `evaluate-transformer-chat`.
+
+**Nâng cấp hạ tầng đã triển khai:** đánh giá loss mỗi epoch (train/validation) được song song hoá bằng
+rayon (`mean_sequence_loss`/`mean_transformer_loss`), gỡ nút thắt đơn luồng còn lại sau sequence
+training. Transformer hỗ trợ **RoPE tuỳ chọn** (`use_rope`, mặc định tắt để tương thích checkpoint cũ;
+CLI `--use-rope`, fine-tune từ pretrained bắt buộc khớp cờ này; đã kiểm chứng bằng finite-difference).
+Checkpoint Transformer lưu thêm được dạng **safetensors** (`save_safetensors`/`load_safetensors`,
+`load()` tự nhận diện đuôi `.safetensors`, CLI `convert-checkpoint` chuyển đổi hai chiều) — trên
+champion hiện hành: 31,5 MB JSON → 9,1 MB safetensors và bit-exact sau khi bật feature
+`float_roundtrip` cho serde_json (trước đó JSON parse lệch tối đa 1 ulp so với giá trị gốc).
+Dữ liệu bảng đã xử lý được ghi thêm **bản sao Parquet** cạnh JSON trong `save_split`
+(cột `f0..f{n-1}` Float64 + `target` Int64, scaler trong metadata file, đọc lại bằng
+`load_split_parquet`; JSON vẫn là định dạng canonical mà các loader cũ đọc). Image classifier có
+augmentation tuỳ chọn (flip ngang + jitter độ sáng, chỉ khi train; CLI `--augment`, API bật mặc định).
+Chưa làm trong lượt này, có chủ đích: chuyển lõi sang candle/burn-GPU (viết lại autograd toàn bộ,
+phá định dạng checkpoint/optimizer hiện tại — cần dự án riêng), RMSNorm (đổi layout tham số, cần
+migration checkpoint), CNN thay MLP và EXIF orientation cho Image Lab, hoàn thiện remote worker
+gRPC/WebSocket (khung Node Registry/heartbeat đã có) và decoder audio/video (symphonia) — xem
+`docs/experiments.md` E012.
 
 Language Model Lab có kho Dataset hội thoại riêng: nhận JSONL UTF-8, kiểm tra từng dòng, loại trùng,
 lưu bản gốc + bản chuẩn hóa + metadata SHA-256 theo từng `dataset_id`; dataset đã xác thực có thể
@@ -329,6 +396,6 @@ huấn luyện phân tán nhiều máy.
 - Đã chạy `cargo check --workspace`, `cargo fmt --all -- --check`, `node --check deployment/assets/app.js`, kiểm tra cú pháp các PowerShell collector, parse JSON Schema/registry/VOER queue và `git diff --check` thành công.
 - Đã chạy smoke test trình duyệt thật trên dashboard Image Lab: tạo dataset tổng hợp, tải một và nhiều ảnh PNG lên class mới, huấn luyện classifier, dự đoán ảnh mẫu vừa tải lên và dự đoán ảnh tải lên qua biểu mẫu (preview ảnh, xác suất, không lỗi console). Lượt smoke này đã phát hiện và sửa hai lỗi chặn biểu mẫu: `pattern` HTML không hợp lệ dưới cờ regex `v` của trình duyệt và `step` của learning rate khiến giá trị mặc định `0.01` bị coi là không hợp lệ.
 - Đã chạy smoke test CLI `inspect-images` với PNG mẫu và xuất JSON thành công, cùng smoke test API thật (server `hana-api`, `HANA_ROOT` tạm): token dataset/classifier, upload ảnh PNG vào class mới, xem trước ảnh upload, dự đoán ảnh tải lên, train lại classifier có class upload, upload thiếu khóa trả `401`, ảnh giả trả `400`. Image Lab hiện có bounded pixel decoder (PNG/JPEG/BMP), classifier MLP và VAE thử nghiệm; test dùng ảnh hình học tổng hợp, chưa chứng minh khả năng tổng quát hóa trên ảnh thực tế. Ảnh upload nhận PNG/JPEG/BMP/GIF/WebP tối đa 16 MiB, chưa kiểm duyệt nội dung, chưa tự xóa; TIFF chưa decode được (chỉ preflight header); GIF/WebP động lấy khung hình đầu. EXIF, đánh giá chất lượng ảnh và xử lý audio/video chưa hoàn thiện.
-- Dashboard có nhập/huấn luyện dữ liệu bảng CSV có nhãn, Image Lab thử nghiệm và Language Model Lab cho bigram/Transformer text, kho Dataset hội thoại JSONL có phiên bản. Chưa có corpus hội thoại thực tế được duyệt; chưa có instruction checkpoint production, chất lượng trả lời tiếng Việt chưa được xác nhận. Audio/video và dữ liệu đa phương thức chưa hoàn thiện.
+- Dashboard có nhập/huấn luyện dữ liệu bảng CSV có nhãn, Image Lab thử nghiệm và Language Model Lab cho bigram/Transformer text, kho Dataset hội thoại JSONL có phiên bản. Đã có corpus hội thoại thử nghiệm (dataset v7, gồm hội thoại/biến thể bề mặt/abstention tự soạn + grounded từ export đã duyệt) và checkpoint experimental (`experimental_unverified_direct_sft`) trả lời đúng một số câu hỏi đơn giản trong phạm vi đã huấn luyện, còn câu ngoài phạm vi được intent gate từ chối ở endpoint preview; vẫn chưa có instruction checkpoint production, chưa có corpus hội thoại thực tế được duyệt ở quy mô lớn và chất lượng tổng quát chưa được xác nhận. Audio/video và dữ liệu đa phương thức chưa hoàn thiện.
 - API có xác thực tùy chọn qua `HANA_API_KEY`, access log và request metrics cơ bản; chưa có rate limiting. Docker image chưa được build xác minh trong lượt này.
 - Các model hiện hỗ trợ là những mô hình phân loại tabular trong `src/models/`; không nên coi đây là nền tảng deep learning đa phương thức hoàn chỉnh. Dữ liệu mẫu vẫn là dữ liệu tổng hợp; chưa có categorical encoder hoặc probability calibration.

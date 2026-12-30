@@ -29,6 +29,11 @@ pub struct TransformerConfig {
     pub max_seq_len: usize,
     pub ff_hidden_size: usize,
     pub seed: u64,
+    /// Apply rotary position embeddings (RoPE) to queries/keys. Default
+    /// `false` keeps the learned absolute position embeddings and remains
+    /// compatible with checkpoints written before this field existed.
+    #[serde(default)]
+    pub use_rope: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +59,7 @@ impl Default for TransformerConfig {
             max_seq_len: 64,
             ff_hidden_size: 128,
             seed: 42,
+            use_rope: false,
         }
     }
 }
@@ -391,6 +397,35 @@ impl TransformerDecoderLanguageModel {
         self.optimizer_step
     }
 
+    /// Rebuild a model from externally stored tensors (e.g. safetensors),
+    /// validating shapes/finiteness exactly like checkpoint JSON loading.
+    pub fn from_parts(
+        tokenizer: Tokenizer,
+        config: TransformerConfig,
+        parameters: Vec<f64>,
+        first_moment: Vec<f64>,
+        second_moment: Vec<f64>,
+        trained_steps: usize,
+        optimizer_step: usize,
+    ) -> Result<Self> {
+        let mut model = Self {
+            tokenizer,
+            config,
+            first_moment,
+            second_moment,
+            parameters,
+            trained_steps,
+            optimizer_step,
+        };
+        model.validate_checkpoint_state()?;
+        Ok(model)
+    }
+
+    /// Read-only access to AdamW moment vectors for binary serialization.
+    pub(crate) fn optimizer_moments(&self) -> (&[f64], &[f64]) {
+        (&self.first_moment, &self.second_moment)
+    }
+
     pub(crate) fn validate_optimizer_state(&mut self) -> Result<()> {
         let expected = self.parameters.len();
         if self.first_moment.is_empty() && self.second_moment.is_empty() {
@@ -472,7 +507,7 @@ impl TransformerDecoderLanguageModel {
         let mut block_caches = Vec::with_capacity(layout.blocks.len());
         for block in &layout.blocks {
             let input_states = states.clone();
-            let queries: Vec<Vec<f64>> = input_states
+            let mut queries: Vec<Vec<f64>> = input_states
                 .iter()
                 .map(|row| {
                     linear_forward(
@@ -485,7 +520,7 @@ impl TransformerDecoderLanguageModel {
                     )
                 })
                 .collect();
-            let keys: Vec<Vec<f64>> = input_states
+            let mut keys: Vec<Vec<f64>> = input_states
                 .iter()
                 .map(|row| {
                     linear_forward(
@@ -511,6 +546,10 @@ impl TransformerDecoderLanguageModel {
                     )
                 })
                 .collect();
+            if self.config.use_rope {
+                apply_rope(&mut queries, head_dim, false);
+                apply_rope(&mut keys, head_dim, false);
+            }
             let mut attention_weights = vec![vec![vec![0.0; seq_len]; heads]; seq_len];
             let mut attention_contexts = vec![vec![0.0; d]; seq_len];
             let scale = (head_dim as f64).sqrt();
@@ -757,6 +796,10 @@ impl TransformerDecoderLanguageModel {
                 }
             }
 
+            if self.config.use_rope {
+                apply_rope(&mut grad_queries, head_dim, true);
+                apply_rope(&mut grad_keys, head_dim, true);
+            }
             for position in 0..seq_len {
                 for input in 0..d {
                     for output in 0..d {
@@ -1221,6 +1264,34 @@ impl TransformerDecoderLanguageModel {
     }
 }
 
+/// Apply rotary position embeddings (or their transpose when `inverse`)
+/// to every row, rotating dimension pairs within each attention head by an
+/// angle proportional to the absolute position. Odd trailing dimensions of
+/// an odd head_dim are left unchanged.
+fn apply_rope(states: &mut [Vec<f64>], head_dim: usize, inverse: bool) {
+    if head_dim < 2 {
+        return;
+    }
+    for (position, row) in states.iter_mut().enumerate() {
+        let mut head_start = 0usize;
+        while head_start + head_dim <= row.len() {
+            let mut i = 0usize;
+            while i + 1 < head_dim {
+                let theta = position as f64 * 10_000f64.powf(-(i as f64) / head_dim as f64);
+                let (sin, cos) = theta.sin_cos();
+                let (sin, cos) = if inverse { (-sin, cos) } else { (sin, cos) };
+                let idx = head_start + i;
+                let x0 = row[idx];
+                let x1 = row[idx + 1];
+                row[idx] = x0 * cos - x1 * sin;
+                row[idx + 1] = x0 * sin + x1 * cos;
+                i += 2;
+            }
+            head_start += head_dim;
+        }
+    }
+}
+
 /// Restrict sampling to the model's strongest candidates and discourage
 /// pathological repetition. This improves decoding stability; it cannot
 /// compensate for an under-trained or provenance-ineligible checkpoint.
@@ -1239,6 +1310,10 @@ fn sample_next_token(
         bail!("Invalid next-token probability distribution");
     }
 
+    // NOTE: repetition handling lives in the preview endpoint's
+    // post-processing guardrail, not here. Stronger in-sampler penalties
+    // and n-gram hard blocks were measured to push this tiny checkpoint off
+    // its memorized canonical paths within the first tokens.
     let mut candidates: Vec<(usize, f64)> = probabilities
         .iter()
         .enumerate()
@@ -1397,6 +1472,7 @@ mod tests {
                 max_seq_len: 8,
                 ff_hidden_size: 16,
                 seed: 13,
+                use_rope: false,
             },
         )
         .unwrap()
@@ -1551,6 +1627,51 @@ mod tests {
                 gradients[index]
             );
         }
+    }
+
+    #[test]
+    fn rope_sequence_gradient_matches_finite_difference() {
+        let mut model = tiny_model_with_layers(2);
+        model.config.use_rope = true;
+        let ids = model.tokenizer.encode("hana hoc ai");
+        let first_target = 2;
+        let (_, count, gradients) =
+            model.sequence_loss_and_gradient(&ids, first_target).unwrap();
+        assert_eq!(count, ids.len() - first_target);
+        let mean_of = |m: &TransformerDecoderLanguageModel| {
+            let (s, c) = m.supervised_sequence_loss(&ids, first_target).unwrap();
+            s / c as f64
+        };
+        let layout = model.parameter_layout_for_test();
+        let block = &layout.blocks[0];
+        let indices = [
+            layout.token_embeddings.start + ids[0] * model.config.d_model,
+            block.query_weights.start + 2,
+            block.key_weights.start + 5,
+            block.attention_output_weights.start + 1,
+            block.ff1_weights.start + 3,
+            layout.language_head_weights.start + ids[first_target],
+        ];
+        let epsilon = 1e-5;
+        for index in indices {
+            let mut plus = model.clone();
+            plus.parameters[index] += epsilon;
+            let mut minus = model.clone();
+            minus.parameters[index] -= epsilon;
+            let numerical = (mean_of(&plus) - mean_of(&minus)) / (2.0 * epsilon);
+            assert!(
+                (numerical - gradients[index]).abs() < 1e-5,
+                "rope finite difference mismatch at {index}: numeric={numerical}, analytic={}",
+                gradients[index]
+            );
+        }
+        // RoPE must actually change outputs vs the same weights without it.
+        let mut plain = model.clone();
+        plain.config.use_rope = false;
+        assert_ne!(
+            model.next_token_probabilities(&ids[..ids.len() - 1]).unwrap(),
+            plain.next_token_probabilities(&ids[..ids.len() - 1]).unwrap()
+        );
     }
 
     #[test]
@@ -1710,6 +1831,7 @@ mod tests {
             max_seq_len: 32,
             ff_hidden_size: 64,
             seed: 42,
+            use_rope: false,
         };
         let single =
             TransformerDecoderLanguageModel::estimate_training_memory(&config, 256, 1).unwrap();

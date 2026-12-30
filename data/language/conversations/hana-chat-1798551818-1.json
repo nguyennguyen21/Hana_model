@@ -1,0 +1,22 @@
+{
+  "conversation_id": "hana-chat-1798551818-1",
+  "created_at": 1798551818,
+  "messages": [
+    {
+      "content": "Hello",
+      "created_at": 1798551824,
+      "role": "user"
+    },
+    {
+      "citations": [],
+      "content": "Chào bạn! Mình là Hana, trợ lý AI đang được phát triển. Bạn muốn hỏi điều gì hoặc cần mình giúp thực hiện công việc nào?",
+      "created_at": 1798551824,
+      "kind": "greeting",
+      "role": "assistant"
+    }
+  ],
+  "summarized_message_count": 0,
+  "summary": "",
+  "title": "Hello",
+  "updated_at": 1798551824
+}

@@ -1,0 +1,30 @@
+{"question": "hello", "must_contain": ["Xin chào"], "group": "greeting"}
+{"question": "Hello", "must_contain": ["Xin chào"], "group": "greeting"}
+{"question": "Xin chào", "must_contain": ["Xin chào"], "group": "greeting"}
+{"question": "chào bạn", "must_contain": ["Chào bạn"], "group": "greeting"}
+{"question": "hi", "must_contain": ["Chào bạn"], "group": "greeting"}
+{"question": "bạn là ai", "must_contain": ["Hana"], "group": "identity"}
+{"question": "cậu là ai", "must_contain": ["Hana"], "group": "identity"}
+{"question": "Bạn là ai?", "must_contain": ["Hana"], "group": "identity"}
+{"question": "bạn tên gì", "must_contain": ["Hana"], "group": "identity"}
+{"question": "cậu tên gì", "must_contain": ["Hana"], "group": "identity"}
+{"question": "bạn bao tuổi rồi", "must_contain": ["không tính tuổi"], "group": "identity"}
+{"question": "vậy bạn học về cái gì", "must_contain": ["huấn luyện"], "group": "about_training"}
+{"question": "bạn học về cái gì", "must_contain": ["huấn luyện"], "group": "about_training"}
+{"question": "dữ liệu huấn luyện của bạn gồm những gì", "must_contain": ["huấn luyện"], "group": "about_training"}
+{"question": "Bạn có thể trả lời về gì", "must_contain": ["tiếng Việt"], "group": "topics"}
+{"question": "chủ đề của bạn gồm gì", "must_contain": ["tiếng Việt"], "group": "topics"}
+{"question": "bạn làm được gì", "must_contain": ["tiếng Việt"], "group": "topics"}
+{"question": "viết thử đi", "must_contain": ["Hana"], "group": "writing"}
+{"question": "hãy viết thử", "must_contain": ["Hana"], "group": "writing"}
+{"question": "bạn khỏe không", "must_contain": ["hoạt động bình thường"], "group": "wellbeing"}
+{"question": "cậu khỏe không", "must_contain": ["hoạt động bình thường"], "group": "wellbeing"}
+{"question": "hôm nay bạn thế nào", "must_contain": ["sẵn sàng"], "group": "wellbeing"}
+{"question": "cảm ơn bạn", "must_contain": ["Không có chi"], "group": "polite"}
+{"question": "tạm biệt", "must_contain": ["Tạm biệt"], "group": "polite"}
+{"question": "thủ đô của Việt Nam là gì", "must_contain": ["Hà Nội"], "group": "simple_qa"}
+{"question": "ai là gì", "must_contain": ["trí tuệ nhân tạo"], "group": "simple_qa"}
+{"question": "bạn có biết hát không", "must_contain": ["không hát được"], "group": "simple_qa"}
+{"question": "bạn có biết máy tính là gì không", "must_contain": ["Máy tính"], "group": "simple_qa"}
+{"question": "1 + 1 bằng mấy", "must_contain": ["2"], "group": "simple_qa"}
+{"question": "hãy viết một câu về mùa xuân", "must_contain": ["xuân"], "group": "writing"}

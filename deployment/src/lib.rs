@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Instant, UNIX_EPOCH};
 
 use axum::body::Body;
@@ -3016,6 +3016,10 @@ struct TransformerTrainRequest {
 struct InstructionTrainRequest {
     #[serde(default)]
     records: Option<Vec<InstructionRecord>>,
+    /// Optional held-out test partition evaluated after training (never used
+    /// for gradient updates); stored as `test_evaluation` in the report.
+    #[serde(default)]
+    test_records: Option<Vec<InstructionRecord>>,
     #[serde(default)]
     dataset_id: Option<String>,
     #[serde(default)]
@@ -5718,6 +5722,9 @@ async fn api_language_transformer_train(
         max_vocab: selected.max_vocab,
         batch_size: payload.batch_size.unwrap_or(1),
         seed: selected.seed,
+        use_rope: false,
+        early_stopping_patience: 0,
+        select_best_validation_checkpoint: false,
     };
     if !(1..=100).contains(&config.epochs)
         || !(4..=128).contains(&config.d_model)
@@ -5952,6 +5959,22 @@ async fn api_language_instruction_train(
             ));
         }
     };
+    let test_records = payload.test_records;
+    if let Some(records) = &test_records {
+        if records.is_empty()
+            || records.iter().any(|record| {
+                record.instruction.trim().is_empty()
+                    || record.response.trim().is_empty()
+                    || record.instruction.len() > 64 * 1024
+                    || record.input.len() > 64 * 1024
+                    || record.response.len() > 64 * 1024
+            })
+        {
+            return Err(ApiError::bad_request(
+                "test_records, when provided, must be non-empty records with non-empty instruction/response and fields within 64 KiB",
+            ));
+        }
+    }
     let explicit_split: Option<(Vec<usize>, Vec<usize>, String)> =
         if let Some(split_id) = payload.split_id.as_deref() {
             let Some(dataset_id) = source_dataset_id.as_deref() else {
@@ -6125,6 +6148,9 @@ async fn api_language_instruction_train(
         max_vocab: selected.max_vocab,
         batch_size: payload.batch_size.unwrap_or(1),
         seed: selected.seed,
+        use_rope: false,
+        early_stopping_patience: 6,
+        select_best_validation_checkpoint: true,
     };
     if !(1..=100).contains(&config.epochs)
         || !(4..=128).contains(&config.d_model)
@@ -6178,6 +6204,21 @@ async fn api_language_instruction_train(
         } else {
             train_transformer_instruction_model(&records, &config)?
         };
+        let test_evaluation = match &test_records {
+            Some(records) if !records.is_empty() => {
+                let (loss, perplexity, examples) =
+                    evaluate_transformer_instruction_model(&model, records)?;
+                json!({
+                    "partition": "test",
+                    "records": records.len(),
+                    "assistant_response_examples": examples,
+                    "loss": loss,
+                    "perplexity": perplexity,
+                    "used_for_gradient_updates": false
+                })
+            }
+            _ => Value::Null,
+        };
         let checkpoint_path = root
             .join("models")
             .join("language")
@@ -6203,6 +6244,7 @@ async fn api_language_instruction_train(
             serde_json::to_vec_pretty(&json!({
                 "report": report,
                 "checkpoint_sha256": checkpoint_sha256,
+                "test_evaluation": test_evaluation.clone(),
                 "training_provenance": {
                     "pipeline": "experimental_unverified_direct_sft",
                     "promoted_to_production": false,
@@ -6235,6 +6277,7 @@ async fn api_language_instruction_train(
             "checkpoint": checkpoint_path.display().to_string(),
             "checkpoint_sha256": checkpoint_sha256,
             "training_mode": "experimental_unverified_direct_sft",
+            "test_evaluation": test_evaluation.clone(),
             "auto_config": auto_report_for_run,
             "promoted_to_production": false,
             "training_config": {
@@ -6263,6 +6306,7 @@ async fn api_language_instruction_train(
             "trained_from_scratch": true,
             "loss_scope": "assistant_response_tokens_only",
             "training_mode": "experimental_unverified_direct_sft",
+            "test_evaluation": test_evaluation,
             "promoted_to_production": false
         }))
     })
@@ -7031,6 +7075,9 @@ async fn api_language_instruction_train_from_export(
         max_vocab: payload.max_vocab.unwrap_or(4000),
         batch_size: payload.batch_size.unwrap_or(1),
         seed: selected.seed,
+        use_rope: false,
+        early_stopping_patience: 6,
+        select_best_validation_checkpoint: true,
     };
     if !(4..=128).contains(&scratch_architecture.d_model)
         || !(1..=16).contains(&scratch_architecture.n_heads)
@@ -7081,6 +7128,9 @@ async fn api_language_instruction_train_from_export(
             max_vocab: base_bundle.as_ref().map(|b| b.model.tokenizer.vocab_size().max(Tokenizer::minimum_bpe_vocab_size())).unwrap_or(scratch_architecture.max_vocab),
             batch_size: scratch_architecture.batch_size,
             seed: selected.seed,
+            use_rope: base_bundle.as_ref().map(|b| b.model.config.use_rope).unwrap_or(scratch_architecture.use_rope),
+            early_stopping_patience: 6,
+            select_best_validation_checkpoint: true,
         };
         let mut records = train_records;
         let train_count = records.len();
@@ -8464,6 +8514,150 @@ async fn api_language_instruction_generate(
     })))
 }
 
+/// Intent gate for the experimental candidate preview. Tiny from-scratch
+/// checkpoints cannot reliably self-abstain (measured: their mean top-token
+/// probability overlaps heavily between in-scope and held-out prompts, and
+/// abstention examples in the training data do not generalize), so classify
+/// the message by token Dice similarity against the instructions of the
+/// dataset the candidate was trained on. If the nearest dataset example is
+/// an abstention example, or no example is similar enough, refuse explicitly
+/// instead of generating confident word salad. Disabled when the dataset
+/// file is unavailable. Only the experimental preview surface is gated;
+/// production generation paths are unchanged.
+const INTENT_GATE_DATASET: &str = "data/language/instruction/hana-direct-sft-v10.jsonl";
+const INTENT_GATE_MIN_SCORE: f64 = 0.5;
+const INTENT_GATE_ABSTAIN_PREFIXES: [&str; 3] = [
+    "Câu này nằm ngoài dữ liệu",
+    "Tôi chưa được huấn luyện về chủ đề này",
+    "Xin lỗi, câu hỏi này vượt quá",
+];
+const INTENT_GATE_REFUSAL: &str = "Câu này nằm ngoài dữ liệu tôi đã được huấn luyện nên tôi chưa trả lời được. Tôi mới học từ các câu hội thoại tiếng Việt đơn giản và những đoạn bách khoa có sẵn trong dự án Hana, kiến thức còn rất hạn chế. Bạn có thể hỏi tôi những câu trong phạm vi đó nhé.";
+
+struct IntentGateEntry {
+    tokens: HashSet<String>,
+    abstain: bool,
+}
+
+static INTENT_GATE_ENTRIES: OnceLock<Option<Vec<IntentGateEntry>>> = OnceLock::new();
+
+fn intent_gate_tokens(text: &str) -> HashSet<String> {
+    let folded: String = text
+        .to_lowercase()
+        .nfd()
+        .filter(|c| unicode_normalization::char::canonical_combining_class(*c) == 0)
+        .map(|c| if c == 'đ' { 'd' } else { c })
+        .collect();
+    folded
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn intent_gate_entries(root: &Path) -> Option<&'static Vec<IntentGateEntry>> {
+    INTENT_GATE_ENTRIES
+        .get_or_init(|| {
+            let contents = fs::read_to_string(root.join(INTENT_GATE_DATASET)).ok()?;
+            let mut entries = Vec::new();
+            for line in contents.lines().filter(|line| !line.trim().is_empty()) {
+                let Ok(record) = serde_json::from_str::<InstructionRecord>(line) else {
+                    continue;
+                };
+                let abstain = INTENT_GATE_ABSTAIN_PREFIXES
+                    .iter()
+                    .any(|prefix| record.response.starts_with(prefix));
+                entries.push(IntentGateEntry {
+                    tokens: intent_gate_tokens(&record.instruction),
+                    abstain,
+                });
+            }
+            (!entries.is_empty()).then_some(entries)
+        })
+        .as_ref()
+}
+
+/// Active-learning log: every question the intent gate refuses is appended
+/// to `data/pending_questions.jsonl` for offline clustering/review
+/// (`tools/process_pending_questions.py`). Best-effort; never fails a request.
+fn log_pending_question(root: &Path, message: &str, best_score: f64, nearest_abstain: bool) {
+    let path = root.join("data/pending_questions.jsonl");
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let line = json!({
+        "ts": unix_timestamp(),
+        "message": message,
+        "nearest_score": best_score,
+        "nearest_abstain": nearest_abstain,
+    });
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+const PREVIEW_FALLBACK: &str = "Hana chưa tạo được câu trả lời rõ ràng. Hãy thử câu hỏi khác.";
+
+/// Post-processing guardrail for experimental preview text: keep at most
+/// the first two sentences (tiny checkpoints derail in later sentences),
+/// stopping before the first sentence that contains an immediately repeated
+/// word (the classic "toàn toàn" / "máy máy" loop symptom). If even the
+/// first sentence repeats, fall back instead of showing the glitch.
+fn preview_guardrailed_text(text: &str) -> String {
+    fn has_adjacent_repeat(sentence: &str) -> bool {
+        let words: Vec<String> = sentence
+            .to_lowercase()
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|word| !word.is_empty())
+            .map(str::to_string)
+            .collect();
+        words.windows(2).any(|pair| pair[0] == pair[1])
+    }
+    let mut sentences: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if matches!(ch, '.' | '!' | '?') {
+            sentences.push(text[start..=idx].trim());
+            start = idx + ch.len_utf8();
+        }
+    }
+    if start < text.len() {
+        sentences.push(text[start..].trim());
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    for sentence in sentences.into_iter().filter(|s| !s.is_empty()).take(2) {
+        if has_adjacent_repeat(sentence) {
+            break;
+        }
+        kept.push(sentence);
+    }
+    if kept.is_empty() {
+        return PREVIEW_FALLBACK.to_string();
+    }
+    kept.join(" ")
+}
+
+/// (best Dice score, whether the nearest dataset example is an abstention
+/// example). `None` disables the gate (dataset unavailable or empty message).
+fn intent_gate_assessment(root: &Path, message: &str) -> Option<(f64, bool)> {
+    let entries = intent_gate_entries(root)?;
+    let message_tokens = intent_gate_tokens(message);
+    if message_tokens.is_empty() {
+        return None;
+    }
+    let mut best = (0.0f64, false);
+    for entry in entries {
+        if entry.tokens.is_empty() {
+            continue;
+        }
+        let overlap = message_tokens.intersection(&entry.tokens).count() as f64;
+        let score = 2.0 * overlap / (message_tokens.len() + entry.tokens.len()) as f64;
+        if score > best.0 {
+            best = (score, entry.abstain);
+        }
+    }
+    Some(best)
+}
+
 /// Local-only preview for an experimental SFT candidate. This deliberately
 /// does not promote the checkpoint or make it available to production chat.
 async fn api_language_instruction_candidate_preview(
@@ -8471,7 +8665,14 @@ async fn api_language_instruction_candidate_preview(
     AxumPath(model_id): AxumPath<String>,
     Json(payload): Json<InstructionGenerateRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let message = payload.message.trim().to_string();
+    // Input normalization for the experimental preview: the checkpoint was
+    // trained on single-line prompts, so collapse all whitespace runs
+    // (tokenizer NFC-normalizes Vietnamese internally during encoding).
+    let message = payload
+        .message
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if message.is_empty() || message.chars().count() > 4000 {
         return Err(ApiError::bad_request(
             "message must contain 1 to 4000 characters",
@@ -8522,6 +8723,31 @@ async fn api_language_instruction_candidate_preview(
             "Candidate has no supported corpus-export SFT provenance",
         ));
     }
+    if let Some((best_score, nearest_abstain)) =
+        intent_gate_assessment(&state.root, &message)
+    {
+        if nearest_abstain || best_score < INTENT_GATE_MIN_SCORE {
+            log_pending_question(&state.root, &message, best_score, nearest_abstain);
+            return Ok(Json(json!({
+                "model_id": model_id,
+                "model_type": "hana_transformer_decoder",
+                "assistant_response": INTENT_GATE_REFUSAL,
+                "generated_text": INTENT_GATE_REFUSAL,
+                "n_layers": report["report"]["n_layers"].as_u64().unwrap_or(0),
+                "generation_mode": "local_candidate_preview",
+                "chat_ready": false,
+                "production_promoted": false,
+                "model_generated": false,
+                "intent_gate": {
+                    "decision": "abstain_out_of_scope",
+                    "nearest_score": best_score,
+                    "nearest_is_abstention_example": nearest_abstain,
+                    "threshold": INTENT_GATE_MIN_SCORE
+                },
+                "quality_warning": "Đây là bản xem trước của checkpoint SFT thử nghiệm; câu hỏi ngoài phạm vi dữ liệu huấn luyện đã được cổng ý định từ chối thay vì sinh văn bản. Chưa được đánh giá đầy đủ hoặc đưa vào Hana Chat production."
+            })));
+        }
+    }
     let prompt = format!("Người dùng: {message}\nHana:");
     let max_new_tokens = payload.max_new_tokens;
     let temperature = payload.temperature;
@@ -8541,9 +8767,9 @@ async fn api_language_instruction_candidate_preview(
         .rsplit_once("hana:")
         .map(|(_, answer)| answer.trim().to_string())
         .unwrap_or_else(|| generated.clone());
-    let assistant_response = clean_assistant_output(&assistant_response).unwrap_or_else(|| {
-        "Hana chưa tạo được câu trả lời rõ ràng. Hãy thử câu hỏi khác.".to_string()
-    });
+    let assistant_response = clean_assistant_output(&assistant_response)
+        .unwrap_or_else(|| PREVIEW_FALLBACK.to_string());
+    let assistant_response = preview_guardrailed_text(&assistant_response);
     Ok(Json(json!({
         "model_id": model_id,
         "model_type": "hana_transformer_decoder",
@@ -8613,6 +8839,11 @@ async fn api_language_instruction_candidate_connect(
     let last_epoch = report["report"]["history"]
         .as_array()
         .and_then(|history| history.last());
+    // With best-checkpoint selection the returned model is the best epoch,
+    // not necessarily the last history entry; surface its validation loss.
+    let best_validation_loss = report["report"]["best_validation_loss"]
+        .as_f64()
+        .filter(|value| value.is_finite() && *value > 0.0);
     let provenance = &report["training_provenance"];
     let warning = if provenance["pretraining_skipped"] == true
         || provenance["base_model_id"].is_null()
@@ -8630,7 +8861,8 @@ async fn api_language_instruction_candidate_connect(
         "d_model": bundle.model.config.d_model,
         "max_seq_len": bundle.model.config.max_seq_len,
         "checkpoint_sha256": checkpoint_sha256,
-        "validation_loss": last_epoch.and_then(|epoch| epoch["validation_loss"].as_f64()),
+        "validation_loss": best_validation_loss
+            .or_else(|| last_epoch.and_then(|epoch| epoch["validation_loss"].as_f64())),
         "test_loss": report["test_evaluation"]["loss"],
         "test_records": report["test_evaluation"]["records"],
         "base_model_id": provenance["base_model_id"],
@@ -8795,12 +9027,67 @@ fn is_safe_relative(path: &Path) -> bool {
 mod training_recovery_tests {
     use super::{
         chat_production_ready, classify_training_failure, clean_assistant_output,
-        deterministic_chat_reply, looks_like_mojibake, needs_clarification,
-        normalize_instruction_text, parse_instruction_dataset, rag_benchmark_result_is_valid,
-        sanitize_assistant_output, sidecar_record_is_approved,
+        deterministic_chat_reply, intent_gate_assessment, intent_gate_tokens,
+        looks_like_mojibake, needs_clarification, normalize_instruction_text,
+        preview_guardrailed_text,
+        parse_instruction_dataset, rag_benchmark_result_is_valid, sanitize_assistant_output,
+        sidecar_record_is_approved,
     };
     use serde_json::{json, Value};
     use unicode_normalization::UnicodeNormalization;
+
+    #[test]
+    fn intent_gate_folds_vietnamese_and_classifies_nearest_dataset_example() {
+        let folded = intent_gate_tokens("Cậu là ai?");
+        assert!(folded.contains("cau") && folded.contains("la") && folded.contains("ai"));
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root
+            .path()
+            .join("data/language/instruction");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("hana-direct-sft-v10.jsonl"),
+            concat!(
+                "{\"instruction\":\"bạn là ai\",\"response\":\"Tôi là Hana\"}\n",
+                "{\"instruction\":\"giá vàng hôm nay bao nhiêu\",\"response\":\"Câu này nằm ngoài dữ liệu tôi đã được huấn luyện nên tôi chưa trả lời được.\"}\n"
+            ),
+        )
+        .unwrap();
+
+        let (score, abstain) = intent_gate_assessment(root.path(), "bạn là ai").unwrap();
+        assert_eq!(score, 1.0);
+        assert!(!abstain);
+
+        let (score, abstain) = intent_gate_assessment(root.path(), "giá xăng hôm nay bao nhiêu").unwrap();
+        assert!(score >= super::INTENT_GATE_MIN_SCORE);
+        assert!(abstain, "nearest example is an abstention example");
+
+        let (score, abstain) = intent_gate_assessment(root.path(), "con ngỗng ăn gì").unwrap();
+        assert!(score < super::INTENT_GATE_MIN_SCORE);
+        assert!(!abstain);
+    }
+
+    #[test]
+    fn preview_guardrail_keeps_two_sentences_and_rejects_repeated_words() {
+        assert_eq!(
+            preview_guardrailed_text("Câu một ở đây. Câu hai ở đây! Câu ba bị cắt bỏ."),
+            "Câu một ở đây. Câu hai ở đây!"
+        );
+        // Repeat in the second sentence: keep only the clean first sentence.
+        assert_eq!(
+            preview_guardrailed_text("Tôi là Hana đây. Tôi là là trợ lý AI."),
+            "Tôi là Hana đây."
+        );
+        assert_eq!(
+            preview_guardrailed_text("Tôi là Hana, mô hình tự máy máy luyện."),
+            super::PREVIEW_FALLBACK
+        );
+        assert_eq!(
+            preview_guardrailed_text("Tôi là Hana, trợ lý AI tiếng Việt."),
+            "Tôi là Hana, trợ lý AI tiếng Việt."
+        );
+    }
 
     #[test]
     fn production_chat_requires_both_verified_transformer_and_approved_sft() {
