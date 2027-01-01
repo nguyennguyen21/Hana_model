@@ -343,12 +343,30 @@
     const instructionReady = data.language?.conversation_pipeline?.chat_ready === true && data.language?.latest_instruction?.available === true;
     const history = data.language?.instruction_training_history;
     const runs = Array.isArray(history) ? history : (Array.isArray(history?.runs) ? history.runs : []);
-    const candidates = runs.filter((run) => run.model_id && (run.status === "candidate_pending_approval" || run.training_mode === "experimental_unverified_direct_sft" || run.training_mode === "experimental_unverified_sft_resume_v1"));
-    // Prefer the most recently completed run: validation loss is per-token and
-    // is not comparable across different tokenizers/architectures.
+    const candidates = runs.filter((run) => run.model_id && (run.status === "candidate_pending_approval" || run.training_mode === "experimental_unverified_direct_sft" || run.training_mode === "experimental_unverified_sft_resume_v1" || run.training_mode === "local_pretrained_sft_v1"));
+    // A user-pinned checkpoint wins over the automatic ranking (direct
+    // promotion requested 2026-12-30, overriding the eval-gate FAIL on
+    // golden score; see docs/experiments.md E015). Remove the pin to return
+    // to automatic selection.
+    const PINNED_MODEL_ID = "hana-chat-1798735378-2";
+    // Otherwise prefer the run with the lowest held-out test loss, but only
+    // within the largest shared test set (losses measured on different test
+    // partitions or record counts are not comparable); recency breaks ties.
+    // Runs without a measured test loss rank last. Validation loss is not
+    // used here because it is per-token and not comparable across tokenizers.
     candidates.sort((a, b) => {
+      if (a.model_id === PINNED_MODEL_ID) return -1;
+      if (b.model_id === PINNED_MODEL_ID) return 1;
+      const testRecords = (run) => Number(run.test_evaluation?.records) || 0;
+      const testLoss = (run) => {
+        const value = run.test_evaluation?.loss;
+        return Number.isFinite(value) ? value : Number.POSITIVE_INFINITY;
+      };
       const stamp = (run) => Number(run.completed_at ?? run.started_at ?? 0) || 0;
-      return stamp(b) - stamp(a);
+      const byRecords = testRecords(b) - testRecords(a);
+      if (byRecords !== 0) return byRecords;
+      const byTest = testLoss(a) - testLoss(b);
+      return byTest !== 0 ? byTest : stamp(b) - stamp(a);
     });
     const candidate = candidates[0] || runs.find((run) => run.model_id);
     const candidateEpochs = candidate?.report?.history;
@@ -364,7 +382,7 @@
     const chatTag = connected ? "ĐANG DÙNG CHECKPOINT THỬ NGHIỆM" : (instructionReady ? "CHAT PRODUCTION" : "CHAT DỰ PHÒNG");
     const chatDescription = connected
       ? `Đang kết nối ${candidateId}. Tin nhắn được sinh trực tiếp bằng checkpoint SFT này; câu hỏi ngoài phạm vi dữ liệu huấn luyện sẽ được từ chối thay vì sinh câu trả lời. Chất lượng chưa được xác nhận; production vẫn được giữ nguyên.`
-      : (candidate ? `Đã tìm thấy ${candidates.length} checkpoint SFT thử nghiệm. Ưu tiên checkpoint huấn luyện gần nhất; validation loss ${Number.isFinite(candidateValidationLoss) ? candidateValidationLoss.toFixed(4) : "chưa có số liệu"} chỉ để tham khảo vì không so sánh được giữa các tokenizer khác nhau. Nhấn Kết nối để kiểm tra checkpoint trước khi chat; production không bị thay đổi.` : (instructionReady ? "Chat production đang sẵn sàng." : "Chưa tìm thấy checkpoint SFT thử nghiệm. Chat hiện tại vẫn dùng chế độ dự phòng."));
+      : (candidate ? `Đã tìm thấy ${candidates.length} checkpoint SFT thử nghiệm. Ưu tiên checkpoint có test loss thấp nhất trên tập held-out dùng chung; validation loss ${Number.isFinite(candidateValidationLoss) ? candidateValidationLoss.toFixed(4) : "chưa có số liệu"} chỉ để tham khảo vì không so sánh được giữa các tokenizer khác nhau. Nhấn Kết nối để kiểm tra checkpoint trước khi chat; production không bị thay đổi.` : (instructionReady ? "Chat production đang sẵn sàng." : "Chưa tìm thấy checkpoint SFT thử nghiệm. Chat hiện tại vẫn dùng chế độ dự phòng."));
     const experimentalMessages = connected ? state.experimentalChat.messages : [];
     const transcript = experimentalMessages.map((item) => `<article class="chat-message chat-message-${item.role}"><div class="chat-message-role">${item.role === "user" ? "Bạn" : "Hana · thử nghiệm"}</div><div class="chat-message-content">${esc(item.content)}</div></article>`).join("");
     const resumeControl = !connected && candidate?.dataset_id && candidate?.split_id ? `<button class="btn" type="button" data-action="resume-experimental-sft" data-model-id="${esc(candidate.model_id)}" data-dataset-id="${esc(candidate.dataset_id)}" data-split-id="${esc(candidate.split_id)}">Tiếp tục SFT (+1 epoch)</button>` : "";

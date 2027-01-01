@@ -1,0 +1,22 @@
+{
+  "conversation_id": "hana-chat-1798717097-1",
+  "created_at": 1798717097,
+  "messages": [
+    {
+      "content": "thủ đô của Việt Nam là gì",
+      "created_at": 1798717097,
+      "role": "user"
+    },
+    {
+      "citations": [],
+      "content": "Hana chưa có checkpoint Instruction SFT đủ điều kiện để tự tạo câu trả lời tổng quát. Mô hình hiện có chỉ được huấn luyện dự đoán token tiếp theo nên mình sẽ không dùng nó để đoán câu trả lời. Bạn có thể cung cấp tài liệu để Hana tìm thông tin trong nguồn đã xác minh.",
+      "created_at": 1798717097,
+      "kind": "instruction_model_unavailable",
+      "role": "assistant"
+    }
+  ],
+  "summarized_message_count": 0,
+  "summary": "",
+  "title": "thủ đô của Việt Nam là gì",
+  "updated_at": 1798717097
+}

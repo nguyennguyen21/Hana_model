@@ -12,6 +12,7 @@ pub use model::NeuralBigramLanguageModel;
 pub use tokenizer::Tokenizer;
 pub use train::{
     evaluate_transformer_instruction_model, evaluate_transformer_language_model,
+    DEFAULT_VALIDATION_FRACTION,
     fine_tune_transformer_instruction_model_with_split, read_instruction_jsonl,
     read_instruction_jsonl_partition, resume_transformer_instruction_model_with_split,
     resume_transformer_language_model_with_split, train_language_model,

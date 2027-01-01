@@ -655,15 +655,16 @@ pub fn train_transformer_language_model_with_split(
     // bigram trainer intentionally keeps its whitespace tokenizer.
     let tokenizer = Tokenizer::fit_bpe(training_texts.iter().copied(), config.max_vocab)?;
     let mut model = TransformerDecoderLanguageModel::init(tokenizer, transformer_config)?;
-    let mut training_examples =
-        make_transformer_examples(&model.tokenizer, &training_texts, config.max_seq_len);
-    let validation_examples =
-        make_transformer_examples(&model.tokenizer, &validation_texts, config.max_seq_len);
-    if training_examples.is_empty() || validation_examples.is_empty() {
+    let mut training_sequences =
+        make_document_sequences(&model.tokenizer, &training_texts, config.max_seq_len);
+    let validation_sequences =
+        make_document_sequences(&model.tokenizer, &validation_texts, config.max_seq_len);
+    if training_sequences.is_empty() || validation_sequences.is_empty() {
         bail!("Each Transformer train/validation document must contain at least one token");
     }
-    let total_steps = training_examples
-        .len()
+    let training_targets = supervised_target_count(&training_sequences);
+    let validation_targets = supervised_target_count(&validation_sequences);
+    let total_steps = training_targets
         .checked_mul(config.epochs)
         .ok_or_else(|| anyhow::anyhow!("Transformer training step count overflow"))?;
     if total_steps > 5_000_000 {
@@ -673,15 +674,15 @@ pub fn train_transformer_language_model_with_split(
     let mut history = Vec::with_capacity(config.epochs);
     let mut optimizer_updates = 0;
     for epoch in 1..=config.epochs {
-        training_examples.shuffle(&mut rng);
-        optimizer_updates += train_transformer_examples_in_batches(
+        training_sequences.shuffle(&mut rng);
+        optimizer_updates += train_transformer_sequences_in_batches(
             &mut model,
-            &training_examples,
+            &training_sequences,
             config.batch_size,
             config.learning_rate,
         )?;
-        let train_loss = mean_transformer_loss(&model, &training_examples)?;
-        let validation_loss = mean_transformer_loss(&model, &validation_examples)?;
+        let train_loss = mean_sequence_loss(&model, &training_sequences)?;
+        let validation_loss = mean_sequence_loss(&model, &validation_sequences)?;
         history.push(TransformerEpochMetrics {
             epoch,
             train_loss,
@@ -710,9 +711,9 @@ pub fn train_transformer_language_model_with_split(
         n_heads: config.n_heads,
         n_layers: config.n_layers,
         max_seq_len: config.max_seq_len,
-        training_examples: training_examples.len(),
+        training_examples: training_targets,
         validation_documents: validation_texts.len(),
-        validation_examples: validation_examples.len(),
+        validation_examples: validation_targets,
         validation_fraction: validation_texts.len() as f64
             / (training_texts.len() + validation_texts.len()) as f64,
         trained_steps: model.trained_steps,
@@ -814,18 +815,16 @@ pub fn resume_transformer_language_model_with_split(
 
     let mut model = checkpoint.model.clone();
     model.validate_checkpoint_state()?;
-    let mut training_examples =
-        make_transformer_examples(&model.tokenizer, &training_texts, model.config.max_seq_len);
-    let validation_examples = make_transformer_examples(
-        &model.tokenizer,
-        &validation_texts,
-        model.config.max_seq_len,
-    );
-    if training_examples.is_empty() || validation_examples.is_empty() {
+    let mut training_sequences =
+        make_document_sequences(&model.tokenizer, &training_texts, model.config.max_seq_len);
+    let validation_sequences =
+        make_document_sequences(&model.tokenizer, &validation_texts, model.config.max_seq_len);
+    if training_sequences.is_empty() || validation_sequences.is_empty() {
         bail!("Resume split must produce train and validation next-token examples");
     }
-    let total_steps = training_examples
-        .len()
+    let training_targets = supervised_target_count(&training_sequences);
+    let validation_targets = supervised_target_count(&validation_sequences);
+    let total_steps = training_targets
         .checked_mul(additional_epochs)
         .ok_or_else(|| anyhow::anyhow!("Resume training step count overflow"))?;
     if total_steps > 5_000_000 {
@@ -842,21 +841,21 @@ pub fn resume_transformer_language_model_with_split(
 
     let mut rng = StdRng::seed_from_u64(checkpoint.config.seed.wrapping_add(1));
     for _ in 0..completed_epochs {
-        training_examples.shuffle(&mut rng);
+        training_sequences.shuffle(&mut rng);
     }
 
     let mut report = checkpoint.report.clone();
     let initial_optimizer_updates = model.optimizer_step_count();
     for epoch in completed_epochs + 1..=total_epochs {
-        training_examples.shuffle(&mut rng);
-        train_transformer_examples_in_batches(
+        training_sequences.shuffle(&mut rng);
+        train_transformer_sequences_in_batches(
             &mut model,
-            &training_examples,
+            &training_sequences,
             batch_size,
             learning_rate,
         )?;
-        let train_loss = mean_transformer_loss(&model, &training_examples)?;
-        let validation_loss = mean_transformer_loss(&model, &validation_examples)?;
+        let train_loss = mean_sequence_loss(&model, &training_sequences)?;
+        let validation_loss = mean_sequence_loss(&model, &validation_sequences)?;
         report.history.push(TransformerEpochMetrics {
             epoch,
             train_loss,
@@ -878,9 +877,13 @@ pub fn resume_transformer_language_model_with_split(
 
     report.vocabulary_size = model.tokenizer.vocab_size();
     report.parameter_count = model.parameter_count();
-    report.training_examples = training_examples.len();
+    report.training_examples = training_targets;
     report.validation_documents = validation_texts.len();
-    report.validation_examples = validation_examples.len();
+    report.validation_examples = validation_targets;
+    let (resumed_best_epoch, resumed_best_val) = best_history_epoch(&report.history);
+    report.best_epoch = resumed_best_epoch;
+    report.best_validation_loss = resumed_best_val;
+    report.stopped_early = false;
     report.validation_fraction =
         validation_texts.len() as f64 / (training_texts.len() + validation_texts.len()) as f64;
     report.trained_steps = model.trained_steps;
@@ -1690,6 +1693,35 @@ fn make_instruction_sequences(
     sequences
 }
 
+/// Chunk pretraining documents into fixed-window sequences. Every next
+/// token inside a window is supervised (`first_target_index = 1`); the
+/// first token of a continuation window is context only.
+fn make_document_sequences(
+    tokenizer: &Tokenizer,
+    documents: &[&str],
+    max_seq_len: usize,
+) -> Vec<(Vec<usize>, usize)> {
+    let mut sequences = Vec::new();
+    if max_seq_len == 0 {
+        return sequences;
+    }
+    for document in documents {
+        let full = tokenizer.encode(document);
+        let mut start = 0usize;
+        while start < full.len() {
+            let end = (start + max_seq_len).min(full.len());
+            if end - start >= 2 {
+                sequences.push((full[start..end].to_vec(), 1));
+            }
+            if end == full.len() {
+                break;
+            }
+            start = end;
+        }
+    }
+    sequences
+}
+
 fn supervised_target_count(sequences: &[(Vec<usize>, usize)]) -> usize {
     sequences
         .iter()
@@ -1909,10 +1941,11 @@ mod tests {
         assert_eq!(report.n_layers, 2);
         assert!(report.validation_examples > 0);
         assert!(report.training_examples > 0);
-        assert_eq!(
-            report.optimizer_updates,
-            report.training_examples.div_ceil(config.batch_size) * config.epochs
-        );
+        // Sequence training: one AdamW update per batch of full sequences,
+        // while training_examples counts supervised target tokens.
+        assert_eq!(report.optimizer_updates, model.optimizer_step_count());
+        assert!(report.optimizer_updates > 0);
+        assert!(report.optimizer_updates <= report.training_examples * config.epochs);
         assert_eq!(
             report.cpu_parallel_workers,
             TransformerDecoderLanguageModel::cpu_training_worker_count(config.batch_size)

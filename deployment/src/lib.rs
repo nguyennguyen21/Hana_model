@@ -8524,7 +8524,7 @@ async fn api_language_instruction_generate(
 /// instead of generating confident word salad. Disabled when the dataset
 /// file is unavailable. Only the experimental preview surface is gated;
 /// production generation paths are unchanged.
-const INTENT_GATE_DATASET: &str = "data/language/instruction/hana-direct-sft-v10.jsonl";
+const INTENT_GATE_DATASET: &str = "data/language/instruction/hana-direct-sft-v16.jsonl";
 const INTENT_GATE_MIN_SCORE: f64 = 0.5;
 const INTENT_GATE_ABSTAIN_PREFIXES: [&str; 3] = [
     "Câu này nằm ngoài dữ liệu",
@@ -8636,6 +8636,87 @@ fn preview_guardrailed_text(text: &str) -> String {
     kept.join(" ")
 }
 
+/// A preview result needs a retry when the guardrail fell back, or when the
+/// generation stopped mid-sentence (no terminal punctuation) — the classic
+/// symptom of an early sampled EOS on an otherwise memorized path.
+fn preview_needs_retry(text: &str) -> bool {
+    if text == PREVIEW_FALLBACK {
+        return true;
+    }
+    let trimmed = text.trim_end();
+    trimmed.split_whitespace().count() >= 4
+        && !trimmed.ends_with(['.', '!', '?', '…'])
+}
+
+/// Score a guarded generation for self-consistency selection: complete
+/// terminated text wins; fallbacks and mid-sentence truncations are heavily
+/// penalized, as are junk tokens with very long alphabetic runs (a symptom
+/// of derailed subword generation) that guardrails do not catch.
+fn preview_candidate_score(text: &str) -> i32 {
+    if text == PREVIEW_FALLBACK {
+        return -1000;
+    }
+    let mut score = 0i32;
+    if preview_needs_retry(text) {
+        score -= 100;
+    }
+    if text.trim_end().ends_with(['.', '!', '?', '…']) {
+        score += 10;
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() >= 4 {
+        score += 5;
+    }
+    let has_junk_token = words.iter().any(|word| {
+        word.chars().filter(|c| c.is_alphabetic()).count() > 18
+    });
+    if has_junk_token {
+        score -= 50;
+    }
+    score
+}
+
+/// Generate preview text, retrying when the guardrail falls back or the
+/// text stops mid-sentence. With `always_three`, three attempts are always
+/// sampled (seed advances, temperature decays gently) and the
+/// highest-scoring candidate wins — self-consistency across sampling paths,
+/// which stabilizes answers from tiny checkpoints whose single-sample path
+/// is chaotic. Otherwise the first clean attempt short-circuits.
+fn preview_generate_stable(
+    bundle: &TransformerCheckpoint,
+    prompt: &str,
+    max_new_tokens: usize,
+    temperature: f64,
+    seed: u64,
+    always_three: bool,
+) -> anyhow::Result<String> {
+    let decay = if always_three { 0.85 } else { 0.75 };
+    let mut attempt_temp = temperature;
+    let mut attempt_seed = seed;
+    let mut best: Option<(i32, String)> = None;
+    for attempt in 0..3 {
+        let generated =
+            bundle.model.generate(prompt, max_new_tokens, attempt_temp, attempt_seed)?;
+        let text = generated
+            .rsplit_once("hana:")
+            .map(|(_, answer)| answer.trim().to_string())
+            .unwrap_or_else(|| generated.clone());
+        let cleaned =
+            clean_assistant_output(&text).unwrap_or_else(|| PREVIEW_FALLBACK.to_string());
+        let guarded = preview_guardrailed_text(&cleaned);
+        if !always_three && !preview_needs_retry(&guarded) {
+            return Ok(guarded);
+        }
+        let score = preview_candidate_score(&guarded);
+        if best.as_ref().map(|(best_score, _)| score > *best_score).unwrap_or(true) {
+            best = Some((score, guarded));
+        }
+        attempt_temp = (attempt_temp * decay).max(0.15);
+        attempt_seed = attempt_seed.wrapping_add(1);
+    }
+    Ok(best.map(|(_, text)| text).unwrap_or_else(|| PREVIEW_FALLBACK.to_string()))
+}
+
 /// (best Dice score, whether the nearest dataset example is an abstention
 /// example). `None` disables the gate (dataset unavailable or empty message).
 fn intent_gate_assessment(root: &Path, message: &str) -> Option<(f64, bool)> {
@@ -8658,6 +8739,105 @@ fn intent_gate_assessment(root: &Path, message: &str) -> Option<(f64, bool)> {
     Some(best)
 }
 
+fn capitalize_first_char(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Answer a compound preview message segment-by-segment. The checkpoint is
+/// trained on single exchanges, so a comma-joined multi-question message is
+/// off-distribution and degenerates; splitting server-side and joining the
+/// per-segment answers keeps each generation in-distribution.
+#[allow(clippy::too_many_arguments)]
+async fn api_language_candidate_preview_multi(
+    root: &Path,
+    model_id: String,
+    checkpoint_path: PathBuf,
+    segments: &[String],
+    max_new_tokens: usize,
+    temperature: f64,
+    seed: u64,
+) -> Result<Json<Value>, ApiError> {
+    // Drop near-duplicate segments (paraphrases of the same question) so a
+    // compound message does not repeat the same answer three times.
+    let mut unique_segments: Vec<String> = Vec::new();
+    let mut unique_tokens: Vec<HashSet<String>> = Vec::new();
+    for segment in segments.iter().take(3) {
+        let toks = intent_gate_tokens(segment);
+        let duplicate = unique_tokens.iter().any(|prev| {
+            let overlap = toks.intersection(prev).count() as f64;
+            2.0 * overlap / (toks.len() + prev.len()) as f64 >= 0.75
+        });
+        if !duplicate {
+            unique_tokens.push(toks);
+            unique_segments.push(segment.clone());
+        }
+    }
+    let mut decisions: Vec<(String, bool)> = Vec::new();
+    for raw_segment in &unique_segments {
+        let segment = capitalize_first_char(raw_segment);
+        let abstain = match intent_gate_assessment(root, &segment) {
+            Some((score, nearest)) => {
+                let refused = nearest || score < INTENT_GATE_MIN_SCORE;
+                if refused {
+                    log_pending_question(root, &segment, score, nearest);
+                }
+                refused
+            }
+            None => false,
+        };
+        decisions.push((segment.clone(), abstain));
+    }
+    let segment_log = decisions.clone();
+    let (answers, n_layers) = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(Vec<String>, usize)> {
+            let bundle = TransformerCheckpoint::load(&checkpoint_path)?;
+            let mut out = Vec::new();
+            for (segment, abstain) in &decisions {
+                if *abstain {
+                    out.push(INTENT_GATE_REFUSAL.to_string());
+                    continue;
+                }
+                let prompt = format!("Người dùng: {segment}\nHana:");
+                out.push(preview_generate_stable(
+                    &bundle,
+                    &prompt,
+                    max_new_tokens,
+                    temperature,
+                    seed,
+                    false,
+                )?);
+            }
+            Ok((out, bundle.model.config.n_layers))
+        },
+    )
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)?;
+    let mut answers = answers;
+    answers.dedup();
+    let joined = answers.join("\n\n");
+    Ok(Json(json!({
+        "model_id": model_id,
+        "model_type": "hana_transformer_decoder",
+        "assistant_response": joined,
+        "generated_text": joined,
+        "n_layers": n_layers,
+        "generation_mode": "local_candidate_preview",
+        "chat_ready": false,
+        "production_promoted": false,
+        "model_generated": true,
+        "intent_gate": {
+            "decision": "multi_segment",
+            "segments": segment_log.iter().map(|(segment, abstain)| json!({"segment": segment, "abstain": abstain})).collect::<Vec<_>>()
+        },
+        "quality_warning": "Đây là bản xem trước của checkpoint SFT thử nghiệm; tin nhắn gồm nhiều câu hỏi được trả lời từng câu và ghép lại, mỗi câu độc lập (model không có trí nhớ đa lượt). Chưa được đánh giá đầy đủ hoặc đưa vào Hana Chat production."
+    })))
+}
+
 /// Local-only preview for an experimental SFT candidate. This deliberately
 /// does not promote the checkpoint or make it available to production chat.
 async fn api_language_instruction_candidate_preview(
@@ -8666,13 +8846,18 @@ async fn api_language_instruction_candidate_preview(
     Json(payload): Json<InstructionGenerateRequest>,
 ) -> Result<Json<Value>, ApiError> {
     // Input normalization for the experimental preview: the checkpoint was
-    // trained on single-line prompts, so collapse all whitespace runs
-    // (tokenizer NFC-normalizes Vietnamese internally during encoding).
-    let message = payload
-        .message
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    // trained on single-line prompts, so collapse all whitespace runs and
+    // capitalize the first letter (tokenizer NFC-normalizes Vietnamese
+    // internally during encoding). Training instructions are overwhelmingly
+    // sentence-cased; a fully lowercase message is off-distribution for the
+    // case-preserving tokenizer and derails generation.
+    let message = capitalize_first_char(
+        &payload
+            .message
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     if message.is_empty() || message.chars().count() > 4000 {
         return Err(ApiError::bad_request(
             "message must contain 1 to 4000 characters",
@@ -8717,11 +8902,35 @@ async fn api_language_instruction_candidate_preview(
             | "verified_corpus_export_sft_v1"
             | "experimental_unverified_direct_sft"
             | "experimental_unverified_sft_resume_v1"
+            | "local_pretrained_sft_v1"
     ) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "Candidate has no supported corpus-export SFT provenance",
         ));
+    }
+    // Compound messages ("câu 1, câu 2, câu 3") are off-distribution for a
+    // single-turn checkpoint; answer each segment independently and join.
+    let segments: Vec<String> = message
+        .split([',', ';'])
+        .map(|segment| segment.trim().to_string())
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() >= 2
+        && segments
+            .iter()
+            .all(|segment| segment.split_whitespace().count() >= 2)
+    {
+        return api_language_candidate_preview_multi(
+            &state.root,
+            model_id,
+            checkpoint_path,
+            &segments,
+            payload.max_new_tokens,
+            payload.temperature,
+            payload.seed,
+        )
+        .await;
     }
     if let Some((best_score, nearest_abstain)) =
         intent_gate_assessment(&state.root, &message)
@@ -8752,33 +8961,32 @@ async fn api_language_instruction_candidate_preview(
     let max_new_tokens = payload.max_new_tokens;
     let temperature = payload.temperature;
     let seed = payload.seed;
-    let (generated, n_layers) =
+    let (assistant_response, n_layers) =
         tokio::task::spawn_blocking(move || -> anyhow::Result<(String, usize)> {
             let bundle = TransformerCheckpoint::load(&checkpoint_path)?;
-            let generated = bundle
-                .model
-                .generate(&prompt, max_new_tokens, temperature, seed)?;
-            Ok((generated, bundle.model.config.n_layers))
+            let text = preview_generate_stable(
+                &bundle,
+                &prompt,
+                max_new_tokens,
+                temperature,
+                seed,
+                true,
+            )?;
+            Ok((text, bundle.model.config.n_layers))
         })
         .await
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
-    let assistant_response = generated
-        .rsplit_once("hana:")
-        .map(|(_, answer)| answer.trim().to_string())
-        .unwrap_or_else(|| generated.clone());
-    let assistant_response = clean_assistant_output(&assistant_response)
-        .unwrap_or_else(|| PREVIEW_FALLBACK.to_string());
-    let assistant_response = preview_guardrailed_text(&assistant_response);
     Ok(Json(json!({
         "model_id": model_id,
         "model_type": "hana_transformer_decoder",
-        "assistant_response": assistant_response,
-        "generated_text": generated,
+        "assistant_response": assistant_response.clone(),
+        "generated_text": assistant_response,
         "n_layers": n_layers,
         "generation_mode": "local_candidate_preview",
         "chat_ready": false,
         "production_promoted": false,
+        "intent_gate": {"decision": "allow", "generation_retries": "up_to_2_on_guardrail_fallback"},
         "quality_warning": "Đây là bản xem trước của checkpoint SFT thử nghiệm; chưa được đánh giá đầy đủ hoặc đưa vào Hana Chat production."
     })))
 }
@@ -8818,7 +9026,14 @@ async fn api_language_instruction_candidate_connect(
             | "verified_corpus_export_sft_v1"
             | "experimental_unverified_direct_sft"
             | "experimental_unverified_sft_resume_v1"
-    ) || report["report"]["task_type"].as_str() != Some("assistant_only_instruction_finetuning")
+            | "local_pretrained_sft_v1"
+    ) || !matches!(
+        report["report"]["task_type"].as_str(),
+        Some(
+            "assistant_only_instruction_finetuning"
+                | "assistant_only_instruction_finetuning_from_pretrained"
+        )
+    )
     {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -9047,7 +9262,7 @@ mod training_recovery_tests {
             .join("data/language/instruction");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
-            dir.join("hana-direct-sft-v10.jsonl"),
+            dir.join("hana-direct-sft-v16.jsonl"),
             concat!(
                 "{\"instruction\":\"bạn là ai\",\"response\":\"Tôi là Hana\"}\n",
                 "{\"instruction\":\"giá vàng hôm nay bao nhiêu\",\"response\":\"Câu này nằm ngoài dữ liệu tôi đã được huấn luyện nên tôi chưa trả lời được.\"}\n"
@@ -9083,6 +9298,16 @@ mod training_recovery_tests {
             preview_guardrailed_text("Tôi là Hana, mô hình tự máy máy luyện."),
             super::PREVIEW_FALLBACK
         );
+        assert!(super::preview_needs_retry(super::PREVIEW_FALLBACK));
+        assert!(super::preview_needs_retry("Y học, y sinh học là một lĩnh vực khoa học hay phân"));
+        assert!(!super::preview_needs_retry("Thủ đô của Việt Nam là Hà Nội."));
+        assert!(!super::preview_needs_retry("Xin chào bạn!"));
+        let clean = super::preview_candidate_score("Thủ đô của Việt Nam là Hà Nội.");
+        let incomplete = super::preview_candidate_score("Y học, y sinh học là một lĩnh vực khoa học hay phân");
+        let junk = super::preview_candidate_score("Câu này snowflakexxxabcdefghijklmnop dài bất thường.");
+        assert!(clean > junk);
+        assert!(junk > incomplete);
+        assert!(junk > super::preview_candidate_score(super::PREVIEW_FALLBACK));
         assert_eq!(
             preview_guardrailed_text("Tôi là Hana, trợ lý AI tiếng Việt."),
             "Tôi là Hana, trợ lý AI tiếng Việt."

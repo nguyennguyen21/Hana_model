@@ -1386,13 +1386,16 @@ async fn transformer_trains_from_random_initialization_saves_checkpoint_and_gene
                 .as_u64()
                 .unwrap()
     );
+    // Sequence training: updates count full-sequence batches, while
+    // training_examples counts supervised target tokens.
+    assert!(trained["report"]["optimizer_updates"].as_u64().unwrap() > 0);
+    assert!(
+        trained["report"]["optimizer_updates"].as_u64().unwrap()
+            <= trained["report"]["training_examples"].as_u64().unwrap() * 2
+    );
     assert_eq!(
-        trained["report"]["optimizer_updates"].as_u64().unwrap(),
-        trained["report"]["training_examples"]
-            .as_u64()
-            .unwrap()
-            .div_ceil(2)
-            * 2
+        trained["report"]["trained_steps"].as_u64().unwrap(),
+        trained["report"]["training_examples"].as_u64().unwrap() * 2
     );
     assert!(trained["report"]["parameter_count"].as_u64().unwrap() > 0);
     assert!(trained["report"]["validation_examples"].as_u64().unwrap() > 0);

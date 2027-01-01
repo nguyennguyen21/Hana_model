@@ -2,8 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
 
 use hana::config::{resolve_config, resolve_path};
 use hana::data::make_dataset::make_dataset;
@@ -21,7 +24,8 @@ use hana::inference::predict::{
     parse_feature_row, predict_batched, predict_single, read_features_csv, write_predictions,
 };
 use hana::language::{
-    evaluate_transformer_instruction_model, read_instruction_jsonl, read_instruction_jsonl_partition,
+    evaluate_transformer_instruction_model, fine_tune_transformer_instruction_model_with_split,
+    read_instruction_jsonl, read_instruction_jsonl_partition, DEFAULT_VALIDATION_FRACTION,
     resume_transformer_instruction_model_with_split, resume_transformer_language_model_with_split,
     train_language_model, train_transformer_instruction_model, train_transformer_language_model,
     train_transformer_language_model_with_split, LanguageCheckpoint, LanguageTrainConfig,
@@ -421,6 +425,32 @@ enum Command {
         input: PathBuf,
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Fine-tune a pretrained Hana Transformer checkpoint on JSONL instruction/response pairs
+    FinetuneTransformerChat {
+        /// Pretrained next-token checkpoint (JSON or safetensors)
+        #[arg(long)]
+        checkpoint: PathBuf,
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, default_value = "models/language/chat/finetuned_model.json")]
+        output_checkpoint: PathBuf,
+        #[arg(long, default_value = "reports/language/chat/finetune_metrics.json")]
+        report: PathBuf,
+        #[arg(long, default_value_t = 8)]
+        epochs: usize,
+        #[arg(long, default_value_t = 0.001)]
+        learning_rate: f64,
+        #[arg(long, default_value_t = 4)]
+        batch_size: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Stop after this many epochs without validation-loss improvement (0 = disabled)
+        #[arg(long, default_value_t = 6)]
+        early_stopping_patience: usize,
+        /// Return the best-validation-loss epoch snapshot instead of the final epoch
+        #[arg(long, default_value_t = true)]
+        select_best_validation_checkpoint: bool,
     },
     /// Fine-tune Hana's from-scratch Transformer on JSONL instruction/response pairs (assistant-only loss)
     TrainTransformerChat {
@@ -1292,6 +1322,77 @@ fn run() -> Result<()> {
                 "test_loss={loss:.5} perplexity={perplexity:.3} records={} assistant_examples={examples}",
                 records.len()
             );
+        }
+        Command::FinetuneTransformerChat {
+            checkpoint,
+            input,
+            output_checkpoint,
+            report,
+            epochs,
+            learning_rate,
+            batch_size,
+            seed,
+            early_stopping_patience,
+            select_best_validation_checkpoint,
+        } => {
+            let pretrained = TransformerCheckpoint::load(&checkpoint)?;
+            if pretrained.report.task_type != "next_token_language_modeling" {
+                bail!("Fine-tune requires a next-token pretrained checkpoint");
+            }
+            let records = read_instruction_jsonl(&input)?;
+            let mut indices: Vec<usize> = (0..records.len()).collect();
+            let mut split_rng = StdRng::seed_from_u64(seed);
+            indices.shuffle(&mut split_rng);
+            let validation_count = ((records.len() as f64 * DEFAULT_VALIDATION_FRACTION).ceil()
+                as usize)
+                .clamp(1, records.len() - 1);
+            let (validation_indices, training_indices) = indices.split_at(validation_count);
+            let mc = &pretrained.model.config;
+            let config = TransformerTrainConfig {
+                epochs,
+                learning_rate,
+                d_model: mc.d_model,
+                n_heads: mc.n_heads,
+                n_layers: mc.n_layers,
+                max_seq_len: mc.max_seq_len,
+                ff_hidden_size: mc.ff_hidden_size,
+                max_vocab: pretrained.model.tokenizer.vocab_size(),
+                batch_size,
+                seed,
+                early_stopping_patience,
+                select_best_validation_checkpoint,
+                use_rope: mc.use_rope,
+            };
+            let (model, metrics) = fine_tune_transformer_instruction_model_with_split(
+                &pretrained.model,
+                &records,
+                training_indices,
+                validation_indices,
+                &config,
+            )?;
+            TransformerCheckpoint {
+                model,
+                config: config.clone(),
+                report: metrics.clone(),
+            }
+            .save(&output_checkpoint)?;
+            if let Some(parent) = report.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(&report, serde_json::to_vec_pretty(&metrics)?)?;
+            println!(
+                "Fine-tuned {} | epochs_run={} best_epoch={} best_validation_loss={:.5} stopped_early={} optimizer_updates={}",
+                output_checkpoint.display(),
+                metrics.history.len(),
+                metrics.best_epoch,
+                metrics.best_validation_loss,
+                metrics.stopped_early,
+                metrics.optimizer_updates
+            );
+            println!("Fine-tuned checkpoint: {}", output_checkpoint.display());
+            println!("Fine-tune report: {}", report.display());
         }
         Command::TrainTransformerChat {
             input,

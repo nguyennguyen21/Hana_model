@@ -234,21 +234,30 @@ lệnh huấn luyện và các giới hạn hiện tại.
 
 **Trạng thái chat thử nghiệm hiện tại:** checkpoint experimental mới nhất (xem
 `data/language/instruction/training_history.jsonl` để lấy id hiện hành; tại thời điểm cập nhật là
-`hana-chat-1798599500-2`, 374.352 tham số, dataset `hana-direct-sft-v7.jsonl` 811 records gồm hội thoại
-thủ công + biến thể bề mặt (case/dấu câu/đại từ) + câu hỏi ngoài phạm vi có abstention response +
-grounded/fluency từ export đã duyệt, best validation loss 1.496 ở epoch 17, dừng sớm ở epoch 23/24,
-test loss 4.194 trên 130 records held-out được gắn vào report khi train bằng `test_records`).
+`hana-chat-1798735378-2`, 374.352 tham số, dataset `hana-direct-sft-v15.jsonl` 4.166 records gồm
+seed sạch đã rút gọn đáp án và nhân đôi (replay) + biến thể bề mặt (case/dấu câu/đại từ/từ đệm) +
+hội thoại hằng ngày mới (giờ giấc/cảm xúc/sở thích/ngôn ngữ/học tập) + câu ngoài phạm vi có abstention
+response + 500 passage-recall và 1.066 câu hỏi định nghĩa `<chủ đề> là gì?` từ kho Wikipedia
+(trong đó định nghĩa của 31 chủ đề gốc được nhân mẫu thêm 5 bản sao), best epoch 14 (best val 1.307),
+test loss 3.196 trên 130 records held-out. Checkpoint này được người dùng chỉ định promote làm mặc
+định (UI: `PINNED_MODEL_ID`) dù cổng kiểm duyệt FAIL duy nhất ở test loss tổng (3.196 > 3.125 của
+model trước, golden 24/30 và OOD 10/10 đều đạt) — xem `docs/experiments.md` E013-E023. Endpoint
+preview sinh 3 ứng viên (seed tăng dần, temperature giảm nhẹ) và chọn bản sạch nhất theo điểm
+(trọn câu, không lặp, không token rác) — tự nhất quán giúp nhiều câu định nghĩa (`Kinh tế là gì?`,
+`Ngôn ngữ học là gì`, `Y học là gì`) trả lời trọn vẹn ngay trong cùng tin nhắn; chế độ đa đoạn vẫn
+dùng retry-tối-đa-2-lần khi rơi vào fallback/cụt câu như trước.
 Endpoint preview cho phép kết nối checkpoint này vào Hana Chat thử nghiệm với temperature 0.6 và
 trần 80 token mới (đã đo trên golden set: 0.55–0.65 cho tỷ lệ đạt cao nhất, xem E013); vì
 checkpoint chỉ được huấn luyện trên lượt hội thoại đơn lẻ, client chỉ gửi tin nhắn hiện tại (không kèm
-lịch sử). Endpoint preview còn có **intent gate**: phân loại tin nhắn bằng Dice similarity trên token
+lịch sử), và phía server tự tách tin nhắn chứa nhiều câu hỏi ngăn bởi dấu phẩy/chấm phẩy thành từng
+đoạn để trả lời riêng rồi ghép lại (khử các đoạn/biến thể gần trùng nhau trước khi sinh). Endpoint preview còn có **intent gate**: phân loại tin nhắn bằng Dice similarity trên token
 đã gập dấu với instruction trong dataset đã train — nếu câu gần nhất là ví dụ abstention hoặc điểm
 thấp hơn ngưỡng 0.5 thì từ chối rõ ràng thay vì sinh văn bản bịa (đã kiểm chứng: 7/8 câu hỏi lạ
 held-out bị từ chối; còn một ca lọt do giống gần với câu đã-train). Kho dữ liệu lớn hơn, gồm 701 bài
 tiếng Việt tải từ vi.wikipedia.org (`data/raw/text/vi/wikipedia_vi_expanded_20261229.jsonl`, kèm
 title/URL/revision/CC-BY-SA), đã được thử ở dataset v6 nhưng làm loãng phần hội thoại cốt lõi khi
 train tại trần 5M step mặc định nên chưa dùng làm mặc định — xem `docs/experiments.md`
-E002–E014. Đây vẫn là Transformer nhỏ thử nghiệm: trả lời đúng một số câu đơn giản trong phạm vi đã
+E002-E021. Đây vẫn là Transformer nhỏ thử nghiệm: trả lời đúng một số câu đơn giản trong phạm vi đã
 huấn luyện; chưa thể tuyên bố chatbot đã trả lời tiếng Việt tốt và chưa có checkpoint production.
 
 **Ổn định sinh văn bản:** UI thử nghiệm gửi temperature 0.6 (điểm cao nhất khi quét 0.2–0.8 trên
